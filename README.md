@@ -2,22 +2,38 @@
 
 > **姐妹项目**：如果你在使用 **Pi（`@earendil-works/pi-coding-agent`）**，请前往 [MerkyorLynn/pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact)（`v0.1.8`）。两者共享同一套“本地就地小切、不调模型、保前缀缓存、切前备份”路线，详见下方 [姐妹项目](#姐妹项目)。
 
-一段对话做久了，读过的日志、跑过的命令和工具输出会越积越多。Live Compact 会在每轮结束时检查，能安全收短的长输出就整理一下。这一步在本机做，无需再请求模型。只替换选中的一段，切点前面的内容保持原样。整理前会备份原文，备份失败就保留原来的内容。
+一段对话做久了，读过的日志、跑过的命令和工具输出会越积越多。Live Compact 会在长任务的工具步骤之间和每轮结束时检查，能安全收短的长输出就整理一下。这一步在本机做，无需再请求模型。只替换选中的一段，切点前面的内容保持原样。整理前会备份原文，备份失败就保留原来的内容。
 
-**默认安装 [1.1.19](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.19)**，npm 的 `latest` 指向这个版本（引入卡片引导的平衡右边界二分回缩与 `>64K` 多趟最老窗口前向排空，三模型 60 题实测 `0` 次 `card-rejected`、68 刀省下 `1,127,643` token、平均上下文创历史最低 `38,782`）。需要 Billion Context 接管新压缩并按需只读恢复旧卡的用户，可显式安装 [1.1.15](#按需安装-1115)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+**默认安装 [1.1.20](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.20)**。轮中小切默认开启。需要 Billion Context 接管新压缩并按需只读恢复旧卡的用户，可显式安装 [1.1.15](#按需安装-1115)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 姐妹项目
 
-**Live Compact** 系列目前面向两个宿主分别提供原生实现，共享“每轮结束后本机就地小切、不调用模型、保留切点前 KV 缓存前缀、切前落盘原子备份且失败拒切”的核心设计，各自适配宿主协议，版本、代码与测评数据独立维护：
+**Live Compact** 系列目前面向两个宿主分别提供原生实现，共享“在本机就地小切、不调用模型、保留切点前 KV 缓存前缀、切前落盘原子备份且失败拒切”的核心设计，各自适配宿主协议，版本、代码与测评数据独立维护：
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 同宿主三模型 60 题实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0`，headless / 网页端 / 桌面端) | `v1.1.19` | 区分云端与本地路由、内置 Windows ACL 与多进程独占旋转锁、提供 `dsh-live-compact stats` 统计与国内镜像 | `dsh plugin --profile headless add dsh-live-compact@1.1.19` | 整题 `48/60`、均奖 `0.97183`（> 原版）、缓存 `93.22%`、上下文均 `38,782`（−5.1%）、68 刀省 `1,127,643` tok；HY4 创 `18/20` · `387/391` 新高（[1.1.19 报告](docs/benchmark-dsh-1.1.19.md)） |
+| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0`，headless / 网页端 / 桌面端) | `v1.1.20` | 区分云端与本地路由、内置 Windows ACL 与多进程独占旋转锁、提供 `dsh-live-compact stats` 统计与国内镜像 | `dsh plugin --profile headless add dsh-live-compact@1.1.20` | 满分 49/60，评分点 1,159/1,173，缓存 92.640%，轮中净减估算 445,459 token（[实测](docs/benchmark-dsh-1.1.20.md)） |
 | **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.1.8` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
 
 > 注：两仓均为 WebUniverse 固定 20 题 × 3 模型（60 题 / 1,173 项），但 **DSH 采用每题独立会话串行**、**Pi 采用 20 题单臂连续持久化会话**，各自仅与对应原版宿主对照，不跨宿主直接比较绝对通过率。
 
-## 1.1.19 三模型 60 题测评
+## 1.1.20 三模型 60 题测评
+
+![1.1.20 三模型对照](docs/benchmark-dsh-summary-1.1.20.png)
+
+与 1.1.19 对比，同一套 WebUniverse 20 题在三个模型上各测一轮，合计 60 题。整题满分从 48/60 到 49/60，评分点从 1,140 到 1,159（共 1,173 项），平均得分率从 0.971829 到 0.986808。加权缓存命中率从 93.221% 到 92.640%。
+
+- STEP‑5 的缓存命中率从 91.119% 到 91.758%。
+- HY4 Flash 的缓存命中率从 92.970% 到 91.929%。
+- GLM‑5.3 Flash 的缓存命中率从 95.550% 到 94.514%。
+
+全程小切估算净减 1,150,388 token，其中轮中 20 次，估算净减 445,459 token。20 次切后首次请求输入下降，合计少带 421,647 token。输入差还受新增工具结果等影响。答题总耗时从 21,201.9 秒到 18,260.2 秒。上下文水位供参考。
+
+1.1.19 的 HY4 有一题缺结束回执，去掉这题后两版 HY4 质量持平。部分重试的用量分项不全，未补算。每个版本各跑一次。
+
+[完整报告](docs/benchmark-dsh-1.1.20.md) · [逐题与逐切数据](docs/benchmark-dsh-1.1.20.json)
+
+## 1.1.19 历史测评
 
 ![1.1.19 三模型 60 题汇总对照](docs/benchmark-dsh-summary-1.1.19.png)
 
@@ -52,19 +68,19 @@
 headless：
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.1.19
+dsh plugin --profile headless add dsh-live-compact@1.1.20
 ```
 
 网页端：
 
 ```sh
-dsh plugin --profile web add dsh-live-compact@1.1.19
+dsh plugin --profile web add dsh-live-compact@1.1.20
 ```
 
 想先装到本机看版本：
 
 ```sh
-npm install -g dsh-live-compact@1.1.19
+npm install -g dsh-live-compact@1.1.20
 dsh-live-compact --version
 ```
 
@@ -77,6 +93,22 @@ dsh-live-compact --version
 账号模式没有显式地址、恢复旧官方卡片和精确的过程通知可以组合工作；真实用户消息与未知通知仍保留边界。
 
 最后一条用户消息不进切段。较早的用户原文写成单行 JSON，留在卡片里。
+
+## 长任务轮中小切
+
+从 1.1.20 开始，轮中小切默认开启，无需配置。启动 DSH 前设 `SPINE_MID_TURN=0` 可恢复仅在轮末小切的行为。移除该变量或设为 `1` 即可重新开启。
+
+启用后，自动压缩先执行宿主压力检查。宿主未执行压缩、上一步工具调用全部配对、没有待处理的新输入时，才检查轮中小切。上下文需达到 48,000 token 和 `minTokens`，超过 `keepRoundTokens` 且低于 650,000。每次请求前最多切一刀。最近 `keepRounds` 个完整工具轮（默认 3 个）保留原文，长 `read` 也计入。轮末仍按原规则收尾。
+
+轮中卡片把已配对的工具调用、当时的状态和原文序号写在同一行。常见读写、编辑工具可附上简短的相对文件路径。绝对路径、隐藏目录、越界路径及部分敏感文件名不作额外标注。这个标签只取文件名参数，不提取写入正文。已有的命令与工具输出摘录仍可能包含路径。调用完成只说明当时的执行状态，后续修改和验证以更新的记录为准。
+
+同一轮内，两次轮中选段至少间隔 4 个步骤，即使上次未切也会等待。切成功后，上下文还需比切后增加至少 8,000 token 才会再尝试。轮中优先选择靠近保留区的单段，扣除卡片后，预计净缩短量需达到 8,000 token，并覆盖从保留前缀末尾到新上下文末尾的预计重写量。提交前会按最终卡片复核。
+
+为减少缓存失效，上下文低于 64,000 token 时，切点前需保留至少 16,000 token，且保留量至少为预计重写量的 1.5 倍。若同一轮最近 48 步已产生重写，上下文低于 80,000 token 时，下一刀预计至少要净省 20,000 token。未达标时先保留原文，后续再评估。达到对应压力线后只放宽该项附加条件，原有净省量、重写预算及最近工具轮保护仍然生效。诊断记录中 `cache-prefix` 表示前缀保护，`repeat-gain` 表示重复切收益不足。实际缓存命中以服务端回执为准。
+
+同一轮最近 48 步内最多提交 6 次轮中小切，累计预计重写量最多 96,000 token。较早的记录随步骤推进逐条移出窗口，新一轮重新计算。达到上限时仍会执行宿主压力检查和轮末维护。
+
+可在 `spine-decisions.jsonl` 里按 `trigger=mid-turn` 和 `stepEndSeq` 定位轮中决策。`phase=cut` 且 `result=committed` 表示已提交，`phase=cut-skip` 下的 `low-gain`、`rewrite-cost` 和 `rewrite-budget` 分别表示净缩短量不足、重写代价过高和剩余额度不足。在同一会话中核对下一步实际发送的检查点，才能确认这次小切已用于后续请求。`saved` 记录的是切前、切后上下文计量差，不能直接折算为账单节省。
 
 ## 卡片和切点
 
@@ -166,7 +198,8 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 | `SPINE_HEADROOM_TOKENS` | 65536 | 官方大压缩的预留空间（token），构造引擎或加载预设时读取。 |
 | `SPINE_RETAIN_TOKENS` | 8192 | 官方大压缩的保留量（token），构造引擎或加载预设时读取；显式 `retainRatio` 优先。 |
 | `SPINE_POINTER_TOKENS` | `SPINE_CHUNK_MAX`（默认 32000） | 单个工具结果超过此 token 数才只留指针。 |
-| `SPINE_MIN_TOKENS` | 20000 | 轮后小切的最低上下文 token 数。 |
+| `SPINE_MIN_TOKENS` | 20000 | 小切的最低上下文 token 数，轮中另有 48,000 的起点。 |
+| `SPINE_MID_TURN` | 开启 | 同轮内在完整工具步骤与下一次模型请求之间小切。设为 `0` 仅保留轮末小切。 |
 | `SPINE_KEEP_ROUNDS` | 3 | 原处保留的最近已结束工具轮数，至少 1 轮；旧非法值回退。 |
 | `SPINE_KEEP_ROUND_TOKENS` | 32000 | 云端收尾的停止线；最近 3 个已结束工具轮始终留在原文。 |
 | `SPINE_CHUNK_MIN` | 1000 | 一刀至少包含的 token 数。 |
@@ -189,7 +222,7 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 
 接管开关只影响未来加载的预设及 `compaction` 隔离组；直接注册预设和 Include 加载的组也按原位换包。新预设按 **预设引擎显式配置 > 根插件显式配置 > 有效环境变量 > 默认值** 取值；已有预设保留加载时的数值，根设置后续修改需要重新加载预设。原生客户端 slot、资源声明和安装方式沿用现有接口。
 
-每个新的 `compact-checkpoint` 只让轮后小切跳过一次，`spine-checkpoint` 不触发这个跳过。
+每个新的 `compact-checkpoint` 只让下一次小切跳过一次，`spine-checkpoint` 不触发这个跳过。
 
 `gate.js` 的官方压缩预设默认使用 `thresholdRatio: 0.8`、`headroomTokens: 65536`、`retainTokens: 8192`，可在启动前用对应环境变量覆盖。这些数值只管官方大压缩，不改小切切点。
 
@@ -211,14 +244,14 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 从 npm 装。headless 和网页是两个 profile，要各装一次。桌面端是另一个 profile，普通 `dsh plugin --profile desktop` 会被拒绝。
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.1.19
-dsh plugin --profile web add dsh-live-compact@1.1.19
+dsh plugin --profile headless add dsh-live-compact@1.1.20
+dsh plugin --profile web add dsh-live-compact@1.1.20
 ```
 
 想先装到本机看版本：
 
 ```sh
-npm install -g dsh-live-compact@1.1.19
+npm install -g dsh-live-compact@1.1.20
 dsh-live-compact --version
 ```
 

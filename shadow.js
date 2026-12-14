@@ -14,7 +14,6 @@ import { performance } from "node:perf_hooks";
 import { getEnvironmentData, isMainThread, setEnvironmentData, threadId, workerData } from "node:worker_threads";
 import {
   constants as fsConstants,
-  chmodSync,
   closeSync,
   existsSync,
   fchmodSync,
@@ -3221,17 +3220,45 @@ export function defaultShadowAccessRunner({
     const plan = shadowAccessPlan(platform);
     const expected = kind === "dir" ? plan.dirMode : plan.fileMode;
     const before = accessEntry(path, kind);
-    chmodSync(before.canonical, expected);
-    const after = accessEntry(path, kind);
-    if (!sameAccessEntry(before, after)) {
+    const displaced = () => {
       const err = new Error("spine: shadow permission target identity changed");
       if (kind === "file" && allowSharedFileDisplacement === true && !isShadowRootOwned()) {
         err.__shadowSharedFileDisplaced = true;
       }
-      throw err;
+      return err;
+    };
+    // Correctly protected paths need no open/chmod. Still verify the name,
+    // object type, link count, identity and mode a second time before use.
+    if ((before.mode & 0o7777n) === BigInt(expected)) {
+      const after = accessEntry(path, kind);
+      if (!sameAccessEntry(before, after)) throw displaced();
+      verifyPosixShadowMode(after.mode, expected, kind);
+      return true;
     }
-    verifyPosixShadowMode(after.mode, expected, kind);
-    return true;
+    // On filesystems without btime, libuv can expose ctime as birthtime.
+    // Keep a live descriptor across chmod so the inode cannot be recycled.
+    // Never weaken the separate persistent identity / Windows ACL checks.
+    const fd = openSync(before.canonical, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW |
+      fsConstants.O_NONBLOCK | (kind === "dir" ? fsConstants.O_DIRECTORY : 0));
+    try {
+      const assertBound = (entry) => {
+        const opened = fstatSync(fd, { bigint: true });
+        const valid = kind === "dir" ? opened.isDirectory() : opened.isFile() && opened.nlink === 1n;
+        if (!valid || !entry.identity || entry.canonical !== before.canonical ||
+            entry.identity !== accessIdentity(opened)) {
+          throw displaced();
+        }
+        return opened.mode;
+      };
+      const mode = assertBound(before);
+      if ((mode & 0o7777n) !== BigInt(expected)) fchmodSync(fd, expected);
+      const after = accessEntry(path, kind);
+      verifyPosixShadowMode(assertBound(after), expected, kind);
+      verifyPosixShadowMode(after.mode, expected, kind);
+      return true;
+    } finally {
+      closeSync(fd);
+    }
   }
 
   if (shadowAccessFused()) {

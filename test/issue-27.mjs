@@ -14,7 +14,7 @@ import { Worker } from "node:worker_threads";
 import { saveShadow } from "../index.js";
 import { shadowSections } from "../plan.js";
 import { captureOwnedToolResult, captureToolResult } from "../raw.js";
-import { CUTS_NAME, ensureShadowDir, flushDrainStats, listShadowEntries, noteShadowWarning, readCutStats, resetShadowAccessState, rotateShadow, shadowFileBody, withShadowRoot, writeShadowFile } from "../shadow.js";
+import { CUTS_NAME, ensureShadowDir, flushDrainStats, listShadowEntries, noteShadowWarning, readCutStats, resetShadowAccessState, rotateShadow, shadowFileBody, tightenShadow, withShadowRoot, writeShadowFile } from "../shadow.js";
 
 const LOCK = ".spine-rotation.lock";
 const OWNER = ".spine-rotation.owner";
@@ -645,8 +645,8 @@ test("the production writer reports a distinct recovery identity conflict throug
 test("native POSIX backup refuses unchanged broad directory and staged file permissions before writing", { skip: process.platform === "win32" }, (t) => {
   const f = fixture(t);
   fs.chmodSync(f.dir, 0o755);
-  withFsMock(t, "chmodSync", (chmod) => (path, mode) => {
-    if (path !== f.dir) return chmod(path, mode);
+  withFsMock(t, "fchmodSync", (chmod) => (fd, mode) => {
+    if (fs.fstatSync(fd).ino !== statSync(f.dir).ino) return chmod(fd, mode);
   }, () => {
     assert.throws(() => ensureShadowDir(f.dir), { code: "ESHADOWACCESS", step: "dir-mode" });
   });
@@ -682,7 +682,13 @@ test("native POSIX staging revalidates the open object after chmod and leaves a 
   let replacement;
   withFsMock(t, "fchmodSync", (chmod) => (fd, mode) => {
     chmod(fd, mode);
-    replacement = join(f.dir, readdirSync(f.dir).find((name) => name.startsWith(".cut-1-aaaaaaaa.txt-")));
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile()) return;
+    const name = readdirSync(f.dir).find((name) => name.startsWith(".cut-1-aaaaaaaa.txt-"));
+    if (!name) return;
+    const named = statSync(join(f.dir, name));
+    if (opened.dev !== named.dev || opened.ino !== named.ino) return;
+    replacement = join(f.dir, name);
     renameSync(replacement, moved);
     writeFileSync(replacement, "replacement", { mode: 0o600 });
   }, () => {
@@ -704,6 +710,7 @@ test("native POSIX staging refuses a changed parent even if the same fd is named
   let temp;
   withFsMock(t, "fchmodSync", (chmod) => (fd, mode) => {
     chmod(fd, mode);
+    if (!fs.fstatSync(fd).isFile()) return;
     temp = readdirSync(parent).find((name) => name.startsWith(".cut-1-aaaaaaaa.txt-"));
     renameSync(parent, original);
     mkdirSync(parent, { mode: 0o700 });
@@ -1712,4 +1719,55 @@ test("explicit root rejects files outside its counted scope and does not charge 
   assert.equal(recalibrated.estimated, undefined);
   assert.equal(recalibrated.used, 0);
   assert.throws(() => withShadowRoot(f.dir, () => withShadowRoot(other.dir, () => {})), (error) => error.code === "ESHADOWBUSY");
+});
+
+test("issue 91: ctime fallback does not invalidate a pinned POSIX chmod", { skip: process.platform === "win32" }, (t) => {
+  const f = fixture(t);
+  configure(t, f);
+  fs.chmodSync(f.dir, 0o755);
+  const fallback = (stat) => (...args) => {
+    const info = stat(...args);
+    if (info?.ctimeNs !== undefined) info.birthtimeNs = info.ctimeNs;
+    return info;
+  };
+  withFsMock(t, "lstatSync", fallback, () => withFsMock(t, "fstatSync", fallback, () => {
+    ensureShadowDir(f.dir);
+    assert.equal(statSync(f.dir).mode & 0o777, 0o700);
+    const raw = captureToolResult({ dir: join(f.dir, "mine"), root: f.dir, toolCallId: "fallback", text: "kept" });
+    assert.equal(raw.ok, true);
+    assert.equal(readFileSync(raw.path, "utf8"), "kept");
+    const meta = raw.path + ".meta.json";
+    for (const file of [raw.path, meta]) fs.chmodSync(file, 0o644);
+    const again = captureToolResult({ dir: join(f.dir, "mine"), root: f.dir, toolCallId: "fallback", text: "kept" });
+    assert.equal(again.ok, true);
+    assert.equal(again.path, raw.path);
+    for (const file of [raw.path, meta]) assert.equal(statSync(file).mode & 0o777, 0o600);
+  }));
+});
+
+test("issue 91: refuse a path replaced during descriptor chmod", { skip: process.platform === "win32" }, (t) => {
+  const f = fixture(t);
+  fs.chmodSync(f.dir, 0o755);
+  withFsMock(t, "fchmodSync", (chmod) => (fd, mode) => {
+    renameSync(f.dir, join(f.base, "old"));
+    mkdirSync(f.dir, { mode: 0o700 });
+    chmod(fd, mode);
+  }, () => assert.throws(() => ensureShadowDir(f.dir), { code: "ESHADOWACCESS" }));
+});
+
+test("issue 91: refuse a swapped file without changing replacement permissions", { skip: process.platform === "win32" }, (t) => {
+  const f = fixture(t);
+  const file = join(f.dir, "target");
+  const moved = join(f.dir, "original");
+  writeFileSync(file, "original");
+  fs.chmodSync(file, 0o644);
+  withFsMock(t, "fchmodSync", (chmod) => (fd, mode) => {
+    renameSync(file, moved);
+    writeFileSync(file, "replacement");
+    fs.chmodSync(file, 0o644);
+    chmod(fd, mode);
+  }, () => assert.throws(() => tightenShadow(file, "file"), { code: "ESHADOWACCESS" }));
+  assert.equal(statSync(moved).mode & 0o777, 0o600);
+  assert.equal(statSync(file).mode & 0o777, 0o644);
+  assert.equal(readFileSync(file, "utf8"), "replacement");
 });

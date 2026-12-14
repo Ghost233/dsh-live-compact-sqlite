@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -111,7 +112,49 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(read_json(self.root/'runs/spine-1/t1.meta.json')['termination'],'spawn_error')
 
 
+def wait_for_offline_cell(proc, root, *, stall=55, limit=300):
+    # Starting 310 fresh interpreters can take longer than 55 s. Only new
+    # per-turn records count as progress. Even steady progress has a hard cap.
+    started = last_progress = time.monotonic()
+    completed = 0
+    try:
+        while True:
+            now = time.monotonic()
+            remaining = min(last_progress + stall, started + limit) - now
+            if remaining <= 0:
+                reason = 'total limit' if now >= started + limit else 'no progress'
+                raise TimeoutError(f'offline cell: {reason} after {completed}/310 turns')
+            try:
+                stdout, stderr = proc.communicate(timeout=min(2, remaining))
+                return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                count = sum(1 for _ in (root/'runs').glob('spine-*/t*.meta.json'))
+                if count > completed:
+                    completed = count
+                    last_progress = time.monotonic()
+    except BaseException:
+        # Let run.py unwind its per-turn cleanup before forcing exit.
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.communicate(timeout=4)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+        raise
+
+
 class CommandTests(unittest.TestCase):
+    def test_offline_cell_bounds_and_reaps_the_runner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for stall, limit, reason in [(0.1, 5, 'no progress'), (5, 0.1, 'total limit')]:
+                command = [sys.executable, '-c', 'import time; time.sleep(10)']
+                with self.subTest(reason=reason), subprocess.Popen(
+                    command, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                ) as proc:
+                    with self.assertRaisesRegex(TimeoutError, reason):
+                        wait_for_offline_cell(proc, Path(tmp), stall=stall, limit=limit)
+                    self.assertIsNotNone(proc.returncode)
+
     def test_exact_offline_fake_all_and_score_commands(self):
         # Real runner entrypoints, 310 fresh fake subprocesses, zero model/network calls.
         with tempfile.TemporaryDirectory() as tmp:
@@ -120,9 +163,10 @@ class CommandTests(unittest.TestCase):
             write_json(specfile,spec(root))
             env=os.environ.copy();env['PYTHONDONTWRITEBYTECODE']='1';env['FAKE_DSH_MODE']='good'
             env.pop('SPINE_COUNT',None)
-            result=subprocess.run([sys.executable,str(HERE/'run.py'),'all','--root',str(root),
-                                   '--spec',str(specfile),'--dsh',FAKE],env=env,
-                                  stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=55)
+            command = [sys.executable, str(HERE/'run.py'), 'all', '--root', str(root),
+                       '--spec', str(specfile), '--dsh', FAKE]
+            with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                result = wait_for_offline_cell(proc, root)
             self.assertEqual(result.returncode,0,result.stderr.decode())
             report=read_json(root/'result.json')
             self.assertEqual(report['complete_turns'],310)

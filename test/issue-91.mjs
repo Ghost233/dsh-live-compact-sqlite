@@ -6,7 +6,8 @@ import { toolPairingBalancedAfter, toolPairingBalancedBefore } from "@deepseek-a
 import { createAssistantMessage, createSystemMessage, createToolResultMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
 import { Session } from "@deepseek-ai/dsh-session";
 import { selectNewestChunk } from "../index.js";
-import { cutCrossesNewerCheckpoint, selectCutIndexes } from "../plan.js";
+import { buildCard, cutCrossesNewerCheckpoint, selectCutIndexes } from "../plan.js";
+import { rawName } from "../raw.js";
 import { readSettings } from "../settings.js";
 import { DECISIONS_NAME, MAINTENANCE_NAME } from "../shadow.js";
 import { fixture, runtime } from "./helpers/runtime.mjs";
@@ -407,4 +408,58 @@ test("issue 91 review: unbalanced oversized items[end] after retreatBefore allow
     selectCutIndexes(items, { engine: "cloud", drain: true, totalTokens: 80000, chunkMax: 32000, pointerMax: 32000 }),
     { start: 1, end: 2, tokens: 13000, gain: 13000 },
   );
+});
+
+const selectionProse = [
+  "## 一、位点层：没有正选择，且有一个易误读之处",
+  "因此，位点层的结论是：**本 23 物种啮齿目面板不支持 TNN 在位点层面的 ω>1 正选择。**",
+  "合起来：**本数据集不支持把 TNN 的任何单位点作为冬眠适应的正选择候选。**",
+];
+
+test("issue 91: scientific selection nouns are not assistant decisions", () => {
+  for (const text of [
+    ...selectionProse, "该结果可能与多样选择有关。", "未检测到正选择或多样选择信号。",
+    "基因在进化过程中经历了正选择。", "正选择和多样选择均无明显证据。", "位点层面不支持正选择。",
+    "ω > 1 的正选择信号。", "本研究发现正选择信号。", "页面的选择列表中有三个元素。",
+  ]) {
+    const card = buildCard("", "", [{ role: "assistant", text }]);
+    assert.deepEqual(card.missing, [], text);
+    assert.equal(card.ok, true);
+  }
+});
+
+test("issue 91: a noun never hides a genuine decision on the same line", () => {
+  for (const text of [
+    "没有正选择。我们选择 SQLite。", "没有正选择，因此决定采用新配置。", "我们选择数据库，未检测到正选择。",
+    "修正选择，保留旧配置。", "我正选择 SQLite。", "正在选择数据库。", "正选择方案并确认。",
+    "没有正选择。我们选择菜单中的第三项。", "选择列表中的第二项。", "我们选择列表作为默认视图。",
+    "正选择候选人。", "正选择基因作为输入。", "我 正选择候选方案。",
+    "我们正选择候选人。", "本轮选择框架 Next.js。", "没有正选择。We decided to keep SQLite.",
+  ]) {
+    const card = buildCard("", "", [{ role: "assistant", text }]);
+    assert.equal(card.ok, false, text);
+    assert.deepEqual(card.missing, [text]);
+  }
+});
+
+test("issue 91: a single eligible scientific span commits with raw backup, a real choice stays visible", async (t) => {
+  const h = runtime(t);
+  const { engine } = h.engine({}, "cloud");
+  for (const decision of [false, true]) {
+    const prose = selectionProse.join("\n") + (decision ? " 我们选择 SQLite。" : "");
+    const text = "INFO fixture heartbeat ok\n".repeat(300);
+    const f = h.use(fixture({ totalTokens: 26000, long: { name: "shell", tokens: 26000, prose, text } }));
+    assert.equal(f.measure().totalTokens, 49000);
+    f.session.append("turn/end", { turn: 1, reason: { kind: "completed" } }, {});
+    h.capture(engine, f);
+    await engine.finishTurn(f.agent(), f.session.snapshotEvents(), { skipCapture: true });
+    assert.equal(readFileSync(join(h.root, f.session.id, rawName("long")), "utf8"), text);
+    assert.equal(f.summaries().length, decision ? 0 : 1);
+    const rows = readFileSync(join(h.root, DECISIONS_NAME), "utf8").trim().split("\n").map(JSON.parse);
+    const last = rows.findLast((row) => row.sid === f.session.id);
+    if (decision) assert.equal(last.subReason, "card-rejected");
+    else assert.equal(last.result, "committed");
+    for (const seq of f.longRound) assert.equal(f.session.surface.nodes.includes(seq), decision);
+    assert.ok(f.session.surface.nodes.includes(f.lastUser));
+  }
 });
