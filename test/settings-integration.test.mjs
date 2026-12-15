@@ -492,3 +492,17 @@ test("import failure fallback keeps full validated stock config and rejects unkn
   await assert.rejects(duplicate.compactNow(), /duplicate model policy/);
   assert.equal(healthyContext.get("compaction", false).config.maxTokens, 4096, "failed construction must preserve other scopes");
 });
+
+test("forceCurrentModel stays plugin-local, supports live changes and is copied into new presets", async t => {
+  const h = host(t);
+  const root = h.engine({ ...stockFields, forceCurrentModel: true });
+  const agent = { session: { requestHeader: () => ({ config: { provider: "test", model: "routed" } }) } };
+  assert.equal(root.engine.summaryRoute(agent).model, "routed");
+  assert.equal(root.engine.summaryRoute(agent).maxTokens, 1024);
+  assert.equal(Object.hasOwn(root.engine.config, "forceCurrentModel"), false);
+  const preset = rewritePresetConfig({ id: "standard", plugins: [{ name: STOCK_ENGINE }] }, true, root.config);
+  assert.equal(preset.plugins[0].config.forceCurrentModel, true);
+  await updateFiberConfig(root, { forceCurrentModel: false });
+  assert.equal(root.engine.summaryRoute(agent), undefined);
+  assert.equal(preset.plugins[0].config.forceCurrentModel, true);
+});

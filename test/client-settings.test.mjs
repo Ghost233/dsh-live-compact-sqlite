@@ -20,6 +20,7 @@ function createSnapshotStore(initial) {
 class ContractModel {
   constructor(scope, specs) {
     this.scope = scope;
+    this.specs = new Map(specs.map(spec => [spec.field, spec]));
     this.names = new Set(specs.map((spec) => spec.field));
     this.drafts = new Map();
     this.listeners = new Set();
@@ -41,7 +42,8 @@ class ContractModel {
   field(name) {
     assert.equal(this.names.has(name), true, `unknown field: ${String(name)}`);
     return { text: this.drafts.get(name) ?? String(this.scope.getSnapshot().value[name]),
-      overridden: this.drafts.has(name), invalid: false };
+      overridden: this.drafts.has(name), invalid: this.drafts.has(name) && name === "forceCurrentModel" &&
+        !this.specs.get(name).parse(this.drafts.get(name)) };
   }
   actions() {
     return {
@@ -61,6 +63,10 @@ class ContractModel {
     this.saving = true; this.publish();
     const ops = [...this.drafts].map(([name, text]) => {
       if (text === "") return { op: "unset", path: [name] };
+      if (name === "forceCurrentModel") {
+        const parsed = this.specs.get(name).parse(text);
+        return { op: "set", path: [name], value: parsed.value };
+      }
       if (name !== "takeoverPresets") return { op: "set", path: [name], value: Number(text) };
       if (text === "true" || text === "false") return { op: "set", path: [name], value: text === "true" };
       try {
@@ -92,7 +98,7 @@ if (upstream) {
 
 function harness({ writable = true, accept = true } = {}) {
   let snapshot = { status: "ready", writable, revision: 7, base: {}, user: {},
-    value: { takeoverPresets: true, minTokens: 20000, pointerTokens: 40000, keepRounds: 3,
+    value: { takeoverPresets: true, forceCurrentModel: false, minTokens: 20000, pointerTokens: 40000, keepRounds: 3,
       chunkMin: 1000, chunkMax: 32000, keepRoundTokens: 32000, bigGate: 650000,
       cooldownMs: 0, thresholdRatio: 0.8, headroomTokens: 65536, retainTokens: 8192, compactionRetries: 0 } };
   const defaults = { ...snapshot.value };
@@ -175,7 +181,7 @@ function harness({ writable = true, accept = true } = {}) {
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 13);
+  assert.equal(ui.fields().length, 14);
   assert.equal(ui.fields()[0].text, "true");
   assert.equal(ui.fields()[0].disabled, false);
   assert.equal(typeof ui.render("summary"), "string");
@@ -244,7 +250,9 @@ test("preset takeover field stages a JSON allowlist", async () => {
   assert.deepEqual(ui.writes[0], { revision: 7, ops: [
     { op: "set", path: ["takeoverPresets"], value: ["standard"] },
   ] });
-  assert.deepEqual(ui.snapshot().value.takeoverPresets, ["standard"]);
+  // The host and the bundle run in separate VM realms.
+  assert.ok(Array.isArray(ui.snapshot().value.takeoverPresets));
+  assert.deepEqual(Array.from(ui.snapshot().value.takeoverPresets), ["standard"]);
   ui.dispose();
 });
 
@@ -253,4 +261,20 @@ test("read-only host disables fields and disposing releases its subscription", (
   assert.equal(ui.fields().every((field) => field.disabled), true);
   ui.dispose();
   assert.equal(ui.listeners.size, 0);
+});
+
+test("forceCurrentModel is a boolean opt-in with validation and reset", async () => {
+  const ui = harness();
+  const field = () => ui.fields().find(entry => entry.id === "live-compact-forceCurrentModel");
+  assert.equal(field().text, "false");
+  assert.equal(field().numeric, false);
+  field().onEdit("other");
+  assert.equal(field().invalid, true);
+  field().onEdit("true");
+  await ui.save();
+  assert.equal(ui.snapshot().value.forceCurrentModel, true);
+  field().onReset();
+  await ui.save();
+  assert.equal(ui.snapshot().value.forceCurrentModel, false);
+  ui.dispose();
 });

@@ -120,7 +120,7 @@ function rollbackRootStockCompaction(replacement) {
   if (!replacement || replacement.committed) return false;
   const { fiber, uid, epoch, key } = replacement;
   const entry = entryOf(fiber);
-  const scope = replacement.current.ctx?.[ISOLATE];
+  const scope = (replacement.current.ctx ?? fiber?.ctx)?.[ISOLATE];
   if (fiber?.uid === null || fiber?.uid !== uid || fiber?._runner?.epoch !== epoch ||
       (fiber?.state !== undefined && ![1, 2].includes(fiber.state)) ||
       (scope && scope.compaction !== key) || entry?.disabled) return false;
@@ -265,9 +265,10 @@ export default class LiveCompactEntry {
     let constructed = false;
     if (!loadError && !skipStock && Engine) {
       let rootStockReplacement = false;
+      let rolledBack = false;
       const rollback = () => {
         releaseCompaction(ctx, previousCompaction, rootStockReplacement?.key);
-        rootStockReplacement?.rollback?.();
+        rolledBack = rootStockReplacement?.rollback?.() === true;
       };
       const commit = (engine, deferred) => {
         if (!isCurrent()) { rollback(); return; }
@@ -281,6 +282,13 @@ export default class LiveCompactEntry {
         if (!installed || installedFiber !== fiber) throw new Error("spine: replacement compaction was not registered");
         const { store, key } = rootStockReplacement;
         restoreStockOnUnload(ctx, rootStockReplacement);
+        // Cordis normally notifies consumers when the old provider leaves
+        // active state. Its slot now belongs to our still-loading provider,
+        // so that notification is skipped. Invalidate the old bindings before
+        // waiting for disposal. Activation will rebind them in the same scope.
+        if (rootStockReplacement.current.dependents?.size) {
+          ctx.reflect.notify(["compaction"]);
+        }
         rootStockReplacement.commit();
         const finishTakeover = () => {
           if (!isCurrent()) return;
@@ -298,6 +306,19 @@ export default class LiveCompactEntry {
       try {
         rootStockReplacement = releaseRootStockCompaction(ctx, { deferDispose: true });
         if (previousCompaction && !rootStockReplacement) throw new Error("spine: compaction already provided by another engine");
+        // Cordis 4.0 clears the shared slot unconditionally when a failed
+        // provider unwinds. Its disposers start in parallel. Recheck after
+        // that deletion and only rebind a still-live, already restored owner.
+        const stock = rootStockReplacement;
+        if (stock?.current?.fiber && !stock.current.ctx && ctx.fiber?.runtime) {
+          ctx.effect(() => async () => {
+            if (!rolledBack) return;
+            await Promise.resolve();
+            if (stock.store[stock.key] === undefined && stock.rollback()) {
+              stock.fiber.ctx.reflect.notify(["compaction"]);
+            }
+          });
+        }
         constructed = true;
         const deferActivation = Boolean(rootStockReplacement && typeof Engine.prototype[CORDIS_INIT] === "function");
         const engine = new Engine(ctx, config, resolvedConfig, { strictActivation: true, deferActivation });

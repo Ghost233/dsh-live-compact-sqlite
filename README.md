@@ -4,7 +4,7 @@
 
 一段对话做久了，读过的日志、跑过的命令和工具输出会越积越多。Live Compact 会在长任务的工具步骤之间和每轮结束时检查，能安全收短的长输出就整理一下。这一步在本机做，无需再请求模型。只替换选中的一段，切点前面的内容保持原样。整理前会备份原文，备份失败就保留原来的内容。
 
-**默认安装 [1.1.20](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.20)**。轮中小切默认开启。需要 Billion Context 接管新压缩并按需只读恢复旧卡的用户，可显式安装 [1.1.15](#按需安装-1115)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
+**默认安装 [1.1.21](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.21)**。轮中小切默认开启。需要 Billion Context 接管新压缩并按需只读恢复旧卡的用户，可显式安装 [1.1.15](#按需安装-1115)。版本变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 姐妹项目
 
@@ -12,12 +12,30 @@
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 同宿主三模型 60 题实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0`，headless / 网页端 / 桌面端) | `v1.1.20` | 区分云端与本地路由、内置 Windows ACL 与多进程独占旋转锁、提供 `dsh-live-compact stats` 统计与国内镜像 | `dsh plugin --profile headless add dsh-live-compact@1.1.20` | 满分 49/60，评分点 1,159/1,173，缓存 92.640%，轮中净减估算 445,459 token（[实测](docs/benchmark-dsh-1.1.20.md)） |
+| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0`，headless / 网页端 / 桌面端) | `v1.1.21` | 区分云端与本地路由、内置 Windows ACL 与多进程独占旋转锁、提供 `dsh-live-compact stats` 统计与国内镜像 | `dsh plugin --profile headless add dsh-live-compact@1.1.21` | 满分 48/60，评分点 1,158/1,173，缓存 92.943%，轮中净减估算 524,805 token（[候选实测](docs/benchmark-dsh-1.1.21.md)） |
 | **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.1.8` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
 
-> 注：两仓均为 WebUniverse 固定 20 题 × 3 模型（60 题 / 1,173 项），但 **DSH 采用每题独立会话串行**、**Pi 采用 20 题单臂连续持久化会话**，各自仅与对应原版宿主对照，不跨宿主直接比较绝对通过率。
+> 注：两仓均为 WebUniverse 固定 20 题 × 3 模型（60 题 / 1,173 项），但 **DSH 采用每题独立会话串行**、**Pi 采用 20 题单臂连续持久化会话**，DSH 本次对照 1.1.20，Pi 对照原版宿主，不跨宿主直接比较绝对通过率。
 
-## 1.1.20 三模型 60 题测评
+## 1.1.21 稳定性修复与三模型 60 题测评
+
+1.1.21 主要修复压缩引擎交接和切换模型后的大压缩路由，减少中文说明句被当作未决决策的情况。轮中小切仍默认开启，切点、重写预算和缓存前缀保护规则保持不变。
+
+![1.1.21 三模型对照](docs/benchmark-dsh-summary-1.1.21.png)
+
+与 1.1.20 对照，三模型各跑相同的 20 题。满分 **49/60 → 48/60**，评分点 **1,159 → 1,158**（共 1,173 项），平均得分率 0.986808 → 0.985787。加权缓存命中率 **92.640% → 92.943%**，未缓存输入 6,767,576 → 6,256,127 token。
+
+轮中小切 20 → 23 次，估算净减 445,459 → 524,805 token，轮中重写估算 255,759 → 307,980 token。答题耗时 18,260.2 → 18,754.1 秒。另有 1 次轮间小切和 47 次末次调用后的收尾，均未计入轮中收益。
+
+- STEP‑5 满分 16 → 15 题，评分点 386 → 386，缓存 91.758% → 90.896%（-0.862 个百分点）。
+- HY4 Flash 满分 19 → 17 题，评分点 388 → 386，缓存 91.929% → 93.746%（+1.817 个百分点）。
+- GLM‑5.3 Flash 满分 14 → 16 题，评分点 385 → 386，缓存 94.514% → 93.913%（-0.602 个百分点）。
+
+60 题实测使用 `8919019`。加入切模型修复后，`8dd2149` 另做三组同题复测，不并入 60 题。最终运行代码 `5be3cc1` 还修复了 Cordis 4.0 接管失败时的回退，做了回归和解包验证，未重跑整套在线题。各版本只跑一轮，结果不能证明普遍提速或提分。
+
+[完整报告](docs/benchmark-dsh-1.1.21.md) · [逐题与逐切数据](docs/benchmark-dsh-1.1.21.json)
+
+## 1.1.20 历史测评
 
 ![1.1.20 三模型对照](docs/benchmark-dsh-summary-1.1.20.png)
 
@@ -68,19 +86,19 @@
 headless：
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.1.20
+dsh plugin --profile headless add dsh-live-compact@1.1.21
 ```
 
 网页端：
 
 ```sh
-dsh plugin --profile web add dsh-live-compact@1.1.20
+dsh plugin --profile web add dsh-live-compact@1.1.21
 ```
 
 想先装到本机看版本：
 
 ```sh
-npm install -g dsh-live-compact@1.1.20
+npm install -g dsh-live-compact@1.1.21
 dsh-live-compact --version
 ```
 
@@ -216,6 +234,12 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 | `SPINE_ENGINE_FAIL` | 无 | **仅供测试**：用 `import`、`construct`、`after-super` 注入引擎故障。 |
 | `SPINE_STOCK_FAIL` | 无 | **仅供测试**：设为 `1` 时禁止回退原版引擎。 |
 
+**额度耗尽后换模型**　切换到仍有额度的模型后，可在会话空闲时执行 `/compact`，也可以直接继续提问。Live Compact 在 DSH 切换检查或会话中读到新选择时，官方大压缩会跟随新模型。若已配置专用摘要模型，默认仍按目标模型的 `modelPolicies` 和全局摘要配置执行。
+
+如需覆盖专用摘要模型，在插件的「高级设置」中将「大压缩强制跟随当前模型」填为 `true` 并保存，也可在 Live Compact 的配置中设置 `forceCurrentModel: true`。默认值为 `false`。开启后，后续官方大压缩始终使用当前会话的模型。换供应商时，待摘要的历史会发送给新供应商。已有预设使用加载时的配置，修改根设置后需重新加载相应预设。
+
+这个功能只适用于已由 Live Compact 接管的引擎。插件不会自行挑选可用账号，也不会在新模型失败后自动重试旧模型。若新模型的上下文窗口容不下待摘要内容，仍可能压缩失败。未向宿主提交模型选择的客户端无法仅凭界面上的模型名切换摘要路由。本地小切仍不调用模型。
+
 设置界面中的数值留空或重置会清除显式覆盖。优先级是：**显式配置 > 有效环境变量 > 默认值**；空串、纯空白和非数字环境变量视为未配置，显式 `0` 仍对允许零值的字段有效。未配置字段可显示为空，旁边的说明列出默认值。
 
 插件小切参数在每次轮后维护开始时取得本引擎的一致快照，保存后下一次维护生效，多个引擎互不覆盖。官方大压缩参数沿用宿主的构造时快照，保存后需要重建引擎或会话。宿主支持的 `retainRatio`、`maxTokens`、摘要模型路由、`modelPolicies`、溢出重试等配置继续由宿主校验并保留；`retainRatio` 与 `retainTokens` 互斥。
@@ -244,14 +268,14 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 从 npm 装。headless 和网页是两个 profile，要各装一次。桌面端是另一个 profile，普通 `dsh plugin --profile desktop` 会被拒绝。
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.1.20
-dsh plugin --profile web add dsh-live-compact@1.1.20
+dsh plugin --profile headless add dsh-live-compact@1.1.21
+dsh plugin --profile web add dsh-live-compact@1.1.21
 ```
 
 想先装到本机看版本：
 
 ```sh
-npm install -g dsh-live-compact@1.1.20
+npm install -g dsh-live-compact@1.1.21
 dsh-live-compact --version
 ```
 

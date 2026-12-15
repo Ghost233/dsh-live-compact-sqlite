@@ -21,7 +21,7 @@ import { Worker } from "node:worker_threads";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext } from "./adapter.js";
-import { DEFAULTS, engineConfig, readSettings } from "./settings.js";
+import { DEFAULTS, engineConfig, forceCurrentModel, readSettings } from "./settings.js";
 import { attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, PRUNE_MARKER, prunedTextContradictsOriginal, rawExcerptText, rawName, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
 import {
@@ -1876,6 +1876,43 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
   return selectOrdinary();
 }
 
+function modelRoute(value) {
+  const { provider, model } = value ?? {};
+  if (typeof provider !== "string" || !provider.trim() || typeof model !== "string" || !model.trim()) return;
+  return { provider, model };
+}
+
+function sameRoute(a, b) {
+  return a?.provider === b?.provider && a?.model === b?.model;
+}
+
+// Headless hosts may not install the API modelSelection projection. Fold
+// only new, session-owned events, caching by Session identity across steps.
+const pendingSelections = new WeakMap();
+function pendingModel(session) {
+  if (!Number.isSafeInteger(session.seq) || typeof session.eventAt !== "function") return;
+  let cursor = pendingSelections.get(session);
+  if (!cursor || cursor.seq > session.seq) {
+    cursor = { seq: session.inheritedEventCount ?? 0 };
+    pendingSelections.set(session, cursor);
+  }
+  while (cursor.seq < session.seq) {
+    const event = session.eventAt(cursor.seq);
+    if (event?.type === "model/selection") {
+      cursor.pending = event.data;
+    } else if (cursor.pending && event?.type === "request/header") {
+      const header = event.data?.header;
+      const used = header?.config;
+      const effort = header?.adapterDefaults?.reasoningEffort === true ? undefined : used?.reasoningEffort;
+      if (sameRoute(used, cursor.pending) && effort === cursor.pending.reasoningEffort) {
+        cursor.pending = undefined;
+      }
+    }
+    cursor.seq++;
+  }
+  return cursor.pending;
+}
+
 export const BIG_GATE = DEFAULTS.bigGate;
 export { isCheckpoint, planMessages, spineCheckpointSource };
 
@@ -1887,6 +1924,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   sessionState = new Map();
   officialSummaryFailures = new WeakMap();
   officialPressureRequests = new WeakSet();
+  switchTargets = new WeakMap();
   // 会话级派生表桶，随会话状态一起建立与释放，不再常驻类级。
   sessionTables = new Map();
   rawSeenOverride = null;
@@ -3857,6 +3895,56 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     } catch {}
   }
 
+  // DSH 0.2.2 calls this directly for a proposed header, bypassing
+  // compactIfNeeded. Earlier hosts only use compactIfNeeded.
+  async compactPressure(agent, header, signal, requireBelowThreshold) {
+    if (!requireBelowThreshold) return super.compactPressure(agent, header, signal, requireBelowThreshold);
+    if (this.standDown?.()) return null;
+    const target = modelRoute(header?.config);
+    if (!target) throw new Error("spine: incomplete model switch target");
+    // A fresh operation signal also isolates agents sharing a caller signal.
+    const owned = this.ownedSignal(signal);
+    this.switchTargets.set(owned.signal, target);
+    try {
+      owned.signal.throwIfAborted();
+      return await super.compactPressure(agent, header, owned.signal, true);
+    } finally {
+      this.switchTargets.delete(owned.signal);
+      owned.dispose?.();
+    }
+  }
+
+  summaryRoute(agent, signal) {
+    const { session } = agent;
+    const current = modelRoute(session.requestHeader?.()?.config);
+    let selected = this.switchTargets.get(signal);
+    if (!selected) {
+      // DSH 0.2.2 exposes an agent-owned reader. Older API hosts expose the
+      // projection directly, while headless hosts may only record events.
+      let pending;
+      if (typeof agent.model?.current === "function") {
+        pending = agent.model.current();
+      } else {
+        const projection = this.hostService("sessionProjections")?.stateOf?.(session, "modelSelection");
+        pending = projection === undefined ? pendingModel(session) : projection.pending;
+      }
+      selected = modelRoute(pending);
+      if (pending != null && !selected) throw new Error("spine: incomplete model selection");
+    }
+    const force = forceCurrentModel(this.liveConfig);
+    const target = selected ?? current ?? modelRoute(agent.options);
+    if (!target) {
+      if (force) throw new Error("spine: no current model for compaction");
+      return;
+    }
+    if (!force && (!selected || sameRoute(current, selected))) return;
+    const policy = this.config.modelPolicies.find(entry => sameRoute(entry, target));
+    const provider = policy?.summarizationProvider ?? this.config.summarizationProvider;
+    const model = policy?.summarizationModel ?? this.config.summarizationModel;
+    const route = !force && provider ? { provider, model } : target;
+    return { ...route, maxTokens: policy?.maxTokens ?? this.config.maxTokens };
+  }
+
   async compactIfNeeded(agent, trigger, signal) {
     if (this.standDown?.()) return null;
     const state = this.stateFor(agent);
@@ -3864,9 +3952,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const target = trigger === "pressure" ? session.requestHeader?.()?.config : undefined;
     const generation = session.surface?.replaceGeneration;
     const backoff = state.officialPressureBackoff;
-    if (!signal?.aborted && target && backoff && backoff.generation === generation &&
-        backoff.provider === target.provider && backoff.model === target.model &&
-        Date.now() < backoff.until && backoff.baseURL === this.providerRoute(agent).baseURL) return null;
+    if (!signal?.aborted && target && backoff && backoff.generation === generation && Date.now() < backoff.until) {
+      const summaryTarget = this.summaryRoute(agent, signal) ?? target;
+      if (sameRoute(backoff, summaryTarget) && backoff.baseURL === this.providerRoute(agent, summaryTarget).baseURL) return null;
+    }
     state.liveAgent = toLiveRef(agent);
     state.localOnly = false;
     this.ensurePruneGuard();
@@ -3887,8 +3976,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           failure && session.surface.replaceGeneration === generation) {
         state.officialPressureBackoff = {
           generation,
-          provider: target.provider,
-          model: target.model,
+          provider: failure.provider,
+          model: failure.model,
           baseURL: failure.baseURL,
           until: Date.now() + PRESSURE_SUMMARY_RETRY_MS,
         };
@@ -3939,16 +4028,16 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
 
   // Preserve explicit URL precedence. Only the exact account provider gets
   // its root settings / launch environment sources and a no-address fallback.
-  providerRoute(agent) {
+  providerRoute(agent, target) {
     const header = agent?.session?.requestHeader?.()?.config || {};
     const context = agent?.session?.requestContext?.() || {};
-    const provider = header.provider || context.provider || "";
-    const model = header.model || context.model || "";
+    const provider = target?.provider || header.provider || context.provider || "";
+    const model = target?.model || header.model || context.model || "";
     const listed = this.listedProviders();
     const baseURL = resolveProviderBaseURL({
       provider,
       model,
-      headerURL: header.baseURL || context.baseURL || "",
+      headerURL: target && !sameRoute(target, header) ? "" : header.baseURL || context.baseURL || "",
       listed,
       layers: this.providerLayers(),
       directory: this.configurableProviders(provider),
@@ -3956,7 +4045,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       launchURL: this.accountLaunchURL(provider),
       catalog: this.catalogProviders(),
     });
-    return { provider, baseURL };
+    return { provider, model, baseURL };
   }
 
   engineFor(agent) {
@@ -5635,10 +5724,20 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
 
   async summarizeOfficial(input, agent, signal) {
     this.recordDecision(this.stateFor(agent), { phase: "official-summary", result: "started" });
-    const route = this.officialPressureRequests.has(signal) ? this.providerRoute(agent) : null;
+    signal?.throwIfAborted();
+    const selected = this.summaryRoute(agent, signal);
+    const route = this.officialPressureRequests.has(signal) ? this.providerRoute(agent, selected) : null;
     let result;
     try {
-      result = await super.summarize(input, agent, signal);
+      if (selected) {
+        // The stock summarizer reads config and ctx only. Pass a per-call
+        // resolved policy, never edit the live engine or durable request header.
+        const config = { ...this.config, modelPolicies: [], maxTokens: selected.maxTokens,
+          summarizationProvider: selected.provider, summarizationModel: selected.model };
+        result = await super.summarize.call({ ctx: this.ctx, config }, input, agent, signal);
+      } else {
+        result = await super.summarize(input, agent, signal);
+      }
     } catch (error) {
       if (route && error instanceof Error) this.officialSummaryFailures.set(error, route);
       throw error;

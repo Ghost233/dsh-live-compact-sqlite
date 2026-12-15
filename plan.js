@@ -1416,6 +1416,8 @@ function hasProtectedToolFact(line) {
 // Inspect each occurrence separately. A scientific noun on the same line as
 // a choice must not authorize dropping the choice. Keep ambiguous verbs.
 function isSelectionNoun(before, after) {
+  // A definition can name a bias. "选择偏差最小的版本" is still an action.
+  if (/(?:介绍|说明|讨论|解释)了?$/.test(before) && /^偏差的定义(?:$|[，。；、：,.!?！？])/u.test(after)) return true;
   if (/^(?:器|框(?!架)|项(?!目)|菜单|列表|符(?!合))/.test(after)) {
     // 选择菜单 can describe a widget or an action such as 选择菜单中的第三项.
     if (/^(?:菜单|列表|项|框|符)(?:中的|里的|内的|的第|第|作为|而非|之一)/.test(after)) return false;
@@ -1424,6 +1426,11 @@ function isSelectionNoun(before, after) {
   if (!/(?:正|多样)$/.test(before)) return false;
   // 正 alone can mean "currently" (我正选择). Never ignore a following
   // object such as 候选人 or an action like 选择基因作为输入.
+  // Require both a descriptive context and a noun ending. In particular,
+  // "我正选择相关文件" must not be mistaken for a correlation.
+  if (/(?:与|和)(?:正|多样)$/.test(before) && /^相关(?:$|[，。；、：,.!?！？])/u.test(after)) return true;
+  if (/(?:讨论|对比|比较|分析)了?(?:正|多样)$/.test(before) &&
+      /^(?:[与和或](?:正|多样)选择)?(?:信号|压力|证据)?(?:$|[，。；、：,.!?！？])/u.test(after)) return true;
   const qualifier = /(?:没有|未发现|未检测到|发现了?|检测到|不支持|受到|经历了?|适应的|基因的|位点的|进化的|生物学的|[ωΩ]\s*[>＞]\s*1\s*的?)(?:正|多样)$/u;
   const boundary = /(?:^|[\s，。；、：,:;（“「【]|与|和|或)(?:正|多样)$/u;
   if (qualifier.test(before)) {
@@ -1436,7 +1443,17 @@ function isSelectionNoun(before, after) {
 function unresolvedAssistantDecision(line) {
   const text = String(line || "");
   if (/方案\s*[A-Za-z0-9]/.test(text)) return true;
-  if (/(?:决定|采用|选用|固定为|改用|切换到|定为)/.test(text)) return true;
+  if (/(?:采用|选用|固定为|改用|切换到|定为)/.test(text)) return true;
+  // Only exempt a complete causal clause with an explicit non-agent subject.
+  // Keep checking every other occurrence, including on the same line.
+  for (const { index } of text.matchAll(/决定/g)) {
+    const start = Math.max(0, index - 24);
+    const before = text.slice(start, index);
+    const after = text.slice(index + 2, index + 18);
+    if ((start && !/[。！？；]/u.test(before)) ||
+        !/(?:^|[。！？；])\s*(?:这个|该|这些|上述)?(?:因素|参数|变量|条件|系数)$/u.test(before) ||
+        !/^了(?:数值|取值|变化|适用)范围(?:$|[，。；,.!?！？])/u.test(after)) return true;
+  }
   for (const { index } of text.matchAll(/选择/g)) {
     // Bound the context even for very long tool-adjacent assistant lines.
     const before = text.slice(Math.max(0, index - 24), index);

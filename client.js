@@ -35,6 +35,15 @@ window.__ModuleLoader__.load({
         return { kind: "set", value: raw };
       },
     };
+    const FORCE_FIELD = {
+      field: "forceCurrentModel",
+      format: (value) => String(value === true),
+      parse: (text) => {
+        const raw = text.trim();
+        if (!raw) return { kind: "clear" };
+        if (raw === "true" || raw === "false") return { kind: "set", value: raw === "true" };
+      },
+    };
     const LABELS = {
       minTokens: ["起切 token 数", "默认 20000"],
       pointerTokens: ["大结果只留指针", "0 = 跟随一刀上限"],
@@ -51,6 +60,9 @@ window.__ModuleLoader__.load({
     };
 
     const zh = {
+      forceCurrentModel: "大压缩强制跟随当前模型",
+      forceHint: "填 true 可覆盖专用摘要模型，历史内容将发送给当前所选模型的供应商。默认 false，未指定摘要模型时也会跟随会话切换。",
+      forceInvalid: "请填 true 或 false，留空恢复默认。",
       takeoverPresets: "接管官方预设",
       takeoverHint: "填 true/false，或填 JSON 数组（例如 [\"standard\"]）限制接管的预设。保存后仅影响新加载的预设；已有会话需重建。",
       takeoverArrayHint: "JSON 数组：只接管列出的 preset ID；也可填 true 或 false。",
@@ -67,6 +79,9 @@ window.__ModuleLoader__.load({
       unavailableHost: "宿主没有提供这一项配置",
     };
     const en = {
+      forceCurrentModel: "Force compaction to use the selected model",
+      forceHint: "Enter true to override a dedicated summary model and send history to the selected provider. Default false follows switches when no summary model is pinned.",
+      forceInvalid: "Enter true or false, or leave blank to reset.",
       takeoverPresets: "Take over official presets",
       takeoverHint: "Enter true/false, or a JSON array such as [\"standard\"] to limit takeover. Applies to newly loaded presets after saving; recreate existing sessions.",
       takeoverArrayHint: "JSON array: only the listed preset IDs are taken over; true and false are also accepted.",
@@ -134,7 +149,20 @@ window.__ModuleLoader__.load({
       section(GROUPS[0]),
       h("details", null,
         h("summary", null, t("advanced")),
-        section(GROUPS[1])));
+        section(GROUPS[1]),
+        h(SettingsValueField, {
+          id: "live-compact-forceCurrentModel",
+          label: t("forceCurrentModel"),
+          hint: t("forceHint"),
+          numeric: false,
+          disabled: !state.writable || state.saving,
+          overriddenLabel: t("overridden"),
+          resetLabel: t("reset"),
+          invalidLabel: t("forceInvalid"),
+          ...state.forceCurrentModel,
+          onEdit: (text) => props.edit("forceCurrentModel", text),
+          onReset: () => props.resetField("forceCurrentModel"),
+        })));
     }
 
     return {
@@ -142,9 +170,10 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         const t = ctx.locale.bind("liveCompact");
         ctx.effect(() => ctx.locale.register("liveCompact", { zh, en }), "live-compact: settings dictionary");
-        const model = new SettingsFormModel(ctx.configForms.get(NS), [PRESET_FIELD, ...KEYS.map(settingsNumberField)]);
+        const model = new SettingsFormModel(ctx.configForms.get(NS), [PRESET_FIELD, FORCE_FIELD, ...KEYS.map(settingsNumberField)]);
         const store = model.bind(() => ({
           ...model.shell(),
+          forceCurrentModel: model.field("forceCurrentModel"),
           takeoverPresets: model.field("takeoverPresets"),
           ...Object.fromEntries(KEYS.map((name) => [name, model.field(name)])),
         }));

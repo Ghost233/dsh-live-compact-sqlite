@@ -148,3 +148,24 @@ test("desktop bundle fallback restores stock when replacement construction fails
   assert.equal(stock.ctx.fiber.store.compaction, stock);
   assert.equal(disposed, false);
 });
+
+test("legacy rollback refuses an original provider that moved to a different scope", () => {
+  const isolate = Symbol.for("cordis.isolate");
+  const key = Symbol("compaction");
+  const store = {};
+  const root = { [isolate]: { compaction: key }, reflect: { store }, fiber: {} };
+  const fiber = {
+    ctx: { [isolate]: { compaction: key } },
+    entry: { options: { name: STOCK_ENGINE } },
+    store: {},
+  };
+  const stock = { fiber };
+  store[key] = fiber.store.compaction = stock;
+  const replacement = releaseRootStockCompaction(root, { deferDispose: true });
+  assert.equal(replacement.rollback(), true);
+  // Cordis 4.0 clears this slot when the failed provider unwinds.
+  delete store[key];
+  fiber.ctx[isolate].compaction = Symbol("new scope");
+  assert.equal(replacement.rollback(), false);
+  assert.equal(store[key], undefined);
+});

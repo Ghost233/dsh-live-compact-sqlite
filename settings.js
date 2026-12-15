@@ -47,7 +47,7 @@ const ENGINE_ENV = Object.freeze({
   headroomTokens: "SPINE_HEADROOM_TOKENS",
   retainTokens: "SPINE_RETAIN_TOKENS",
 });
-const PLUGIN_KEYS = new Set(["takeoverPresets", ...Object.keys(DEFAULTS)]);
+const PLUGIN_KEYS = new Set(["takeoverPresets", "forceCurrentModel", ...Object.keys(DEFAULTS)]);
 
 /** 只剥离本插件字段；其余字段（包括未知键）交给实际安装的 stock 校验。 */
 export function engineConfig(config = {}, env = process.env) {
@@ -71,6 +71,10 @@ const finite = (value) => {
   const number = Number(source);
   return Number.isFinite(number) ? number : undefined;
 };
+
+export function forceCurrentModel(config) {
+  return plain(config?.forceCurrentModel) === true;
+}
 
 export function readSettings(config = {}, env = process.env) {
   const next = {};
@@ -107,6 +111,9 @@ export function configSchema(z, stockSchema) {
     ])),
     takeoverPresets: z.union([z.boolean(), z.array(z.string())]).default(true)
       .description("接管官方预设中的压缩引擎；可填 false 或 preset ID 数组限制接管范围。修改后只影响新加载的预设，已有会话需重建。")
+      .volatile(),
+    forceCurrentModel: z.boolean().default(false)
+      .description("强制官方大压缩跟随当前会话所选模型，覆盖专用摘要模型。开启后历史内容可能发送至新供应商。")
       .volatile(),
     minTokens: count(0)
       .description("轮后小切的起点，上下文到这个 token 数才切一刀。")
