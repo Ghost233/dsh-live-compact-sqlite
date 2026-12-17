@@ -5902,6 +5902,37 @@ test("Round 23 invariants: owned root refuses contradicting dead/orphan raw, kno
   }
 });
 
+for (const batch of [false, true]) {
+  test(`issue 80: retry a transient recovery read without trusting stale bytes (batch=${batch})`, (t) => {
+    const h = runtime(t);
+    const f = h.use(fixture({ totalTokens: 18000, long: { name: "shell", tokens: 3000 } }));
+    const { engine } = h.engine({}, "local");
+    const dir = join(h.root, f.session.id);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const text = f.session.eventAt(f.longRound[1]).data.message.content[0].text;
+    const saved = captureOwnedToolResult({ dir, root: h.root, toolCallId: "long", text });
+    assert.equal(saved.ok, true);
+    const key = engine.rawKey(f.session, "long");
+    const recover = () => batch
+      ? engine.recoverVisibleRawBatch(f.session, {}, 0, 1, ["long"])
+      : engine.recoverVisibleRaw(f.session);
+    const transient = { ok: false, reason: "unwritable", toolCallId: "long", retryable: true, aclVerified: false };
+    engine.rawSeen.set(key, transient);
+    recover();
+    assert.equal(engine.rawSeen.get(key).ok, false, "capture failures still require capture to retry");
+    engine.rawSeen.set(key, { ...transient, recovered: true });
+    const result = recover();
+    if (batch) assert.equal(result.progressed, true);
+    assert.equal(engine.rawSeen.get(key).ok, true);
+    assert.equal(engine.rawSeen.get(key).sha256, saved.sha256);
+    assert.equal(engine.rawSeen.get(key).aclVerified, false);
+    engine.rawSeen.set(key, { ...transient, recovered: true });
+    writeFileSync(saved.path, "changed");
+    recover();
+    assert.equal(engine.rawSeen.get(key).ok, false, "retry must recheck bytes and metadata");
+  });
+}
+
 test("Round 24 invariants: owned guard refuses extending unmarked original (incl empty), depth-9 valid replacement succeeds, transient unverified recovers & rewinds cursor & throws post-summarize, claim rollback & unlink-fail retry clean up, ancestor A->B->A swap refused, 2-link hardlink stays retryable, second host module owner stays live, limit=1 batch does at most 1 rawSeen write", async (t) => {
   // 1. Owned guard MUST NOT extend a complete unmarked original (neither prefix nor empty "")!
   const h1 = runtime(t);
@@ -6101,6 +6132,8 @@ test("Round 24 invariants: owned guard refuses extending unmarked original (incl
     const rec5 = eng5.rawSeen.get(eng5.rawKey(f5.session, "long"));
     assert.equal(rec5?.ok, false, "ancestor A->B->A substitution during recovery must be refused");
     assert.equal(rec5?.retryable, true);
+    eng5.recoverVisibleRaw(f5.session);
+    assert.equal(eng5.rawSeen.get(eng5.rawKey(f5.session, "long"))?.ok, true, "revalidate on a stable directory");
   }
 
   // 6. Normal 2-link hardlink publication during recoverVisibleRaw MUST return retryable: true (never sticky refusal)!

@@ -22,7 +22,7 @@ import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext } from "./adapter.js";
 import { DEFAULTS, engineConfig, forceCurrentModel, readSettings } from "./settings.js";
-import { attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
+import { attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, PRUNE_MARKER, prunedTextContradictsOriginal, rawExcerptText, rawName, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
 import {
   ensureShadowDir,
@@ -308,7 +308,7 @@ function midTurnSkipReason(chunk, total, framed, spent) {
   const saved = chunk.tokens - framed;
   const rewrite = Math.max(0, total - saved - chunk.prefix);
   if (![total, chunk.tokens, chunk.prefix, framed, spent, saved, rewrite].every(Number.isFinite) ||
-      framed < 0 || chunk.prefix < 0 || chunk.prefix + chunk.tokens > total) return "invalid-estimate";
+      framed <= 0 || chunk.prefix < 0 || chunk.prefix + chunk.tokens > total) return "invalid-estimate";
   if (saved < MID_TURN_MIN_GAIN) return "low-gain";
   if (rewrite > saved) return "rewrite-cost";
   if (spent + rewrite > MID_TURN_REWRITE_LIMIT) return "rewrite-budget";
@@ -805,6 +805,13 @@ function failShadowWorker(entry, error) {
     .catch(() => {});
 }
 
+// A recovery read can fail while the directory is changing. Only retry
+// recovery-originated "unwritable" records here. Capture owns write retries.
+function retryCachedRecovery(record) {
+  return record.retryable && (record.reason === "hash-mismatch" || record.reason === "unreadable-file" ||
+    (record.reason === "unwritable" && record.recovered === true && record.ok === false));
+}
+
 function recoveryRetryable(record, dir, toolCallId) {
   if (record?.retryable === true || record?.reason === "unwritable") return true;
   // A raw body without its metadata marker is an incomplete publication. If
@@ -1280,13 +1287,13 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
   const spanPieces = (spanStart, spanEnd) => {
     const pieces = [];
     let pendingCommand = "";
-    const callSeqs = new Map();
+    const surfaceCalls = new Map();
     for (let index = 0; index < nodes.length; index += 1) {
       const event = session.eventAt(nodes[index]);
       const command = commandFromCall(event);
       if (command) pendingCommand = command;
       for (const block of event?.data?.message?.content || []) {
-        if (block?.type === "tool-call" && block.id) callSeqs.set(block.id, nodes[index]);
+        if (block?.type === "tool-call" && block.id) surfaceCalls.set(block.id, { seq: nodes[index], block });
       }
       if (index < spanStart || index > spanEnd) continue;
       // The host republishes these native snapshots when their surface nodes
@@ -1296,6 +1303,15 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
       const toolCallId = event?.data?.message?.toolCallId || "";
       const call = toolCallId ? context.calls?.get?.(toolCallId) : null;
       const isTool = event?.type === "tool/result";
+      const paired = toolCallId ? surfaceCalls.get(toolCallId) : undefined;
+      // The session-wide index keeps the first occurrence of a reused ID.
+      // Never attach its file label to a different call on the current surface.
+      let filePath;
+      if (context.midTurn && isTool && call?.filePath && paired?.block.name === call.name) {
+        const args = parseToolArguments(paired.block.arguments);
+        const target = args.file_path || args.path || args.filePath;
+        if (target === call.filePath) filePath = target;
+      }
       const looked = isTool && context.rawLookup && toolCallId ? (context.rawLookup(toolCallId) || { ok: false, toolCallId }) : null;
       const excerpt = isTool ? rawExcerptText(eventText(session, nodes[index]), looked) : { text: eventText(session, nodes[index]) };
       const text = excerpt.text;
@@ -1307,10 +1323,10 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
         isError: Boolean(event?.data?.message?.isError || event?.data?.isError),
         command: call?.command || (event?.type === "tool/result" ? pendingCommand : ""),
         name: call?.name || "",
-        filePath: context.midTurn && callSeqs.has(toolCallId) ? call?.filePath : undefined,
+        filePath,
         toolCallId,
         seq: nodes[index],
-        callSeq: toolCallId ? callSeqs.get(toolCallId) : undefined,
+        callSeq: paired?.seq,
         turn: Number.isInteger(event?.data?.turn) ? event.data.turn : call?.turn,
         backgroundStart: event?.type === "tool/result" && Boolean(backgroundJobId(text)),
         raw: looked ? (excerpt.raw?.ok ? excerpt.raw : { ok: false, toolCallId }) : undefined,
@@ -1327,7 +1343,11 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     }
     return bits.join("\n");
   };
-  const extras = { jobs: context.jobs || [], midTurn: context.midTurn === true };
+  const extras = {
+    jobs: context.jobs || [],
+    midTurn: context.midTurn === true,
+    cwd: context.midTurn === true ? session.header?.cwd : undefined,
+  };
   const items = nodes.map((seq, index) => {
     const event = session.eventAt(seq);
     const type = event?.type === "user/message" ? "user"
@@ -3369,7 +3389,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             if (midTurn || !drain) break;
           }
           if (observation) observation.cuts = drainNotes.filter((note) => note.kind === "cut" && note.saved > 0).length;
-          if (drainNotes.length) flushDrainStats(shadowDirectory(), drainNotes, { sid: state.key, drain });
+          if (drainNotes.length) flushDrainStats(shadowDirectory(), drainNotes, {
+            sid: state.key, drain, trigger: midTurn ? "mid-turn" : "turn-end", stepEndSeq: options.stepEndSeq,
+          });
           if (!midTurn) {
             state.turnBase = measurement.totalTokens;
             state.maxTurnGrowth = 0;
@@ -3748,6 +3770,11 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       let rawOutput = summarized.rawOutput;
       let checkpointMessage = buildCheckpointMessage(summary);
       let framedTokens = measureFramed(checkpointMessage);
+      // With no reliable base cost we cannot establish that the cut shrinks.
+      if (!budget && (!Number.isFinite(framedTokens) || framedTokens <= 0)) {
+        this.ctx.logger?.warn?.("spine cut skipped: invalid checkpoint token estimate");
+        return false;
+      }
       if (process.env.SPINE_CARD_USAGE === "1" && chunk.pointerOnly !== true && Array.isArray(summary) &&
           !exceedsBudget(framedTokens)) {
         let contextWindow;
@@ -3755,8 +3782,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const totalTokens = options.totalTokens;
         if (typeof totalTokens === "number" && Number.isFinite(totalTokens) && totalTokens >= 0 &&
             typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow > 0) {
-          const baseFramedTokens = typeof framedTokens === "number" && Number.isFinite(framedTokens) ? framedTokens : 0;
-          const usedTokens = Math.max(0, totalTokens - chunk.tokens + baseFramedTokens);
+          const usedTokens = Math.max(0, totalTokens - chunk.tokens + framedTokens);
           let inserted = false;
           const candidateSummary = summary.map((block) => {
             if (inserted || block?.type !== "text" || typeof block.text !== "string") return block;
@@ -3767,8 +3793,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           });
           if (inserted) {
             const candidateMessage = buildCheckpointMessage(candidateSummary);
-            const candidateFramedTokens = measureFramed(candidateMessage);
-            if (!exceedsBudget(candidateFramedTokens)) {
+            // The opt-in snapshot must never invalidate an approved base card.
+            let candidateFramedTokens;
+            try { candidateFramedTokens = measureFramed(candidateMessage); } catch {}
+            if (Number.isFinite(candidateFramedTokens) && candidateFramedTokens > 0 && !exceedsBudget(candidateFramedTokens)) {
               if (Array.isArray(rawOutput) && rawOutput.length === summary.length &&
                   rawOutput.every((entry, idx) => entry === summary[idx] ||
                     (entry?.type === "text" && summary[idx]?.type === "text" && entry.text === summary[idx].text))) {
@@ -4963,7 +4991,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       }
       const trustedBefore = this.trustedRawIdentities?.get(mapKey);
       if (trustedBefore?.path && join(dir, rawName(id)) !== trustedBefore.path) continue;
-      if (existingCached && !(existingCached.retryable && (existingCached.reason === "hash-mismatch" || existingCached.reason === "unreadable-file"))) {
+      if (existingCached && !retryCachedRecovery(existingCached)) {
         if (existingCached.ok && session?.surface?.nodes) {
           surfaceTexts ||= this.surfaceTextsById(session);
           const surfaceState = this.inspectVisibleSurface(id, existingCached, surfaceTexts, session);
@@ -5129,7 +5157,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         processed += 1;
         continue;
       }
-      if (existingCached && !(existingCached.retryable && (existingCached.reason === "hash-mismatch" || existingCached.reason === "unreadable-file"))) {
+      if (existingCached && !retryCachedRecovery(existingCached)) {
         if (existingCached.ok && session?.surface?.nodes) {
           surfaceTexts ||= this.surfaceTextsById(session);
           const surfaceState = this.inspectVisibleSurface(id, existingCached, surfaceTexts, session);

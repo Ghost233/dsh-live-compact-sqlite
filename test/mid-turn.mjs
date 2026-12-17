@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { selectNewestChunk } from "../index.js";
+import { indexToolCalls } from "../plan.js";
+import { Session } from "@deepseek-ai/dsh-session";
 import { fixture, runtime } from "./helpers/runtime.mjs";
 
-function setup(t, { enabled = null, config = {}, tokens = 52000, kind = "cloud", longReads = false } = {}) {
+function setup(t, { enabled = null, config = {}, tokens = 52000, kind = "cloud", longReads = false, cwd, targets } = {}) {
   const prev = process.env.SPINE_MID_TURN;
   if (enabled === null) delete process.env.SPINE_MID_TURN;
   else process.env.SPINE_MID_TURN = enabled;
@@ -16,7 +19,8 @@ function setup(t, { enabled = null, config = {}, tokens = 52000, kind = "cloud",
     yield { type: "text-delta", index: 0, text: "Summary from the host" };
     yield { type: "finish", reason: { kind: "stop" } };
   } });
-  const f = h.use(fixture({ totalTokens: tokens - 8 * 3600 - 240 }));
+  const session = cwd ? Session.create("file-label", [], { ...Session.create("file-label").header, cwd }) : undefined;
+  const f = h.use(fixture({ session, totalTokens: tokens - 8 * 3600 - 240 }));
   const { engine, ctx } = h.engine({ auto: true, ...config }, kind);
   const agent = { ...f.agent(), status: "running", options: {}, runMaintenance() { assert.fail("idle-only API"); } };
   ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 1000000 } });
@@ -26,7 +30,7 @@ function setup(t, { enabled = null, config = {}, tokens = 52000, kind = "cloud",
   add("request/header", { header: { config: { provider: "test", model: "no-network", maxTokens: 16384 } }, reason: "initial" });
   for (let step = 1; step <= 8; step++) {
     add("step/start", { turn: 2, step });
-    f.round("tool-" + step, { turn: 2, tokens: 3600, name: longReads || step === 8 ? "read" : "shell" });
+    f.round("tool-" + step, { turn: 2, tokens: 3600, filePath: targets?.[step - 1], name: longReads || step === 8 ? "read" : "shell" });
     add("step/end", { turn: 2, step });
   }
   h.capture(engine, f);
@@ -53,7 +57,13 @@ test("default pre-step makes exactly one cut before the next request and keeps f
   await run();
   assert.equal(f.summaries().length, 1);
   const rows = readFileSync(join(h.root, "spine-decisions.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
-  assert.equal(rows.find(r => r.phase === "cut" && r.result === "committed")?.trigger, "mid-turn");
+  const decision = rows.find(r => r.phase === "cut" && r.result === "committed");
+  assert.equal(decision?.trigger, "mid-turn");
+  const cut = JSON.parse(readFileSync(join(h.root, "spine-cuts.jsonl"), "utf8"));
+  assert.equal(cut.trigger, "mid-turn");
+  assert.ok(Number.isSafeInteger(cut.stepEndSeq));
+  assert.equal(cut.stepEndSeq, decision.stepEndSeq);
+  assert.equal(cut.saved, decision.saved);
   await engine.runTurnStoppingMaintenance(agent, controller.signal, 2);
   assert.ok(state.lastStoppingTurnStartSeq >= 0);
 });
@@ -426,6 +436,23 @@ test("a final card cost veto skips cleanly without spending the turn budget", as
   assert.equal(rows.at(-1).result, "completed");
 });
 
+test("an invalid final mid-turn estimate does not reserve budget or emit a cut", async t => {
+  const { engine, agent, ctx, f, run, h } = setup(t);
+  const before = f.session.seq;
+  const summarize = engine.summarize.bind(engine);
+  engine.summarize = async (...args) => {
+    const summary = await summarize(...args);
+    ctx.tokenMeter.estimateMessage = () => NaN;
+    return summary;
+  };
+  await run();
+  assert.equal(f.session.seq, before);
+  assert.deepEqual(engine.stateFor(agent).midTurnBudget.charges, []);
+  const rows = readFileSync(join(h.root, "spine-decisions.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  assert.ok(rows.some(row => row.trigger === "mid-turn" && row.reason === "invalid-estimate"));
+  assert.equal(rows.some(row => row.result === "committed"), false);
+});
+
 test("a flush failure after surface replacement still charges the rewrite", async t => {
   const { engine, agent, ctx, f, run, h } = setup(t);
   ctx.sessions.flush = async () => { throw new Error("unexpected loss of persistence"); };
@@ -489,4 +516,50 @@ test("a real pre-step checkpoint records a file target from its actual tool-call
   const text = f.summaries()[0].data.summary[0].text;
   assert.match(text, /read.*ledger\.txt.*seq \d+ -> result \d+.*\[tool-1\]/);
   assert.doesNotMatch(text, /file_path/);
+});
+
+test("a pre-step checkpoint links absolute file calls only below the session workspace", async t => {
+  const cwd = "/tmp/team/project";
+  const targets = [cwd + "/src/a.ts", cwd + "/test/a.ts", cwd + "-old/src/b.ts",
+    cwd + "/../other/c.ts", cwd + "/config/credentials.json"];
+  const { run, f } = setup(t, { longReads: true, cwd, targets });
+  await run();
+  const text = f.summaries()[0].data.summary[0].text;
+  assert.match(text, /read.*"src\/a\.ts".*\[tool-1\]/);
+  assert.match(text, /read.*"test\/a\.ts".*\[tool-2\]/);
+  for (const id of [3, 4, 5]) assert.match(text, new RegExp("read.*seq .*\\[tool-" + id + "\\]"));
+  assert.doesNotMatch(text, /team|project|b\.ts|c\.ts|credentials/);
+});
+
+test("mid-turn workspace labels fail closed for ambiguous or sensitive paths", async () => {
+  const { buildCard } = await import("../plan.js");
+  const tool = { role: "tool", name: "edit", command: "edit", callSeq: 3, seq: 4, turn: 2, text: "OK", toolCallId: "edit-1" };
+  const card = (cwd, filePath, fields = {}) => buildCard("", "", [{ ...tool, filePath, ...fields }], { midTurn: true, cwd }).text;
+  const win = "C:\\Users\\test\\Project";
+  assert.equal(card(win, win + "\\src\\组件.tsx"), card(undefined, "src/组件.tsx"));
+  for (const [cwd, path] of [
+    [undefined, "/work/a.ts"], ["/", "/work/a.ts"], ["C:\\", "C:\\work\\a.ts"],
+    ["//server/share", "//server/share/a.ts"], ["\\\\server\\share", "\\\\server\\share\\a.ts"],
+    ["/work/../ext", "/work/../ext/a.ts"], ["/work", "/work//src/a.ts"], ["/work", "/work/./a.ts"],
+    ["/work", "/work/private.key"], ["/work", "/work/.env"], ["/work", "/work/" + "a".repeat(81)],
+    ["/work", "/work/a\nb.ts"], ["/work", "/work/src\\a.ts"], [win, win + "\\..\\a.ts"],
+    [win, win + "\\src/a.ts"], [win, win + "\\src\\token.json"], [win, win + "\\file:meta"],
+  ]) assert.equal(card(cwd, path), card(), path);
+  assert.doesNotMatch(card("/work", "/work/a.ts", { callSeq: undefined }), /a\.ts/);
+  assert.doesNotMatch(card("/work", "/work/a.ts", { name: "bash" }), /a\.ts/);
+});
+
+test("a stale call index cannot attribute another file to a reused ID", t => {
+  const cwd = "/tmp/project";
+  const { f } = setup(t, { longReads: true, cwd, targets: [cwd + "/live.ts", cwd + "/other.ts"] });
+  const calls = indexToolCalls(f.session.snapshotEvents());
+  calls.get("tool-1").filePath = cwd + "/stale.ts";
+  calls.get("tool-2").name = "write";
+  const measured = f.measure();
+  const chunk = selectNewestChunk(f.session, measured, f.session.id, {
+    midTurn: true, calls, engine: "cloud", totalTokens: measured.totalTokens,
+  });
+  assert.match(chunk.card.text, /seq .*\[tool-1\]/);
+  assert.match(chunk.card.text, /seq .*\[tool-2\]/);
+  assert.doesNotMatch(chunk.card.text, /stale\.ts|other\.ts/);
 });

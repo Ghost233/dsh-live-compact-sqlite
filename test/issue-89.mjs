@@ -51,7 +51,7 @@ test("issue 89: insertCardUsageLine places snapshot right after Matched lines he
   assert.equal(insertCardUsageLine(pointer, { usedTokens: 50000, contextWindow: 200000 }), pointer);
 });
 
-async function runSingleCommit(t, { envValue, contextWindow, estimateMessage, drain = false, pointerOnly = false, prefix = 0 }) {
+async function runSingleCommit(t, { envValue, contextWindow, estimateMessage, expectSkip = false, drain = false, pointerOnly = false, prefix = 0 }) {
   setUsageEnv(t, envValue);
   const h = runtime(t);
   const f = h.use(fixture({
@@ -82,10 +82,17 @@ async function runSingleCommit(t, { envValue, contextWindow, estimateMessage, dr
   const state = engine.stateFor(agent);
   state.localOnly = true;
   state.approvedCard = adjusted.card;
+  const before = [...f.session.surface.nodes];
   const committed = await engine.commitSelectedSpan(agent, adjusted, new AbortController().signal, {
     drain,
     totalTokens: 500000,
   });
+  if (expectSkip) {
+    assert.equal(committed, false);
+    assert.deepEqual(f.session.surface.nodes, before);
+    assert.equal(f.summaries().length, 0);
+    return;
+  }
   assert.notEqual(committed, false);
   const summaryEvent = f.summaries().at(-1);
   const summaryText = summaryEvent.data.summary.map((b) => b.text).join("\n");
@@ -175,4 +182,30 @@ test("issue 89 review: guards null input, Infinity ratio, duplicate insertion, a
   engine.stateFor(agent).approvedCard = chunk.card;
   await engine.commitSelectedSpan(agent, chunk, new AbortController().signal, { totalTokens: 60000 });
   assert.equal(f.summaries().at(-1).data.summary.map((b) => b.text).join("\n").includes("上下文快照"), false);
+});
+
+test("issue 89: a failed optional snapshot estimate preserves the verified card", async (t) => {
+  const reference = await runSingleCommit(t, { envValue: "0", contextWindow: 1000000, estimateMessage: () => 1000 });
+  for (const invalid of [NaN, Infinity, 0, -1, null, undefined, "0", () => { throw new Error("snapshot unavailable"); }]) {
+    const actual = await runSingleCommit(t, {
+      envValue: "1", contextWindow: 1000000,
+      estimateMessage: (msg) => {
+        if (!msg.content.some(b => b.text?.includes("上下文快照"))) return 1000;
+        return typeof invalid === "function" ? invalid() : invalid;
+      },
+    });
+    for (const field of ["summaryText", "surfaceText", "rawText"]) {
+      assert.equal(actual[field].includes("上下文快照"), false, String(invalid));
+      assert.equal(actual[field], reference[field]);
+    }
+  }
+});
+
+test("issue 19: invalid base cost cannot pass the turn-end savings guard", async (t) => {
+  for (const invalid of [NaN, 0, -1, null, undefined, "1", Infinity]) {
+    await runSingleCommit(t, {
+      envValue: "1", contextWindow: 1000000, expectSkip: true, drain: true, prefix: 10000,
+      estimateMessage: () => invalid,
+    });
+  }
 });

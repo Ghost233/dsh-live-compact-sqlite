@@ -410,7 +410,57 @@ test("issue 91 review: unbalanced oversized items[end] after retreatBefore allow
   );
 });
 
+const scientificNouns = [
+  "这并非正选择信号。文中提到“显著正选择”，仍需核对。",
+  "记录了阵发性多样选择，含义见附表。",
+  "标题中提及「冬眠正选择位点」。",
+  "当前无正选择。", "**当前无正选择**。",
+  "笔记中的正选择结论还需核实。",
+  "附录列出正选择表。",
+  "误差与构件选择无关。",
+  "原因不是构件选择错了。",
+];
+
+test("issue 91: descriptive terms can coexist with an actionable choice", () => {
+  for (const text of scientificNouns) {
+    assert.equal(buildCard("", "", [{ role: "assistant", text }]).ok, true, text);
+    for (const action of ["我们选择乙。", "请决定是否继续。", "改用原配置。", "We decided to stop.", "现在继续，还是等确认？"]) {
+      for (const line of [text + action, action + text]) {
+        const card = buildCard("", "", [{ role: "assistant", text: line }]);
+        assert.deepEqual(card.missing, [line]);
+      }
+    }
+  }
+});
+
+test("issue 91: an action question on its own line stays protected until retained", () => {
+  const prose = "本节讨论正选择信号。";
+  for (const question of ["要继续，还是等我确认？", "保留还是撤回?", "现在继续还是暂停？"]) {
+    for (const text of [question, prose + "\n" + question, question + "\r\n" + prose]) {
+      const spans = [{ role: "assistant", text }];
+      assert.deepEqual(buildCard("", "", spans).missing, [question]);
+      assert.equal(buildCard("", question, spans).ok, true);
+    }
+  }
+  for (const text of ["这还是在讨论正选择信号？", "这是记录还是注释？", "这还是旧的术语吗？"]) {
+    assert.equal(buildCard("", "", [{ role: "assistant", text }]).ok, true);
+  }
+});
+
+test("issue 91: a technical phrase alone cannot authorize an action", () => {
+  for (const text of [
+    "请出正选择表作为默认视图。", "我正选择结论。", "请正选择位点作为输入。", "改用构件选择器。",
+    "我们正选择表格。", "我正选择信号。", "正在选择位点。", "你来决定是否复用。",
+    "我们选择构件。", "请先选择结论再继续。", "没有正选择，是否改用另一条路径？",
+    "本段只讨论正选择信号。现在继续，还是等确认？",
+    "现在继续，还是等确认？本节介绍选择偏差的定义。",
+    "这个数据不支持正选择。要保留还是撤回？",
+    "请在下列两项中选择。", "你是要出正选择结论，还是先等确认？",
+  ]) assert.equal(buildCard("", "", [{ role: "assistant", text }]).ok, false, text);
+});
+
 const selectionProse = [
+  ...scientificNouns,
   "本段只讨论正选择信号。",
   "该指标与正选择相关。",
   "下文对比了正选择与多样选择。",
@@ -423,7 +473,7 @@ const selectionProse = [
 
 test("issue 91: scientific selection nouns are not assistant decisions", () => {
   for (const text of [
-    ...selectionProse, "本节讨论多样选择与正选择。", "这项结果与多样选择相关。",
+    ...selectionProse, "这还是在讨论正选择信号？", "本节讨论多样选择与正选择。", "这项结果与多样选择相关。",
     "文中介绍了选择偏差的定义。", "未检测到正选择信号。", "该结果可能与多样选择有关。", "未检测到正选择或多样选择信号。",
     "基因在进化过程中经历了正选择。", "正选择和多样选择均无明显证据。", "位点层面不支持正选择。",
     "ω > 1 的正选择信号。", "本研究发现正选择信号。", "页面的选择列表中有三个元素。",
@@ -469,7 +519,12 @@ test("issue 91: a single eligible scientific span commits with raw backup, a rea
     const rows = readFileSync(join(h.root, DECISIONS_NAME), "utf8").trim().split("\n").map(JSON.parse);
     const last = rows.findLast((row) => row.sid === f.session.id);
     if (decision) assert.equal(last.subReason, "card-rejected");
-    else assert.equal(last.result, "committed");
+    else {
+      assert.equal(last.result, "committed");
+      const cut = JSON.parse(readFileSync(join(h.root, "spine-cuts.jsonl"), "utf8"));
+      assert.equal(cut.trigger, "turn-end");
+      assert.equal("stepEndSeq" in cut, false);
+    }
     for (const seq of f.longRound) assert.equal(f.session.surface.nodes.includes(seq), decision);
     assert.ok(f.session.surface.nodes.includes(f.lastUser));
   }

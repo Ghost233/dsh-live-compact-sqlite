@@ -3063,6 +3063,9 @@ export function flushDrainStats(dir, notes, meta = {}) {
     pass: index,
     drain: meta.drain === true,
     saved: note.saved || 0,
+    ...(meta.trigger === "mid-turn" && Number.isSafeInteger(meta.stepEndSeq) && meta.stepEndSeq >= 0
+      ? { trigger: "mid-turn", stepEndSeq: meta.stepEndSeq }
+      : meta.trigger === "turn-end" ? { trigger: "turn-end" } : {}),
     rewriteCharged: index === firstCut ? charged : 0,
     tailBeyondKept: note.tailBeyondKept || 0,
     prefix: note.prefix || 0,
