@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { Context } from "@deepseek-ai/cordis";
 import Loader, { Group } from "@deepseek-ai/cordis-plugin-loader";
 import Include from "@deepseek-ai/cordis-plugin-include";
+import Commands from "@deepseek-ai/dsh-commands";
 import Agents from "@deepseek-ai/dsh-agent";
 import AgentPresets from "@deepseek-ai/dsh-agent-preset-registry";
 import SessionProjections from "@deepseek-ai/dsh-session-projection";
@@ -85,5 +86,74 @@ for (const include of [false, true]) {
     await ctx.agentPresets.register({ id: "deep-ptc-disposed", plugins });
     assert.equal(mounted.filter((row) => row.name === STOCK_ENGINE).length, 2);
     assert.equal(warnings.length, 0, warnings.join("\n"));
+  });
+}
+
+for (const include of [false, true]) {
+  test(`late gate rebinds only the selected ${include ? "included" : "inline"} Cordis 4.1 group`, { timeout: 8000 }, async t => {
+    const ctx = new Context();
+    const directory = mkdtempSync(join(tmpdir(), "spine-preset-late-"));
+    t.after(async () => {
+      await ctx.fiber.dispose();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    const warnings = [], info = [], writes = [];
+    ctx.logger = { info: line => info.push(line), debug() {}, warn: line => warnings.push(line), error: e => warnings.push(String(e)) };
+    await ctx.plugin(Loader).await();
+    ctx.loader.builtins.group = { apply: Group, inject: ["loader"] };
+    await ctx.plugin(SessionProjections).await();
+    await ctx.plugin(Agents).await();
+    await ctx.plugin(AgentPresets, { default: "fish" }).await();
+    await ctx.plugin(Commands).await();
+    ctx.provide("tokenMeter", {});
+    ctx.provide("sessions", {});
+    ctx.provide("llm", {});
+    ctx.loader.internal = {
+      async import(name) {
+        if (name === "include-fixture") return { default: Include };
+        if (name === "dsh-live-compact") return import("../shell.js");
+        return import(name);
+      },
+    };
+    const rows = [{ id: "compaction", name: "cordis:group", group: true, isolate: { compaction: true, toolResultPruner: true },
+      config: [
+        { id: "basic", name: STOCK_ENGINE, config: { retainRatio: 0.05 } },
+        { id: "cmd", name: "@deepseek-ai/dsh-command-compact" },
+        { id: "pruner", name: "@deepseek-ai/dsh-compaction-tool-result-pruner" },
+      ] }];
+    const original = structuredClone(rows);
+    const file = join(directory, "preset.cordis.yml");
+    writeFileSync(file, JSON.stringify(rows));
+    const plugins = include ? [{ id: "include", name: "include-fixture", config: { path: pathToFileURL(file).href } }] : rows;
+    const registered = [];
+    for (const id of ["standard", "fish"]) {
+      await ctx.agentPresets.register({ id, plugins });
+      const mount = ctx.agentPresets.definitions.get(id).generation?.mount;
+      assert.ok(mount, warnings.join("\n"));
+      const group = [...mount.tree.entries()].find(e => e.options.group).subgroup;
+      const { basic, cmd, pruner } = group.tree.store;
+      assert.equal(basic.fiber.state, 2);
+      assert.equal(cmd.fiber.state, 2);
+      group.tree.commit = () => writes.push(id);
+      registered.push({ group, basic, cmd, pruner, previous: basic.fiber, pruning: pruner.fiber, data: group.data });
+    }
+    const gate = ctx.plugin(owner => { installPresetGate(owner, { takeoverPresets: ["fish"], retainTokens: 8192 }); });
+    await gate.await();
+    for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve));
+    const [standard, fish] = registered;
+    assert.equal(standard.basic.fiber, standard.previous);
+    assert.equal(standard.group.data, standard.data);
+    assert.equal(fish.basic.options.name, "dsh-live-compact", warnings.join("\n"));
+    assert.equal(fish.previous.uid, null);
+    assert.equal(fish.basic.fiber.state, 2);
+    assert.equal(fish.cmd.fiber.committed.compaction.ctx.fiber, fish.basic.fiber.ctx.fiber);
+    assert.equal(fish.basic.options.config.retainTokens, undefined);
+    assert.equal(fish.pruner.fiber, fish.pruning);
+    assert.equal(fish.data[0].name, STOCK_ENGINE);
+    assert.deepEqual(rows, original);
+    assert.equal(ctx.get("compaction"), undefined);
+    assert.deepEqual(writes, []);
+    assert.equal(info.filter(line => line.includes("fish")).length, 1);
+    assert.deepEqual(warnings, []);
   });
 }

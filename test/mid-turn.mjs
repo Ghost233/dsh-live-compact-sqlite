@@ -69,11 +69,18 @@ test("default pre-step makes exactly one cut before the next request and keeps f
 });
 
 test("SPINE_MID_TURN=0 leaves small cuts to turn end", async t => {
-  const { f, run, engine, agent, controller } = setup(t, { enabled: "0" });
+  const { h, f, run, engine, agent, controller } = setup(t, { enabled: "0" });
   await run();
   assert.equal(f.summaries().length, 0);
   await engine.runTurnStoppingMaintenance(agent, controller.signal, 2);
   assert.ok(f.summaries().length > 0);
+  const rows = readFileSync(join(h.root, "spine-decisions.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  const committed = rows.filter(row => row.phase === "cut" && row.result === "committed");
+  assert.equal(committed.length, f.summaries().length);
+  for (const row of committed) {
+    assert.equal(row.trigger, "turn-end");
+    assert.equal(Object.hasOwn(row, "stepEndSeq"), false);
+  }
 });
 
 
@@ -562,4 +569,236 @@ test("a stale call index cannot attribute another file to a reused ID", t => {
   assert.match(chunk.card.text, /seq .*\[tool-1\]/);
   assert.match(chunk.card.text, /seq .*\[tool-2\]/);
   assert.doesNotMatch(chunk.card.text, /stale\.ts|other\.ts/);
+});
+
+// Native todo_write replaces the list. Its result only reports counts, so
+// dropping the call can leave the next step with an older or empty plan.
+async function todoHistory({
+  before = 3, after = 4, replacement, fail = false, parallel = false, closed = false, reuse = false, live = false,
+} = {}) {
+  const { createAssistantMessage, createToolResultMessage } = await import("@deepseek-ai/dsh-llm");
+  const f = fixture({ totalTokens: 24000 });
+  if (live) f.add("turn/start", { turn: 2 }, 0, {});
+  f.user("Continue the outstanding checks.");
+  const tools = (prefix, count) => {
+    for (let i = 0; i < count; i++) f.round(prefix + i, { turn: 2, tokens: 2600 });
+  };
+  function write(id, todos, failed, batched) {
+    const calls = [{ type: "tool-call", id, name: "todo_write", arguments: JSON.stringify({ todos }) }];
+    if (batched) calls.push({ type: "tool-call", id: id + "-other", name: "read", arguments: "{}" });
+    const start = f.add("assistant/message", { turn: 2, message: createAssistantMessage({
+      content: calls, source: { provider: "test", model: "no-network" },
+    }) });
+    if (!failed) f.add("todo/write", { todos }, 0, {});
+    let end;
+    for (const block of calls) end = f.add("tool/result", { turn: 2, isError: failed === "event", message: createToolResultMessage({
+      callId: block.id, isError: failed === true, content: [{ type: "text", text: failed ? "Error: invalid update" : "Updated" }],
+    }) }, 45);
+    return { start, end };
+  }
+  tools("before", before);
+  const active = write("plan", [
+    { content: "first", status: "completed" }, { content: "verify pending changes", status: closed ? "completed" : "in_progress" },
+    { content: "check second path", status: closed ? "completed" : "pending" },
+  ], false, parallel);
+  const next = replacement && write(reuse ? "plan" : "new-plan", replacement, fail);
+  tools("after", after);
+  tools("tail", 3);
+  const select = (extra = {}) => selectNewestChunk(f.session, f.measure(), f.session.id, {
+    midTurn: true, engine: "cloud", totalTokens: f.measure().totalTokens,
+    calls: indexToolCalls(f.session.snapshotEvents()), ...extra,
+  });
+  return { active, next, f, select };
+}
+
+test("mid-turn keeps the open todo call with all its results and cuts a later balanced suffix", async () => {
+  const { active, select } = await todoHistory({ parallel: true });
+  for (const engine of ["cloud", "local"]) {
+    const c = select({ engine });
+    assert.ok(c && c.start > active.end);
+    assert.doesNotMatch(c.card.text, /verify pending changes|check second path/);
+  }
+  const idle = select({ midTurn: false });
+  assert.ok(idle.start < active.start && idle.end > active.end);
+});
+
+test("mid-turn leaves the open list live when only the older side is large enough", async () => {
+  const { active, select } = await todoHistory({ before: 7, after: 1 });
+  const c = select();
+  assert.ok(c && c.end < active.start);
+});
+
+test("a failed replacement cannot release an open todo list", async () => {
+  const { active, select } = await todoHistory({ replacement: [], fail: true });
+  const c = select();
+  assert.ok(c && c.start > active.end);
+});
+
+test("a successful clear or completed replacement releases the old list", async () => {
+  for (const replacement of [[], [{ content: "all done", status: "completed" }]]) {
+    const { active, next, select } = await todoHistory({ replacement });
+    const c = select();
+    assert.ok(c && c.start < active.start && c.end >= next.end);
+  }
+});
+
+test("an open todo cannot move a cut into a previously retained prefix", async () => {
+  const { active, select } = await todoHistory({ before: 14, after: 1 });
+  const old = (await todoHistory({ before: 14, after: 1, closed: true })).select();
+  const c = select();
+  assert.ok(old && c && c.end < active.start && active.start <= old.end);
+  assert.equal(c.start, old.start);
+});
+
+test("a plan between two small sides is retained without a marginal cut", async () => {
+  const { select } = await todoHistory({ before: 2, after: 2 });
+  const diagnostics = {};
+  assert.equal(select({ totalTokens: 60000, drain: true, diagnostics }), null);
+  assert.equal(diagnostics.subReason, "open-todo");
+});
+
+test("pre-step commit refuses an earlier proposal covering a live plan", async t => {
+  const { f, select } = await todoHistory();
+  const h = runtime(t);
+  h.use(f);
+  const { engine } = h.engine({}, "cloud");
+  const stepEndSeq = f.add("step/end", { turn: 2, step: 11 }, 0, {});
+  const old = select({ midTurn: false });
+  await assert.rejects(engine.commitSelectedSpan({ ...f.agent(), status: "running" }, old,
+    new AbortController().signal, { stepEndSeq }), /open todo list/);
+  assert.equal(f.summaries().length, 0);
+});
+
+test("a reused call ID cannot pair a failed update with an earlier success", async () => {
+  for (const fail of [true, "event", false]) {
+    const { active, select } = await todoHistory({ replacement: [], fail, reuse: true });
+    const c = select();
+    assert.ok(c);
+    assert.equal(c.start > active.end, Boolean(fail));
+  }
+});
+
+test("a committed cut keeps the whole open batch on the visible surface", async t => {
+  const { active, f, select } = await todoHistory({ parallel: true, after: 6 });
+  const h = runtime(t);
+  h.use(f);
+  const { engine } = h.engine({}, "cloud");
+  const stepEndSeq = f.add("step/end", { turn: 2, step: 13 }, 0, {});
+  h.capture(engine, f);
+  const c = select();
+  const batch = f.session.surface.nodes.filter(seq => seq >= active.start && seq <= active.end);
+  assert.equal(batch.length, 3);
+  await engine.commitSelectedSpan({ ...f.agent(), status: "running" }, c, new AbortController().signal, {
+    stepEndSeq, totalTokens: f.measure().totalTokens, midTurnBudget: { spent: 0 },
+  });
+  assert.equal(f.summaries().length, 1, h.warnings.join("\n"));
+  assert.ok(batch.every(seq => f.session.surface.nodes.includes(seq)));
+  assert.ok(!f.session.surface.nodes.includes(c.start));
+});
+
+test("a cleared plan must not expose an older open list outside the cut", async () => {
+  for (const replacement of [[], [{ content: "finished", status: "completed" }]]) {
+    const { f, active, next, select } = await todoHistory({ replacement, after: 5 });
+    const calls = f.session.surface.nodes;
+    const between = calls.indexOf(next.start) - calls.indexOf(active.end);
+    assert.equal(between, 1);
+    // The preceding open batch exceeds the remaining window.
+    f.prices.set(active.end, 22000);
+    const c = select();
+    assert.ok(c && c.start > next.end);
+    const idle = select({ midTurn: false });
+    assert.ok(idle && idle.start <= active.start && idle.end >= next.end);
+  }
+});
+
+test("pre-step refuses a stale proposal that would revive a superseded plan", async t => {
+  const { f, active, next } = await todoHistory({ replacement: [], after: 5 });
+  f.prices.set(active.end, 22000);
+  const h = runtime(t);
+  h.use(f);
+  const { engine } = h.engine({}, "cloud");
+  const stepEndSeq = f.add("step/end", { turn: 2, step: 12 }, 0, {});
+  h.capture(engine, f);
+  await engine.flushPendingCaptures(f.session);
+  // Propose the span while both snapshots are closed. Then revalidate it
+  // against the original pending snapshot on an otherwise identical surface.
+  const closed = await todoHistory({ replacement: [], after: 5, closed: true });
+  closed.f.prices.set(closed.active.end, 22000);
+  const old = closed.select();
+  assert.ok(old && old.start > active.end && old.start <= next.start);
+  await assert.rejects(engine.commitSelectedSpan({ ...f.agent(), status: "running" }, old,
+    new AbortController().signal, { stepEndSeq }), /todo list/);
+  assert.equal(f.summaries().length, 0);
+});
+
+async function runPlanCut(t, { total = 55000, margin = 100, finalCost = 200, closed = false } = {}) {
+  const h = runtime(t);
+  const { f, active } = await todoHistory({ after: 5, closed, live: true });
+  h.use(f);
+  const { engine, ctx } = h.engine({}, "cloud");
+  const agent = { ...f.agent(), status: "running", options: {} };
+  // Five 2620-token rounds after the plan. A 200-token card saves 12900.
+  const tail = f.rounds.slice(-3);
+  f.prices.set(tail[0][1], 12700 - margin - 2 * 2620 - 20);
+  setTotal(f, total);
+  const stepEndSeq = f.add("step/end", { turn: 2, step: 12 }, 0, {});
+  h.capture(engine, f);
+  let backups = 0;
+  const summarize = engine.summarize.bind(engine);
+  engine.summarize = async (...args) => {
+    backups++;
+    const result = await summarize(...args);
+    ctx.tokenMeter.estimateMessage = () => finalCost;
+    return result;
+  };
+  const state = engine.stateFor(agent);
+  state.midTurnBudget = { turn: 2, step: 13, spent: 0, charges: [], after: null };
+  await engine.runDriverMaintenance(agent, new AbortController().signal, 2, stepEndSeq);
+  const rows = readFileSync(join(h.root, "spine-decisions.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  return { f, active, backups, rows, budget: state.midTurnBudget, warnings: h.warnings };
+}
+
+test("a marginal todo split waits before backup on a warm prompt", async t => {
+  const { f, backups, rows, budget } = await runPlanCut(t);
+  assert.equal(backups, 0);
+  assert.equal(f.summaries().length, 0);
+  assert.ok(rows.some(r => r.reason === "todo-rewrite-margin"));
+  assert.deepEqual(budget.charges, []);
+});
+
+test("a split with enough margin retains the pending plan and commits once", async t => {
+  const { f, active, budget, warnings } = await runPlanCut(t, { margin: 200 });
+  assert.equal(f.summaries().length, 1, warnings.join("\n"));
+  assert.ok(f.session.surface.nodes.includes(active.start));
+  assert.equal(budget.charges.length, 1);
+});
+
+test("a larger final card rechecks the todo split margin without charging a skipped cut", async t => {
+  const { f, backups, rows, budget } = await runPlanCut(t, { margin: 300, finalCost: 260 });
+  assert.equal(backups, 1);
+  assert.equal(f.summaries().length, 0);
+  assert.ok(rows.some(r => r.reason === "todo-rewrite-margin"));
+  assert.deepEqual(budget.charges, []);
+});
+
+test("the warm todo margin yields under pressure but hard rewrite limits still apply", async t => {
+  const { f, active } = await runPlanCut(t, { total: 64000 });
+  assert.equal(f.summaries().length, 1);
+  assert.ok(f.session.surface.nodes.includes(active.start));
+  const denied = await runPlanCut(t, { total: 64000, margin: -1 });
+  assert.equal(denied.f.summaries().length, 0);
+  assert.ok(denied.rows.some(r => r.reason === "rewrite-cost"));
+});
+
+test("mid-turn range skips carry the step that produced them", async t => {
+  const { f, h, run } = setup(t);
+  const seq = f.session.seq - 1;
+  for (const [, result] of f.rounds.slice(0, -3)) f.prices.set(result, 20);
+  setTotal(f, 52000);
+  await run();
+  const row = readFileSync(join(h.root, "spine-decisions.jsonl"), "utf8").trim().split("\n")
+    .map(JSON.parse).find(r => r.reason === "no-legal-span");
+  assert.equal(row?.subReason, "below-chunk-min");
+  assert.equal(row.trigger, "mid-turn");
+  assert.equal(row.stepEndSeq, seq);
 });

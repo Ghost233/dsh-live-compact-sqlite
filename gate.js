@@ -77,17 +77,19 @@ export function packageLoadable(load = (name) => require(name)) {
 function isPreset(node) {
   if (!node || typeof node !== "object") return false;
   if (PRESET_IDS.has(node.id)) return true;
-  if (node.config && typeof node.config === "object" && !Array.isArray(node.config) && PRESET_IDS.has(node.config.id)) return true;
-  // Custom agent presets are not in PRESET_IDS; recognize preset shapes so they
-  // are not left with a stock compaction engine that the bundle disabled.
-  if (typeof node.id === "string" && node.id.startsWith("preset-") && node.config && typeof node.config === "object" && Array.isArray(node.config.plugins)) return true;
-  if (typeof node.id === "string" && Array.isArray(node.plugins) && !("name" in node)) return true;
-  return false;
+  const config = node.config && typeof node.config === "object" && !Array.isArray(node.config) ? node.config : null;
+  if (PRESET_IDS.has(config?.id)) return true;
+  if (typeof node.id !== "string") return false;
+  return ((node.id.startsWith("preset-") || node.name === "@deepseek-ai/dsh-agent-preset") && Array.isArray(config?.plugins))
+    || (Array.isArray(node.plugins) && !("name" in node));
 }
 
 function takeoverSelected(config, entry, selector) {
   if (typeof selector === "boolean") return selector;
   if (!Array.isArray(selector)) return Boolean(selector);
+  if (Array.isArray(config)) {
+    return [entry?.presetId, ...(entry?.presetIds ?? [])].some(id => selector.includes(id));
+  }
   const ids = [
     config?.id,
     config?.config?.id,
@@ -147,7 +149,7 @@ function rewriteEntry(entry, loadable, rootConfig) {
   if (!entry || typeof entry !== "object") return entry;
   const next = { ...entry };
   if (entry.name === STOCK) {
-    if (!loadable) return entry;
+    if (!loadable || entry.disabled === true) return entry;
     next.name = OURS;
     next.config = withEngineConfig(entry, rootConfig);
     return next;
@@ -199,6 +201,93 @@ function entryDepth(ctx) {
   return depth;
 }
 
+const ISOLATE = Symbol.for("cordis.isolate");
+const scans = new WeakMap();
+
+// Direct registrations have no preset id on the group. The registry publishes
+// the generation only after mountPreset returns. Include creates another tree
+// below the same scope fiber, so match the ancestor by identity, never by uid.
+function mountedPresetId(root, fiber) {
+  const mounts = root.get?.("agentPresets")?.generations;
+  if (!mounts?.size) return;
+  for (let current = fiber; current; current = current.parent?.fiber) {
+    for (const { mount } of mounts.values()) {
+      if (mount.fiber === current) return mount.presetId;
+    }
+    if (current === current.parent?.fiber) break;
+  }
+}
+
+function isolatedGroup(options) {
+  return options?.group === true && options.isolate?.compaction === true;
+}
+
+// internal/plugin runs synchronously during dispose. Both loader versions
+// persist an unexpected unload as disabled. Give that observer a detached
+// view for this notification only. Never write to the profile or group array.
+function retire(entry) {
+  const options = entry.options;
+  const transient = { ...options, disabled: true };
+  entry.options = transient;
+  try {
+    return entry.fiber.dispose();
+  } finally {
+    if (entry.options === transient) entry.options = options;
+  }
+}
+
+async function swapMounted(entry, group, allowed, config, log) {
+  const stock = entry.options;
+  const oldFiber = entry.fiber;
+  const data = group.data;
+  const index = data.indexOf(stock);
+  const owns = options => group.data === data && group.tree.store[stock.id] === entry
+    && entry.parent === group && entry.options === options && group.ctx.fiber.state === 2;
+  if (index < 0 || !owns(stock) || entry.disabled || oldFiber?.state !== 2) return;
+  const key = group.ctx[ISOLATE]?.compaction;
+  const record = () => group.ctx.reflect.store[key];
+  if (!key || key === rootContext(group.ctx)[ISOLATE]?.compaction ||
+      key !== entry.ctx[ISOLATE]?.compaction || record()?.ctx?.fiber !== oldFiber.ctx.fiber) return;
+  const replacement = rewriteEntry(stock, true, config);
+  const stillIsolated = () => isolatedGroup(entryOf(group.ctx.fiber)?.options)
+    && group.ctx[ISOLATE]?.compaction === key && entry.ctx[ISOLATE]?.compaction === key;
+  // Preflight in the actual loader realm (including file-based includes).
+  // Self-resolution alone cannot prove that the host can import this package.
+  await group.tree.import(OURS, entry.getOuterStack);
+  if (!allowed() || !owns(stock) || !stillIsolated() || entry.fiber !== oldFiber ||
+      oldFiber.state !== 2 || record()?.ctx?.fiber !== oldFiber.ctx.fiber || entry.disabled) return;
+  try {
+    // Keep the provider visible until Cordis leaves ACTIVE. Its scoped notify
+    // releases command-compact's dependency before the disposer waits (#93).
+    await retire(entry);
+    if (!allowed() || !owns(stock) || !stillIsolated() || entry.fiber !== oldFiber || entry.disabled) return;
+    await entry.update(replacement, true, true);
+    if (!allowed() || !stillIsolated() || !owns(replacement)) return;
+    const next = entry.fiber;
+    await next?.await();
+    if (!allowed() || !stillIsolated() || !owns(replacement) || entry.fiber !== next) return;
+    if (next?.state !== 2 || record()?.ctx?.fiber !== next.ctx.fiber ||
+        typeof record()?.value?.recordDecision !== "function") throw new Error("preset activation failed");
+    group.data = data.with(index, replacement);
+    log(true);
+  } finally {
+    // Cancellation after retirement must not strand a live group without
+    // an engine. Roll back only our own unfinished change, never a new mount.
+    if (owns(replacement) || (owns(stock) && entry.fiber === oldFiber && !oldFiber.uid)) {
+      if (owns(replacement) && entry.fiber?.uid) await retire(entry);
+      if (stillIsolated() && (owns(replacement) || owns(stock)) && !entry.disabled) {
+        const recovery = { ...stock };
+        await entry.update(recovery, true, true);
+        if (owns(recovery)) {
+          await entry.fiber?.await();
+          if (entry.fiber?.state !== 2) throw new Error("preset recovery failed");
+          if (owns(recovery)) group.data = data.with(index, recovery);
+        }
+      }
+    }
+  }
+}
+
 export function installPresetGate(ctx, config = {}, { legacy = false, deferCommit = false } = {}) {
   const depth = entryDepth(ctx);
   const root = rootContext(ctx);
@@ -209,27 +298,110 @@ export function installPresetGate(ctx, config = {}, { legacy = false, deferCommi
     if (legacy === previous.legacy && (depth > previous.depth || (depth === previous.depth && previous.active))) return;
   }
   const gate = { depth, legacy, active: false };
-  ctx.effect(() => () => { gate.active = false; });
+  let pending;
+  let disposed = false;
+  ctx.effect(() => () => {
+    disposed = true;
+    gate.active = false;
+    clearImmediate(pending);
+  });
   const enabled = () => {
     const value = config.takeoverPresets ?? true;
     return typeof value === "boolean" || Array.isArray(value) ? value : value.get();
   };
   const seen = new Set();
-  gate.disposeListener = ctx.on("internal/config", function (fiber, next) {
-    const resolved = next();
-    if (!gate.active) return resolved;
+  const current = () => gate.active && installedGates.get(root) === gate && ctx.fiber?.uid !== null;
+  const permitted = () => {
+    if (!current()) return false;
     if (compactionStandDown(ctx)) {
       warnCompactionStandDown(ctx);
-      return resolved;
+      return false;
     }
     const selector = enabled();
-    if (!selector || (Array.isArray(selector) && selector.length === 0)) return resolved;
-    const loadable = packageLoadable();
+    return Array.isArray(selector) && !selector.length ? false : selector;
+  };
+  const warn = () => {
+    try { ctx.logger?.warn?.("spine: 已挂载预设重扫失败，请检查压缩服务。"); } catch {}
+  };
+  const waiting = new WeakSet();
+  function afterRegistration() {
+    let mounting = false;
+    for (const record of root.get?.("agentPresets")?.definitions?.values() ?? []) {
+      if (record.generation || record.broken || !record.ready) continue;
+      mounting = true;
+      if (waiting.has(record.ready)) continue;
+      waiting.add(record.ready);
+      record.ready.then(schedule).catch(warn);
+    }
+    return mounting;
+  }
+  function schedule() {
+    if (!current() || pending) return;
+    pending = setImmediate(() => {
+      pending = undefined;
+      if (!current()) return;
+      // A successor must see its predecessor's completed rollback, including
+      // when it took ownership in the middle of an async loader import.
+      const task = (scans.get(root) ?? Promise.resolve()).then(scan).catch(warn);
+      scans.set(root, task);
+      task.then(() => { if (scans.get(root) === task) scans.delete(root); });
+    });
+  }
+  async function scan() {
+    if (!permitted() || !root.registry?.values) return;
+    const mounting = afterRegistration();
+    const groups = new Set();
+    for (const runtime of root.registry.values()) {
+      for (const fiber of runtime.fibers) {
+        const entry = entryOf(fiber);
+        if (isolatedGroup(entry?.options) && entry.subgroup) groups.add(entry.subgroup);
+      }
+    }
+    for (const group of groups) {
+      if (!permitted()) return;
+      const fiber = group.ctx.fiber;
+      const id = mountedPresetId(root, fiber);
+      if (!id && mounting && Array.isArray(enabled())) continue;
+      const presetIds = id ? [id] : outerPresetIds(fiber);
+      const label = id ?? presetIds[0] ?? entryOf(fiber)?.options?.id;
+      for (const options of group.data) {
+        if (!permitted()) return;
+        if (options.name !== STOCK) continue;
+        const entry = group.tree.store[options.id];
+        if (!entry || entry.options !== options || entry.disabled) continue;
+        const log = success => {
+          const key = (success ? "ok:" : "failed:") + label;
+          if (seen.has(key)) return;
+          seen.add(key);
+          if (success) ctx.logger?.info?.(`spine: 已接管已挂载预设 ${label}，压缩引擎 dsh-live-compact。`);
+          else ctx.logger?.warn?.(`spine: 本会话未接管预设 ${label}，请检查 dsh-live-compact 加载和激活状态。`);
+        };
+        const allowed = () => {
+          const selector = permitted();
+          if (!selector || !takeoverSelected(group.data, { presetIds }, selector)) return false;
+          if (packageLoadable()) return true;
+          log(false);
+          return false;
+        };
+        if (!allowed()) continue;
+        await swapMounted(entry, group, allowed, config, log).catch(() => log(false));
+        if (!permitted()) return;
+      }
+    }
+  }
+  gate.disposeListener = ctx.on("internal/config", function (fiber, next) {
+    const resolved = next();
+    const selector = permitted();
+    if (!selector) return resolved;
     const entry = entryOf(fiber)?.options;
-    const presetIds = outerPresetIds(fiber);
+    const mounted = isolatedGroup(entry) && mountedPresetId(root, fiber);
+    // While a generation is mounting, an include id is not proof of selection.
+    if (isolatedGroup(entry) && !mounted && Array.isArray(selector) && afterRegistration()) return resolved;
+    const loadable = packageLoadable();
+    const presetIds = mounted ? [mounted] : outerPresetIds(fiber);
     const selectedEntry = presetIds.length ? { ...entry, presetId: presetIds[0], presetIds } : entry;
     const rewritten = rewritePresetConfig(resolved, loadable, config, selectedEntry, selector);
-    const id = rewritten?.id || rewritten?.config?.id || entry?.id;
+    const id = mounted || rewritten?.id || rewritten?.config?.id || entry?.id;
     if (rewritten !== resolved && id && !seen.has(String(id))) {
       seen.add(String(id));
       const engine = engineEntry(rewritten);
@@ -243,8 +415,10 @@ export function installPresetGate(ctx, config = {}, { legacy = false, deferCommi
     return rewritten;
   }, { global: true });
   const commit = () => {
+    if (disposed || gate.active || installedGates.get(root) !== previous) return;
     installedGates.set(root, gate);
     gate.active = true;
+    schedule();
     if (previous) {
       previous.active = false;
       try { previous.disposeListener?.()?.catch?.(() => {}); } catch {}

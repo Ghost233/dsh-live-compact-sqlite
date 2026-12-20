@@ -1,0 +1,1027 @@
+{
+  "version": "1.1.23",
+  "dshVersion": "0.2.0-rc.2",
+  "dataset": "WebUniverse",
+  "caseWorkers": 1,
+  "stockSource": "benchmark-dsh-1.1.19.json",
+  "stockSHA256": "4c7d16f6f6322611c8d078f192e25ca23eecb5d8ca2e42402dd45acf206b5ec8",
+  "fixed122PatchSHA256": "c8abed5c4bdad6fd752a6396518d900cc0df6359af812814a0a87514ecf726bf",
+  "evaluatedPatchSHA256": "640e8eccefd98555851233a17467718406fc34e2f7f645c0006783241074b4e2",
+  "indexSHA256": "eea99ec33944a1772e6beb8eb71ddb41c4a3a15b49b8cc2cdef58aff49978fec",
+  "groups": {
+    "all": {
+      "stock": {
+        "n": 60,
+        "full": 49,
+        "accuracy": 0.8166666666666667,
+        "n_passed": 1141,
+        "n_checks": 1173,
+        "reward": 0.9714752567693744,
+        "hit": 0.9338952985283979,
+        "steps": 2369,
+        "cacheReadTokens": 89080960,
+        "inputTokens": 6305493,
+        "outputTokens": 1448969,
+        "missing": null,
+        "gap": null,
+        "wallSeconds": 16614.3,
+        "cuts": 0,
+        "mid": 0,
+        "between": 0,
+        "terminal": 0,
+        "saved": 0,
+        "midSaved": 0,
+        "betweenSaved": 0,
+        "terminalSaved": 0,
+        "rewrite": 0,
+        "midRewrite": 0,
+        "betweenRewrite": 0,
+        "terminalRewrite": 0,
+        "contextAverage": 40876.08,
+        "contextMax": 114479,
+        "contextFinalAverage": 54244.76666666666
+      },
+      "1.1.22": {
+        "n": 60,
+        "full": 47,
+        "accuracy": 0.7833333333333333,
+        "n_passed": 1155,
+        "n_checks": 1173,
+        "reward": 0.9830846417514374,
+        "hit": 0.9447812833041839,
+        "steps": 2384,
+        "cacheReadTokens": 82083520,
+        "inputTokens": 4797456,
+        "outputTokens": 1448183,
+        "missing": 92,
+        "gap": 66304,
+        "wallSeconds": 13866.9,
+        "cuts": 68,
+        "mid": 21,
+        "between": 0,
+        "terminal": 47,
+        "saved": 1157710,
+        "midSaved": 440191,
+        "betweenSaved": 0,
+        "terminalSaved": 717519,
+        "rewrite": 769985,
+        "midRewrite": 270107,
+        "betweenRewrite": 0,
+        "terminalRewrite": 499878,
+        "contextAverage": 37078.63380872483,
+        "contextMax": 97223,
+        "contextFinalAverage": 48401.3
+      },
+      "1.1.23": {
+        "n": 60,
+        "full": 46,
+        "accuracy": 0.7666666666666667,
+        "n_passed": 1156,
+        "n_checks": 1173,
+        "reward": 0.9839695234819074,
+        "hit": 0.9451865678969088,
+        "steps": 2467,
+        "cacheReadTokens": 91933184,
+        "inputTokens": 5331406,
+        "outputTokens": 1576908,
+        "missing": 85,
+        "gap": 0,
+        "wallSeconds": 17311.3,
+        "cuts": 83,
+        "mid": 21,
+        "between": 0,
+        "terminal": 62,
+        "saved": 1268920,
+        "midSaved": 385911,
+        "betweenSaved": 0,
+        "terminalSaved": 883009,
+        "rewrite": 899683,
+        "midRewrite": 284615,
+        "betweenRewrite": 0,
+        "terminalRewrite": 615068,
+        "contextAverage": 40065.46331576814,
+        "contextMax": 97733,
+        "contextFinalAverage": 51632.48333333333
+      }
+    },
+    "step5": {
+      "stock": {
+        "n": 20,
+        "full": 17,
+        "accuracy": 0.85,
+        "n_passed": 375,
+        "n_checks": 391,
+        "reward": 0.9592962184873949,
+        "hit": 0.9213887570467626,
+        "steps": 713,
+        "cacheReadTokens": 27323392,
+        "inputTokens": 2331183,
+        "outputTokens": 469999,
+        "missing": null,
+        "gap": null,
+        "wallSeconds": 5368.7,
+        "cuts": 0,
+        "mid": 0,
+        "between": 0,
+        "terminal": 0,
+        "saved": 0,
+        "midSaved": 0,
+        "betweenSaved": 0,
+        "terminalSaved": 0,
+        "rewrite": 0,
+        "midRewrite": 0,
+        "betweenRewrite": 0,
+        "terminalRewrite": 0,
+        "contextAverage": 42250.45,
+        "contextMax": 106404,
+        "contextFinalAverage": 58253.0
+      },
+      "1.1.22": {
+        "n": 20,
+        "full": 15,
+        "accuracy": 0.75,
+        "n_passed": 386,
+        "n_checks": 391,
+        "reward": 0.9866541353383459,
+        "hit": 0.955621764933906,
+        "steps": 758,
+        "cacheReadTokens": 28574464,
+        "inputTokens": 1326973,
+        "outputTokens": 514966,
+        "missing": 4,
+        "gap": 66304,
+        "wallSeconds": 4000.1,
+        "cuts": 31,
+        "mid": 9,
+        "between": 0,
+        "terminal": 22,
+        "saved": 567674,
+        "midSaved": 188634,
+        "betweenSaved": 0,
+        "terminalSaved": 379040,
+        "rewrite": 398494,
+        "midRewrite": 133330,
+        "betweenRewrite": 0,
+        "terminalRewrite": 265164,
+        "contextAverage": 40214.65303430079,
+        "contextMax": 97223,
+        "contextFinalAverage": 52601.7
+      },
+      "1.1.23": {
+        "n": 20,
+        "full": 14,
+        "accuracy": 0.7,
+        "n_passed": 383,
+        "n_checks": 391,
+        "reward": 0.9775329868789621,
+        "hit": 0.955440994492678,
+        "steps": 764,
+        "cacheReadTokens": 30925888,
+        "inputTokens": 1442294,
+        "outputTokens": 558909,
+        "missing": 1,
+        "gap": 0,
+        "wallSeconds": 6209.4,
+        "cuts": 36,
+        "mid": 7,
+        "between": 0,
+        "terminal": 29,
+        "saved": 602989,
+        "midSaved": 137224,
+        "betweenSaved": 0,
+        "terminalSaved": 465765,
+        "rewrite": 417790,
+        "midRewrite": 106352,
+        "betweenRewrite": 0,
+        "terminalRewrite": 311438,
+        "contextAverage": 43098.28664921466,
+        "contextMax": 94483,
+        "contextFinalAverage": 57195.3
+      }
+    },
+    "hy4flash": {
+      "stock": {
+        "n": 20,
+        "full": 17,
+        "accuracy": 0.85,
+        "n_passed": 386,
+        "n_checks": 391,
+        "reward": 0.9861607142857143,
+        "hit": 0.9187758840797504,
+        "steps": 871,
+        "cacheReadTokens": 28544384,
+        "inputTokens": 2523458,
+        "outputTokens": 415441,
+        "missing": null,
+        "gap": null,
+        "wallSeconds": 4802.9,
+        "cuts": 0,
+        "mid": 0,
+        "between": 0,
+        "terminal": 0,
+        "saved": 0,
+        "midSaved": 0,
+        "betweenSaved": 0,
+        "terminalSaved": 0,
+        "rewrite": 0,
+        "midRewrite": 0,
+        "betweenRewrite": 0,
+        "terminalRewrite": 0,
+        "contextAverage": 36146.13,
+        "contextMax": 88881,
+        "contextFinalAverage": 48677.4
+      },
+      "1.1.22": {
+        "n": 20,
+        "full": 18,
+        "accuracy": 0.9,
+        "n_passed": 386,
+        "n_checks": 391,
+        "reward": 0.9851190476190477,
+        "hit": 0.9335820233138623,
+        "steps": 881,
+        "cacheReadTokens": 28914304,
+        "inputTokens": 2057055,
+        "outputTokens": 424090,
+        "missing": 35,
+        "gap": 0,
+        "wallSeconds": 3537.3,
+        "cuts": 17,
+        "mid": 4,
+        "between": 0,
+        "terminal": 13,
+        "saved": 254680,
+        "midSaved": 92050,
+        "betweenSaved": 0,
+        "terminalSaved": 162630,
+        "rewrite": 164977,
+        "midRewrite": 46156,
+        "betweenRewrite": 0,
+        "terminalRewrite": 118821,
+        "contextAverage": 35636.15096481271,
+        "contextMax": 63126,
+        "contextFinalAverage": 47229.3
+      },
+      "1.1.23": {
+        "n": 20,
+        "full": 17,
+        "accuracy": 0.85,
+        "n_passed": 387,
+        "n_checks": 391,
+        "reward": 0.9892857142857142,
+        "hit": 0.9278279867196371,
+        "steps": 902,
+        "cacheReadTokens": 30910080,
+        "inputTokens": 2404371,
+        "outputTokens": 449356,
+        "missing": 39,
+        "gap": 0,
+        "wallSeconds": 4125.7,
+        "cuts": 23,
+        "mid": 6,
+        "between": 0,
+        "terminal": 17,
+        "saved": 336797,
+        "midSaved": 131122,
+        "betweenSaved": 0,
+        "terminalSaved": 205675,
+        "rewrite": 252993,
+        "midRewrite": 89139,
+        "betweenRewrite": 0,
+        "terminalRewrite": 163854,
+        "contextAverage": 37432.15853658537,
+        "contextMax": 77336,
+        "contextFinalAverage": 47483.7
+      }
+    },
+    "glm53": {
+      "stock": {
+        "n": 20,
+        "full": 15,
+        "accuracy": 0.75,
+        "n_passed": 380,
+        "n_checks": 391,
+        "reward": 0.9689688375350141,
+        "hit": 0.9581453238740001,
+        "steps": 785,
+        "cacheReadTokens": 33213184,
+        "inputTokens": 1450852,
+        "outputTokens": 563529,
+        "missing": null,
+        "gap": null,
+        "wallSeconds": 6442.7,
+        "cuts": 0,
+        "mid": 0,
+        "between": 0,
+        "terminal": 0,
+        "saved": 0,
+        "midSaved": 0,
+        "betweenSaved": 0,
+        "terminalSaved": 0,
+        "rewrite": 0,
+        "midRewrite": 0,
+        "betweenRewrite": 0,
+        "terminalRewrite": 0,
+        "contextAverage": 44875.88,
+        "contextMax": 114479,
+        "contextFinalAverage": 55803.9
+      },
+      "1.1.22": {
+        "n": 20,
+        "full": 14,
+        "accuracy": 0.7,
+        "n_passed": 383,
+        "n_checks": 391,
+        "reward": 0.9774807422969187,
+        "hit": 0.9456544825512588,
+        "steps": 745,
+        "cacheReadTokens": 24594752,
+        "inputTokens": 1413428,
+        "outputTokens": 509127,
+        "missing": 53,
+        "gap": 0,
+        "wallSeconds": 6329.5,
+        "cuts": 20,
+        "mid": 8,
+        "between": 0,
+        "terminal": 12,
+        "saved": 335356,
+        "midSaved": 159507,
+        "betweenSaved": 0,
+        "terminalSaved": 175849,
+        "rewrite": 206514,
+        "midRewrite": 90621,
+        "betweenRewrite": 0,
+        "terminalRewrite": 115893,
+        "contextAverage": 35593.70067114094,
+        "contextMax": 66894,
+        "contextFinalAverage": 45372.9
+      },
+      "1.1.23": {
+        "n": 20,
+        "full": 15,
+        "accuracy": 0.75,
+        "n_passed": 386,
+        "n_checks": 391,
+        "reward": 0.9850898692810457,
+        "hit": 0.9529876821756169,
+        "steps": 801,
+        "cacheReadTokens": 30097216,
+        "inputTokens": 1484741,
+        "outputTokens": 568643,
+        "missing": 45,
+        "gap": 0,
+        "wallSeconds": 6976.2,
+        "cuts": 24,
+        "mid": 8,
+        "between": 0,
+        "terminal": 16,
+        "saved": 329134,
+        "midSaved": 117565,
+        "betweenSaved": 0,
+        "terminalSaved": 211569,
+        "rewrite": 228900,
+        "midRewrite": 89124,
+        "betweenRewrite": 0,
+        "terminalRewrite": 139776,
+        "contextAverage": 40138.077403245945,
+        "contextMax": 97733,
+        "contextFinalAverage": 50218.45
+      }
+    }
+  },
+  "perTask": [
+    {
+      "model": "step5",
+      "task": "webuniverse-11057",
+      "checks": 30,
+      "passed": {
+        "stock": 30,
+        "1.1.22": 30,
+        "1.1.23": 30
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-00732",
+      "checks": 24,
+      "passed": {
+        "stock": 24,
+        "1.1.22": 23,
+        "1.1.23": 24
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-03875",
+      "checks": 22,
+      "passed": {
+        "stock": 22,
+        "1.1.22": 22,
+        "1.1.23": 22
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-09595",
+      "checks": 21,
+      "passed": {
+        "stock": 9,
+        "1.1.22": 20,
+        "1.1.23": 19
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-11860",
+      "checks": 21,
+      "passed": {
+        "stock": 21,
+        "1.1.22": 21,
+        "1.1.23": 21
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-04806",
+      "checks": 21,
+      "passed": {
+        "stock": 21,
+        "1.1.22": 21,
+        "1.1.23": 21
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-12054",
+      "checks": 21,
+      "passed": {
+        "stock": 21,
+        "1.1.22": 21,
+        "1.1.23": 21
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-13500",
+      "checks": 20,
+      "passed": {
+        "stock": 20,
+        "1.1.22": 20,
+        "1.1.23": 20
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-00841",
+      "checks": 20,
+      "passed": {
+        "stock": 20,
+        "1.1.22": 20,
+        "1.1.23": 20
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-12954",
+      "checks": 19,
+      "passed": {
+        "stock": 19,
+        "1.1.22": 18,
+        "1.1.23": 18
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-11099",
+      "checks": 18,
+      "passed": {
+        "stock": 18,
+        "1.1.22": 18,
+        "1.1.23": 18
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-06559",
+      "checks": 18,
+      "passed": {
+        "stock": 18,
+        "1.1.22": 18,
+        "1.1.23": 18
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-06972",
+      "checks": 18,
+      "passed": {
+        "stock": 18,
+        "1.1.22": 18,
+        "1.1.23": 18
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-09805",
+      "checks": 18,
+      "passed": {
+        "stock": 18,
+        "1.1.22": 18,
+        "1.1.23": 18
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-12059",
+      "checks": 17,
+      "passed": {
+        "stock": 17,
+        "1.1.22": 17,
+        "1.1.23": 17
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-05683",
+      "checks": 17,
+      "passed": {
+        "stock": 15,
+        "1.1.22": 17,
+        "1.1.23": 15
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-14033",
+      "checks": 17,
+      "passed": {
+        "stock": 17,
+        "1.1.22": 17,
+        "1.1.23": 16
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-10340",
+      "checks": 17,
+      "passed": {
+        "stock": 17,
+        "1.1.22": 17,
+        "1.1.23": 17
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-08083",
+      "checks": 16,
+      "passed": {
+        "stock": 16,
+        "1.1.22": 15,
+        "1.1.23": 15
+      }
+    },
+    {
+      "model": "step5",
+      "task": "webuniverse-00219",
+      "checks": 16,
+      "passed": {
+        "stock": 14,
+        "1.1.22": 15,
+        "1.1.23": 15
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-11057",
+      "checks": 30,
+      "passed": {
+        "stock": 30,
+        "1.1.22": 30,
+        "1.1.23": 30
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-00732",
+      "checks": 24,
+      "passed": {
+        "stock": 23,
+        "1.1.22": 24,
+        "1.1.23": 23
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-03875",
+      "checks": 22,
+      "passed": {
+        "stock": 22,
+        "1.1.22": 22,
+        "1.1.23": 22
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-09595",
+      "checks": 21,
+      "passed": {
+        "stock": 20,
+        "1.1.22": 20,
+        "1.1.23": 20
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-11860",
+      "checks": 21,
+      "passed": {
+        "stock": 21,
+        "1.1.22": 21,
+        "1.1.23": 21
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-04806",
+      "checks": 21,
+      "passed": {
+        "stock": 21,
+        "1.1.22": 21,
+        "1.1.23": 21
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-12054",
+      "checks": 21,
+      "passed": {
+        "stock": 21,
+        "1.1.22": 21,
+        "1.1.23": 21
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-13500",
+      "checks": 20,
+      "passed": {
+        "stock": 20,
+        "1.1.22": 20,
+        "1.1.23": 20
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-00841",
+      "checks": 20,
+      "passed": {
+        "stock": 20,
+        "1.1.22": 20,
+        "1.1.23": 20
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-12954",
+      "checks": 19,
+      "passed": {
+        "stock": 19,
+        "1.1.22": 19,
+        "1.1.23": 19
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-11099",
+      "checks": 18,
+      "passed": {
+        "stock": 18,
+        "1.1.22": 18,
+        "1.1.23": 18
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-06559",
+      "checks": 18,
+      "passed": {
+        "stock": 18,
+        "1.1.22": 18,
+        "1.1.23": 18
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-06972",
+      "checks": 18,
+      "passed": {
+        "stock": 18,
+        "1.1.22": 18,
+        "1.1.23": 18
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-09805",
+      "checks": 18,
+      "passed": {
+        "stock": 18,
+        "1.1.22": 18,
+        "1.1.23": 18
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-12059",
+      "checks": 17,
+      "passed": {
+        "stock": 17,
+        "1.1.22": 17,
+        "1.1.23": 17
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-05683",
+      "checks": 17,
+      "passed": {
+        "stock": 17,
+        "1.1.22": 17,
+        "1.1.23": 17
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-14033",
+      "checks": 17,
+      "passed": {
+        "stock": 17,
+        "1.1.22": 17,
+        "1.1.23": 17
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-10340",
+      "checks": 17,
+      "passed": {
+        "stock": 17,
+        "1.1.22": 17,
+        "1.1.23": 17
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-08083",
+      "checks": 16,
+      "passed": {
+        "stock": 16,
+        "1.1.22": 16,
+        "1.1.23": 16
+      }
+    },
+    {
+      "model": "hy4flash",
+      "task": "webuniverse-00219",
+      "checks": 16,
+      "passed": {
+        "stock": 13,
+        "1.1.22": 12,
+        "1.1.23": 14
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-11057",
+      "checks": 30,
+      "passed": {
+        "stock": 30,
+        "1.1.22": 30,
+        "1.1.23": 30
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-00732",
+      "checks": 24,
+      "passed": {
+        "stock": 24,
+        "1.1.22": 24,
+        "1.1.23": 24
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-03875",
+      "checks": 22,
+      "passed": {
+        "stock": 22,
+        "1.1.22": 22,
+        "1.1.23": 22
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-09595",
+      "checks": 21,
+      "passed": {
+        "stock": 20,
+        "1.1.22": 20,
+        "1.1.23": 21
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-11860",
+      "checks": 21,
+      "passed": {
+        "stock": 18,
+        "1.1.22": 20,
+        "1.1.23": 21
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-04806",
+      "checks": 21,
+      "passed": {
+        "stock": 21,
+        "1.1.22": 21,
+        "1.1.23": 21
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-12054",
+      "checks": 21,
+      "passed": {
+        "stock": 21,
+        "1.1.22": 21,
+        "1.1.23": 21
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-13500",
+      "checks": 20,
+      "passed": {
+        "stock": 20,
+        "1.1.22": 20,
+        "1.1.23": 20
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-00841",
+      "checks": 20,
+      "passed": {
+        "stock": 20,
+        "1.1.22": 19,
+        "1.1.23": 20
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-12954",
+      "checks": 19,
+      "passed": {
+        "stock": 19,
+        "1.1.22": 19,
+        "1.1.23": 19
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-11099",
+      "checks": 18,
+      "passed": {
+        "stock": 18,
+        "1.1.22": 18,
+        "1.1.23": 17
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-06559",
+      "checks": 18,
+      "passed": {
+        "stock": 18,
+        "1.1.22": 18,
+        "1.1.23": 18
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-06972",
+      "checks": 18,
+      "passed": {
+        "stock": 18,
+        "1.1.22": 18,
+        "1.1.23": 18
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-09805",
+      "checks": 18,
+      "passed": {
+        "stock": 18,
+        "1.1.22": 18,
+        "1.1.23": 18
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-12059",
+      "checks": 17,
+      "passed": {
+        "stock": 17,
+        "1.1.22": 17,
+        "1.1.23": 17
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-05683",
+      "checks": 17,
+      "passed": {
+        "stock": 17,
+        "1.1.22": 17,
+        "1.1.23": 17
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-14033",
+      "checks": 17,
+      "passed": {
+        "stock": 17,
+        "1.1.22": 16,
+        "1.1.23": 16
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-10340",
+      "checks": 17,
+      "passed": {
+        "stock": 15,
+        "1.1.22": 16,
+        "1.1.23": 16
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-08083",
+      "checks": 16,
+      "passed": {
+        "stock": 15,
+        "1.1.22": 16,
+        "1.1.23": 15
+      }
+    },
+    {
+      "model": "glm53",
+      "task": "webuniverse-00219",
+      "checks": 16,
+      "passed": {
+        "stock": 12,
+        "1.1.22": 13,
+        "1.1.23": 15
+      }
+    }
+  ],
+  "definitions": {
+    "hit": "cacheReadTokens / (cacheReadTokens + inputTokens)",
+    "missing": "缺少缓存读取字段的步骤，缺报不能判作未命中",
+    "gap": "未分类 token。原版未披露的字段为 null",
+    "reward": "各题通过项占比的算术平均",
+    "saved": "会话族小切净减估算，末次调用后不计入当题轮中收益",
+    "usage": "父会话原生计量",
+    "wallSeconds": "答题墙钟含进程内收尾，排除外部评分"
+  },
+  "audit": {
+    "clean": 60,
+    "sessions": 61,
+    "verification": "PASS_WITH_FAMILY_ADAPTER",
+    "unmodifiedPipelinePass": false,
+    "step5_00732": {
+      "parentSteps": 82,
+      "childSteps": 25,
+      "childTokens": 803432,
+      "cuts": 4,
+      "saved": 58615,
+      "rewrite": 39003
+    },
+    "step5FirstChunkToMessageSeconds": {
+      "1.1.22": 2180.791,
+      "1.1.23": 4412.374
+    },
+    "offlineDSH": [
+      "0.3.0-rc.2",
+      "0.3.0-rc.3",
+      "0.3.0-rc.4"
+    ]
+  }
+}

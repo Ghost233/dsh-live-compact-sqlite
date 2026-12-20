@@ -105,6 +105,92 @@ for (const { name, allowCut, closedTurn, longTokens, baseURL, missingBackup, old
   });
 }
 
+const old = { provider, model };
+const next = { provider: "newprovider", model: "newmodel" };
+const pin = { summarizationProvider: "summaryroute", summarizationModel: "dedicated" };
+const dedicated = { provider: "summaryroute", model: "dedicated" };
+
+function pressureFixture(t, config) {
+  const calls = [];
+  const failure = new Error("fixture pressure failure");
+  const h = runtime(t, { modelTransport: async function* ({ provider, model }) {
+    calls.push([provider, model]);
+    if (calls.length < 6) throw failure;
+    yield { type: "text-delta", index: 0, text: "Recovered the summary." };
+    yield { type: "finish", reason: { kind: "stop" } };
+  } });
+  const f = h.use(fixture({ totalTokens: 60000, long: { name: "shell", tokens: 150000 } }));
+  route(f);
+  f.add("turn/start", { turn: 2 }, 0, {});
+  const { engine, ctx } = h.engine({ retainTokens: 100, ...config });
+  ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 200000 } });
+  const agent = { ...f.agent(), options: old };
+  engine.listedProviders = () => [old, next, dedicated].map(({ provider, model }) => ({
+    id: provider, visibleModels: [model], baseURL: `https://${provider}.invalid/v1`,
+  }));
+  engine.providerLayers = engine.configurableProviders = engine.catalogProviders = () => [];
+  engine.profilePatchText = () => "";
+  return { engine, agent, f, calls, failure, warnings: h.warnings };
+}
+
+for (const [name, config, want, change] of [
+  ["ordinary", {}, old],
+  ["new header", {}, next, "before"],
+  ["global", pin, dedicated],
+  ["policy", { modelPolicies: [{ ...old, ...pin }] }, dedicated],
+  ["new header + global", pin, dedicated, "before"],
+  ["new header + policy", { modelPolicies: [{ ...next, ...pin }] }, dedicated, "before"],
+  ["policy clears global", { ...pin, modelPolicies: [
+    { ...next, summarizationProvider: "", summarizationModel: "" },
+  ] }, next, "before"],
+  ["force current", { ...pin, forceCurrentModel: true }, next, "before"],
+  ["shared global after failure", pin, dedicated, "after"],
+]) {
+  test("0.2 pressure route: " + name, async t => {
+    const { engine, agent, f, calls, failure, warnings } = pressureFixture(t, config);
+    const changeHeader = () => f.add("request/header", { header: { config: next }, reason: "initial" }, 0, {});
+    if (change === "before") changeHeader();
+    const compact = () => engine.compactIfNeeded(agent, "pressure", new AbortController().signal);
+    const state = engine.stateFor(agent);
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      await assert.rejects(compact, error => error === failure);
+      assert.deepEqual(calls.at(-1), [want.provider, want.model]);
+      const { provider, model, baseURL, until, consecutiveFailures } = state.officialPressureBackoff;
+      assert.deepEqual({ provider, model }, want);
+      assert.equal(baseURL, `https://${want.provider}.invalid/v1`);
+      assert.equal(until, now + 30_000);
+      assert.equal(consecutiveFailures, attempt);
+      assert.equal(warnings.filter(line => line.includes("3 consecutive")).length, attempt < 3 ? 0 : 1);
+      if (attempt === 1 && change === "after") changeHeader();
+      now += 29_999;
+      assert.equal(await compact(), null);
+      assert.equal(calls.length, attempt);
+      now++;
+    }
+    assert.ok(await compact());
+    assert.equal(calls.length, 6);
+    assert.deepEqual(calls.at(-1), [want.provider, want.model]);
+    assert.equal(state.officialPressureBackoff.consecutiveFailures, 0);
+  });
+}
+
+test("0.2 pressure route: a different target or replacement immediately permits a retry", async t => {
+  const { engine, agent, f, calls, failure } = pressureFixture(t, { modelPolicies: [{ ...old, ...pin }] });
+  const fail = () => assert.rejects(engine.compactIfNeeded(agent, "pressure", new AbortController().signal),
+    error => error === failure);
+  await fail();
+  route(f, next);
+  await fail();
+  const seq = f.lastUser;
+  f.add("user/message", f.session.eventAt(seq).data, 80,
+    { surfaceOp: { op: "replace", startSeq: seq, endSeq: seq } });
+  await fail();
+  assert.deepEqual(calls, [[dedicated.provider, dedicated.model], [next.provider, next.model], [next.provider, next.model]]);
+  assert.equal(engine.stateFor(agent).officialPressureBackoff.consecutiveFailures, 1);
+});
+
 test("an empty pressure summary is not immediately sent again on the next step", async (t) => {
   let fail = true;
   const h = runtime(t, { modelTransport: async function* () {
@@ -143,12 +229,94 @@ test("an empty pressure summary is not immediately sent again on the next step",
   route(f, { baseURL: "https://endpoint-b.invalid/v1" });
   await assert.rejects(compact, empty);
   assert.equal(h.modelCalls, 3, "a new endpoint gets its own pressure attempt");
+  assert.equal(engine.stateFor(agent).officialPressureBackoff.consecutiveFailures, 1);
+  assert.equal(h.warnings.some(line => line.includes("consecutive")), false);
   assert.equal(await compact(), null);
   assert.equal(h.modelCalls, 3);
   now += 31_000;
   fail = false;
   assert.ok((await compact())?.shadowedSeqs.length, "pressure can recover after the backoff expires");
   assert.equal(h.modelCalls, 4);
+});
+
+test("pressure summary warns once on three consecutive failures and recovers on attempt six", async t => {
+  const h = runtime(t, { modelTransport: async function* () {
+    if (h.modelCalls === 6) yield { type: "text-delta", index: 0, text: "Recovered the summary." };
+    yield { type: "finish", reason: { kind: "stop" } };
+  } });
+  const f = h.use(fixture({ totalTokens: 60000, long: { name: "shell", tokens: 150000 } }));
+  route(f, { baseURL: "https://private-endpoint.invalid/v1" });
+  f.add("turn/start", { turn: 2 }, 0, {});
+  const { engine, ctx } = h.engine({ retainTokens: 100 });
+  ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 200000 } });
+  const agent = { ...f.agent(), options: { provider, model } };
+  const compact = () => engine.compactIfNeeded(agent, "pressure", new AbortController().signal);
+  const alerts = () => h.warnings.filter(line => line.includes("consecutive"));
+  let now = Date.now();
+  const start = now;
+  t.mock.method(Date, "now", () => now);
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    await assert.rejects(compact, /no usable summary|no text|empty/i);
+    assert.equal(alerts().length, attempt < 3 ? 0 : 1);
+    now += 29999;
+    assert.equal(await compact(), null);
+    assert.equal(h.modelCalls, attempt);
+    now++;
+    if (attempt === 2) {
+      ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 1000000 } });
+      assert.equal(await compact(), null, "a pressure check below threshold does not end the streak");
+      assert.equal(h.modelCalls, 2);
+      ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 200000 } });
+    }
+  }
+  assert.ok((await compact())?.shadowedSeqs.length);
+  assert.equal(h.modelCalls, 6);
+  assert.equal(engine.stateFor(agent).officialPressureBackoff?.consecutiveFailures ?? 0, 0);
+  assert.match(alerts()[0], /3 consecutive/);
+  const rows = readFileSync(join(h.root, "spine-decisions.jsonl"), "utf8").trim().split("\n").map(JSON.parse)
+    .filter(row => row.reason === "pressure-summary-backoff");
+  assert.deepEqual(rows.map(row => row.consecutiveFailures), [1, 2, 3, 4, 5]);
+  for (const row of rows) {
+    assert.equal(row.retryAfterMs, 30000);
+    assert.equal(row.retryNotBefore, new Date(start + 30000 * row.consecutiveFailures).toISOString());
+  }
+  assert.doesNotMatch(JSON.stringify([alerts(), rows]), /private-endpoint/);
+});
+
+test("pressure warnings isolate sessions and diagnostic failures never replace the original error", async t => {
+  const h = runtime(t, { modelTransport: async function* () { throw new Error("fixture summary failure"); } });
+  const { engine, ctx } = h.engine({ retainTokens: 100 });
+  ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 200000 } });
+  const agents = [1, 2].map(() => {
+    const f = h.use(fixture({ totalTokens: 60000, long: { name: "shell", tokens: 150000 } }));
+    route(f);
+    f.add("turn/start", { turn: 2 }, 0, {});
+    return { ...f.agent(), options: { provider, model } };
+  });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let alerts = 0;
+  ctx.logger.warn = line => {
+    if (line.includes("consecutive")) {
+      alerts++;
+      throw new Error("fixture logger failure");
+    }
+  };
+  const record = engine.recordDecision.bind(engine);
+  t.mock.method(engine, "recordDecision", (state, event) => {
+    if (event.reason === "pressure-summary-backoff") throw new Error("fixture storage failure");
+    return record(state, event);
+  });
+  for (const index of [0, 1, 0, 1, 0]) {
+    assert.equal(alerts, 0);
+    now += 30000;
+    await assert.rejects(engine.compactIfNeeded(agents[index], "pressure", new AbortController().signal),
+      /fixture summary failure/);
+  }
+  assert.equal(alerts, 1);
+  assert.equal(h.modelCalls, 5);
+  assert.equal(await engine.compactIfNeeded(agents[0], "pressure", new AbortController().signal), null);
+  assert.equal(h.modelCalls, 5);
 });
 
 test("ordinary local selection still runs when projected growth crosses the stop line", async (t) => {

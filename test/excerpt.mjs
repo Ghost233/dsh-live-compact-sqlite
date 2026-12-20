@@ -227,6 +227,8 @@ assert.equal(rewritePresetConfig({
   id: "standard",
   plugins: [{ id: "compaction-basic", name: "@deepseek-ai/dsh-compaction-basic" }],
 }, false).plugins[0].name, "@deepseek-ai/dsh-compaction-basic");
-assert.equal(rewritePresetConfig({ id: "liangshen", plugins: [{ name: "@deepseek-ai/dsh-compaction-basic" }] }, true).plugins[0].name, "@deepseek-ai/dsh-compaction-basic");
+assert.equal(rewritePresetConfig({ id: "liangshen", plugins: [{ name: "@deepseek-ai/dsh-compaction-basic" }] }, true).plugins[0].name, "dsh-live-compact");
+assert.equal(rewritePresetConfig({ id: "liangshen", plugins: [{ name: "@deepseek-ai/dsh-compaction-basic" }] }, true, {}, undefined, ["standard"]).plugins[0].name, "@deepseek-ai/dsh-compaction-basic");
+assert.equal(rewritePresetConfig({ id: "liangshen", name: "ordinary-plugin", plugins: [{ name: "@deepseek-ai/dsh-compaction-basic" }] }, true).plugins[0].name, "@deepseek-ai/dsh-compaction-basic");
 
 console.log("excerpt checks passed");

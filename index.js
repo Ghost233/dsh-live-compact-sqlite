@@ -294,6 +294,7 @@ const URGENT_TOKENS = 48000;
 // and the cached suffix we can invalidate, without permanently disabling
 // compaction in a long turn once an initial burst has used up the budget.
 const MID_TURN_SKIPPED = Symbol("mid-turn-skipped");
+const TODO_SPLIT = Symbol("todo-split");
 const MID_TURN_WINDOW = 48;
 const MID_TURN_STEP_GAP = 4;
 const MID_TURN_MIN_GAIN = 8000;
@@ -319,6 +320,11 @@ function midTurnSkipReason(chunk, total, framed, spent) {
       (chunk.prefix < MID_TURN_PREFIX_FLOOR || chunk.prefix * 2 < rewrite * 3)) return "cache-prefix";
   if (spent > 0 && total < URGENT_TOKENS + 2 * MID_TURN_PREFIX_FLOOR &&
       saved < MID_TURN_REPEAT_GAIN) return "repeat-gain";
+  // A plan can divide a profitable window into two marginal pieces. On a
+  // warm prompt leave one framed card of headroom over the rewrite estimate.
+  // At pressure the ordinary hard budget still applies.
+  if (chunk[TODO_SPLIT] && total < URGENT_TOKENS + MID_TURN_PREFIX_FLOOR &&
+      saved - rewrite < framed) return "todo-rewrite-margin";
   return null;
 }
 
@@ -329,6 +335,7 @@ function makeSpineCheckpoint(blocks, source) {
   });
 }
 const PRESSURE_SUMMARY_RETRY_MS = 30_000;
+const PRESSURE_SUMMARY_WARN_AT = 3;
 const MAX_TAIL = 2200;
 const MAX_TRACKED_SESSIONS = 64;
 // warming/localOnly 豁免会话的独立配额；总会话上限 = 64 + 32 = 96。
@@ -1198,6 +1205,47 @@ function saveShadowBodyImpl(
 
 export { saveShadowImpl as saveShadow };
 
+// todo_write replaces the entire plan. The tool result contains counts only,
+// so keep the last successful open plan in its original assistant role. Match
+// results on this surface, never a session-wide (possibly reused) call ID.
+// Track successful snapshots newest first. A completed/cleared plan can
+// leave with its predecessors, but not if that would expose an open one.
+function visibleTodoUpdates(session, nodes) {
+  const updates = [];
+  const results = new Map();
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const event = session.eventAt(nodes[i]);
+    const message = event?.data?.message;
+    if (event?.type === "tool/result" && message?.toolCallId) {
+      results.set(message.toolCallId, Boolean(message.isError || event.data.isError));
+    }
+    if (event?.type !== "assistant/message") continue;
+    let updated = false;
+    let open = false;
+    for (const block of message?.content || []) {
+      if (block?.type !== "tool-call" || !block.id) continue;
+      const failed = results.get(block.id);
+      results.delete(block.id);
+      if (block.name !== "todo_write" || failed !== false) continue;
+      const { todos } = parseToolArguments(block.arguments);
+      if (!Array.isArray(todos) || todos.some(item => item?.status !== "completed")) open = true;
+      updated = true;
+    }
+    if (updated) {
+      updates.push({ index: i, open });
+      if (updates.length === 1 && open) break;
+    }
+  }
+  return updates;
+}
+
+function protectedTodoIndex(updates, start, end) {
+  const latest = updates[0];
+  if (!latest || latest.index < start || latest.index > end) return -1;
+  if (latest.open || updates.find(update => update.index < start)?.open) return latest.index;
+  return -1;
+}
+
 // 从后往前选一刀，和 1.0.6 一样。不越过用户消息。工具对必须成对。
 // 最近 settings.keepRounds 个已结束的工具轮留在原处。不够 settings.chunkMin 就返回 null。
 // Pick one span without crossing a genuine user message.
@@ -1216,7 +1264,9 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
   const priced = measurement.nodes;
   if (nodes.length === 0 || nodes.length !== priced.length) return skip("invalid-surface");
   const classifications = nodes.map((seq) => classifyUserEvent(session, seq));
-  const first = session.eventAt(nodes[0])?.type === "system/message" ? 1 : 0;
+  // Dynamic prompt sections append system nodes in the middle of a turn.
+  // Preserve the entire admitted prefix, including on historical/long-read cuts.
+  const first = nodes.findLastIndex(seq => session.eventAt(seq)?.type === "system/message") + 1;
   let end = priced.length - 1;
   let floorCard = -1;
   for (let index = first; index <= end; index += 1) {
@@ -1368,6 +1418,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     chunkMin: settings.chunkMin,
     chunkMax: settings.chunkMax,
     pointerMax: settings.pointerTokens,
+    minStart: first,
     maxEnd: end,
     totalTokens: context.totalTokens,
     drain: context.drain === true,
@@ -1469,6 +1520,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     candidate,
     usedLongCut,
     boundaryItems = items,
+    minStart = first,
     recordReject = true,
     maxEnd = null,
     allowRightTrim = true,
@@ -1481,6 +1533,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
       return null;
     };
     const picked = { ...candidate };
+    if (picked.start < first) return reject("system-boundary");
     if (meta) meta.nextSearchEnd = picked.start - 1;
     if (picked.pointerOnly) {
       const result = session.eventAt(nodes[picked.end]);
@@ -1496,7 +1549,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
         }
       }
       if (meta && pairStart >= 0) meta.nextSearchEnd = pairStart - 1;
-      if (pairStart < 0) return reject("unbalanced-tool-pair");
+      if (pairStart < first) return reject("unbalanced-tool-pair");
       let pairEnd = picked.end;
       const baseMaxEnd = usedLongCut ? longSpan.end : (maxEnd ?? end);
       const maxPairEnd = Math.min(baseMaxEnd, boundaryItems.length - 1);
@@ -1549,7 +1602,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     // right-trimming recovers the longest clean balanced suffix in `[picked.start..candidateEnd]`
     // while leaving the older blocker verbatim.
     const boundaryFloor = boundaryItems.findLastIndex((item) => item.checkpoint);
-    const minAllowedStart = Math.max(first, boundaryFloor + 1, usedLongCut ? longSpan.start : first);
+    const minAllowedStart = Math.max(minStart, boundaryFloor + 1, usedLongCut ? longSpan.start : first);
     const buildCardFor = (spanStart) => {
       const pcs = spanPieces(spanStart, candidateEnd);
       return buildCard(pcs.map((piece) => piece.text).join("\n"), liveText(spanStart, candidateEnd), pcs, extras);
@@ -1797,7 +1850,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     return planned.length > 1 ? packOldestWindowForward(oldest, planned[0].endIndex) : oldest;
   };
 
-  const selectOrdinary = () => {
+  const pickOrdinary = () => {
     if (forceLongRead) {
       for (const candidate of candidates) {
         const result = evaluateCandidate(candidate);
@@ -1835,6 +1888,37 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     return skip(firstRejectReason || ordinaryDiagnostics.subReason || "no-legal-span");
   };
 
+  const todos = context.midTurn ? visibleTodoUpdates(session, nodes) : [];
+  const protectedTodo = chunk => todos.length
+    ? protectedTodoIndex(todos, nodes.indexOf(chunk.start), nodes.indexOf(chunk.end)) : -1;
+  const selectOrdinary = () => {
+    const chunk = pickOrdinary();
+    if (!chunk) return null;
+    const todo = protectedTodo(chunk);
+    if (todo < 0) return chunk;
+    if (chunk.pointerOnly) return skip("open-todo");
+    const group = toolRounds.find(r => visible[r.start].index <= todo && todo <= visible[r.end].index);
+    if (!group) return skip("incomplete-tool-round");
+    // Shrink the original window only. Re-running the picker with an earlier
+    // end could move the cut into a previously cached prefix. Keep the whole
+    // tool batch together and prefer the more recent (cheaper) suffix.
+    const sides = [
+      [visible[group.end].index + 1, nodes.indexOf(chunk.end)],
+      [nodes.indexOf(chunk.start), visible[group.start].index - 1],
+    ];
+    for (const [start, finish] of sides) {
+      if (start > finish || nonUserGainBetween(items, start, finish) < settings.chunkMin ||
+          !pointerSpanAllowed(items, start, finish, cutOptions.engine)) continue;
+      const part = evaluateCandidate({
+        candidate: { start, end: finish }, minStart: start, usedLongCut: false,
+        recordReject: false, requireSizeCheck: true, attachShadow: false,
+      });
+      if (!part || netSavedOf(part.tokens, part.card.text) < MID_TURN_MIN_GAIN) continue;
+      return { ...attachChunkShadow(part), [TODO_SPLIT]: true };
+    }
+    return skip("open-todo");
+  };
+
   // A local or addressless route can drain its previous completed phase
   // under urgent pressure. Keep the current user phase on the surface.
   if (forceLongRead || cutOptions.engine !== "local" || !cutOptions.drain ||
@@ -1860,7 +1944,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
       maxEnd: roundMaxEnd,
       attachShadow: false,
     });
-    if (!chunk) return null;
+    if (!chunk || protectedTodo(chunk) >= 0) return null;
     const selected = nodes.slice(nodes.indexOf(chunk.start), nodes.indexOf(chunk.end) + 1);
     const closed = selected.every((seq) => {
       const event = session.eventAt(seq);
@@ -1896,6 +1980,53 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
   return selectOrdinary();
 }
 
+class LoneCheckpointCompactionError extends Error {
+  constructor() {
+    super("compaction: only an existing checkpoint remains in the selected range");
+  }
+}
+
+function loneCheckpoint(session, start, end) {
+  return start === end && session?.eventAt?.(start)?.data?.source?.kind === "compact-checkpoint";
+}
+
+// The host uses plain Errors for these three outcomes. Never reinterpret a
+// provider failure, configuration error, changed surface or busy lock.
+function noShrink(error) {
+  return error?.constructor === Error && /^summary is not smaller than the shadowed content \(/.test(error.message);
+}
+
+function pressureExhausted(error) {
+  return error instanceof LoneCheckpointCompactionError || noShrink(error) ||
+    (error?.constructor === Error && (
+      /^compaction still above threshold after \d+ compaction attempts \(/.test(error.message) ||
+      /^no safe compaction range can reduce context below threshold \(/.test(error.message)
+    ));
+}
+
+// Like selectCompactableRange(..., 0) on DSH 0.2.2 and 0.3, even zero
+// retention leaves the last node and its complete tool group untouched.
+function tighterPressureRange(session, measurement, retained) {
+  const nodes = session.surface.nodes;
+  if (nodes.length !== measurement.nodes.length ||
+      nodes.some((seq, i) => seq !== measurement.nodes[i]?.seq)) {
+    throw new Error("compaction: token-meter surface does not match the current session surface");
+  }
+  if (!nodes.length) return null;
+  const first = session.eventAt(nodes[0]).type === "system/message" ? 1 : 0;
+  let keep = nodes.length - 1;
+  while (keep > first && !toolPairingBalancedBefore(session, nodes[keep])) keep--;
+  if (keep <= first) return null;
+  // Surface order, not event sequence order, determines whether this adds
+  // any tail content to the last attempted span (successful or otherwise).
+  if (retained !== undefined) {
+    const index = nodes.indexOf(retained);
+    if (index < first || index >= keep) return null;
+  }
+  const start = nodes[first], end = nodes[keep - 1];
+  return loneCheckpoint(session, start, end) ? null : { start, end };
+}
+
 function modelRoute(value) {
   const { provider, model } = value ?? {};
   if (typeof provider !== "string" || !provider.trim() || typeof model !== "string" || !model.trim()) return;
@@ -1904,6 +2035,51 @@ function modelRoute(value) {
 
 function sameRoute(a, b) {
   return a?.provider === b?.provider && a?.model === b?.model;
+}
+
+// The host validates provider/model as a pair. An empty policy pair
+// explicitly clears a global summary target.
+function summaryTarget(config, target, force = false) {
+  const policy = config.modelPolicies.find(entry => sameRoute(entry, target));
+  const provider = policy?.summarizationProvider ?? config.summarizationProvider;
+  const model = policy?.summarizationModel ?? config.summarizationModel;
+  const route = !force && provider ? { provider, model } : target;
+  return { ...route, maxTokens: policy?.maxTokens ?? config.maxTokens };
+}
+
+// Check the final 0.3 envelope, including the host's appended instruction.
+// Neither a failed capacity check nor a failed stream may re-route old history.
+function guardedSummaryContext(ctx, selected) {
+  const llm = ctx.llm;
+  async function* stream(options) {
+    const { provider, model, messages, tools, maxTokens, signal } = options;
+    if (!sameRoute(options, selected)) throw new Error("spine: unexpected summary route");
+    signal?.throwIfAborted();
+    const info = await llm.resolveModelInfo(provider, model, signal);
+    signal?.throwIfAborted();
+    const window = info?.context?.contextWindow;
+    let needed = maxTokens ?? info?.defaultMaxTokens ?? 0;
+    if (!Number.isSafeInteger(window) || window <= 0 || !Number.isSafeInteger(needed) || needed < 0) {
+      throw new Error("spine: cannot verify the selected summary model's context window");
+    }
+    const charge = message => {
+      const cost = ctx.tokenMeter.estimateMessage(message);
+      if (!Number.isSafeInteger(cost) || cost < 0 || (cost === 0 && message.role !== "system")) {
+        throw new Error("spine: invalid summary input price");
+      }
+      needed += cost;
+    };
+    for (const message of messages) charge(message);
+    if (tools?.length) charge({
+      role: "user", content: [{ type: "text", text: JSON.stringify(tools) }],
+    });
+    if (!Number.isSafeInteger(needed) || needed > window) {
+      throw new Error("spine: summary exceeds the selected model's context window; select a larger window or a dedicated summary model");
+    }
+    yield* llm.stream(options);
+  }
+  const scoped = Object.create(llm, { stream: { value: stream } });
+  return Object.create(ctx, { llm: { value: scoped } });
 }
 
 // Headless hosts may not install the API modelSelection projection. Fold
@@ -1944,7 +2120,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   sessionState = new Map();
   officialSummaryFailures = new WeakMap();
   officialPressureRequests = new WeakSet();
-  switchTargets = new WeakMap();
+  pressureContexts = new WeakMap();
   // 会话级派生表桶，随会话状态一起建立与释放，不再常驻类级。
   sessionTables = new Map();
   rawSeenOverride = null;
@@ -3280,7 +3456,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               break;
             }
             if (chunk === null) {
-              const extra = diagnostics.subReason ? { subReason: diagnostics.subReason } : {};
+              const extra = {
+                ...(diagnostics.subReason ? { subReason: diagnostics.subReason } : {}),
+                ...(midTurn ? { trigger: "mid-turn", stepEndSeq: options.stepEndSeq } : { trigger: "turn-end" }),
+              };
               if (drain && measured.totalTokens > settings.keepRoundTokens) {
                 this.recordDecision(state, {
                   phase: "cut-skip",
@@ -3346,7 +3525,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
                 this.recordDecision(state, {
                   phase: "cut",
                   result: "committed",
-                  ...(midTurn ? { trigger: "mid-turn", stepEndSeq: options.stepEndSeq } : {}),
+                  ...(midTurn ? { trigger: "mid-turn", stepEndSeq: options.stepEndSeq } : { trigger: "turn-end" }),
                   before,
                   after,
                   saved,
@@ -3495,6 +3674,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       const end = nodes.indexOf(chunk.end);
       if (start < 0 || end < start) throw new Error("spine: selected span is not on the surface");
       const selected = nodes.slice(start, end + 1);
+      if (nodes.findLastIndex(seq => session.eventAt(seq)?.type === "system/message") >= start) {
+        throw new Error("spine: selected span violates system boundary");
+      }
+      if (options.stepEndSeq !== undefined) {
+        if (protectedTodoIndex(visibleTodoUpdates(session, nodes), start, end) >= 0) {
+          throw new Error("spine: selected span would remove or revive an open todo list");
+        }
+      }
       if (expected && (selected.length !== expected.length || selected.some((seq, i) => seq !== expected[i]))) {
         throw new Error("spine: selected span changed before commit");
       }
@@ -3831,25 +4018,38 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           return false;
         }
       }
+      // DSH 0.3 invalidates all system sections on every official summary.
+      // For model-free extracts use its adjacent prune/replace protocol instead.
+      // Pricing for replay is heuristic, not the route-adjusted pressure price.
+      const localPrune = this.answeredRoute != null &&
+        summarized.provider === "local" && summarized.model === "spine-extract";
+      const shadowedTokenCount = localPrune ? shadowedSeqs.reduce((sum, seq) => {
+        const message = session.deriveEventMessage(session.eventAt(seq));
+        const cost = message == null ? 0 : this.ctx.tokenMeter.estimateMessage(message);
+        if (!Number.isSafeInteger(cost) || cost < 0 || (message != null && cost === 0) || !Number.isSafeInteger(sum + cost)) {
+          throw new Error("spine: invalid heuristic replacement price");
+        }
+        return sum + cost;
+      }, 0) : chunk.tokens;
+      const price = { shadowedRange: { start: chunk.start, end: chunk.end },
+        shadowedSeqs: [...shadowedSeqs], shadowedTokenCount };
       const lifecycle = { compactionId, turn: options.turn ?? null };
       let started = false;
       let ended = false;
       try {
         const startEvent = session.append("compaction/start", lifecycle);
         started = true;
-        const summaryEvent = session.append("compaction/summary", {
+        const priceEvent = localPrune ? session.append("compaction/prune", price) : session.append("compaction/summary", {
           compactionId,
           summary,
           ...rawOutput === undefined ? {} : { rawOutput },
-          shadowedRange: { start: chunk.start, end: chunk.end },
-          shadowedSeqs: [...shadowedSeqs],
-          shadowedTokenCount: chunk.tokens,
+          ...price,
           provider: summarized.provider,
           model: summarized.model,
         });
         session.append("user/message", checkpointMessage, {
           surfaceOp: { op: "replace", startSeq: chunk.start, endSeq: chunk.end },
-          sourceEventSeqs: [startEvent.seq, summaryEvent.seq, ...shadowedSeqs],
+          sourceEventSeqs: [startEvent.seq, priceEvent.seq, ...shadowedSeqs],
         });
         replaced = true;
         // Once the surface changes, a failed flush cannot undo the rewrite.
@@ -3923,29 +4123,100 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     } catch {}
   }
 
-  // DSH 0.2.2 calls this directly for a proposed header, bypassing
-  // compactIfNeeded. Earlier hosts only use compactIfNeeded.
+  // A switch can bypass compactIfNeeded. Scope both paths to a fresh
+  // operation signal, even when concurrent agents share the caller signal.
   async compactPressure(agent, header, signal, requireBelowThreshold) {
-    if (!requireBelowThreshold) return super.compactPressure(agent, header, signal, requireBelowThreshold);
     if (this.standDown?.()) return null;
-    const target = modelRoute(header?.config);
-    if (!target) throw new Error("spine: incomplete model switch target");
-    // A fresh operation signal also isolates agents sharing a caller signal.
+    this.ensurePruneGuard();
+    const target = requireBelowThreshold ? modelRoute(header?.config) : undefined;
+    if (requireBelowThreshold && !target) throw new Error("spine: incomplete model switch target");
     const owned = this.ownedSignal(signal);
-    this.switchTargets.set(owned.signal, target);
+    const context = { target, lastResult: null };
+    this.pressureContexts.set(owned.signal, context);
+    if (this.officialPressureRequests.has(signal)) this.officialPressureRequests.add(owned.signal);
     try {
       owned.signal.throwIfAborted();
-      return await super.compactPressure(agent, header, owned.signal, true);
+      return await super.compactPressure(agent, header, owned.signal, requireBelowThreshold);
+    } catch (error) {
+      owned.signal.throwIfAborted();
+      if (!requireBelowThreshold) {
+        if (error instanceof LoneCheckpointCompactionError) return context.lastResult;
+        throw error;
+      }
+      if (this.officialSummaryFailures.has(error) || !pressureExhausted(error)) throw error;
+      return await this.checkSwitchBudget(agent, header, owned.signal, context, error);
     } finally {
-      this.switchTargets.delete(owned.signal);
+      this.pressureContexts.delete(owned.signal);
+      this.officialPressureRequests.delete(owned.signal);
       owned.dispose?.();
     }
   }
 
-  summaryRoute(agent, signal) {
+  async compactRegion(start, end, agent, signal) {
+    const context = this.pressureContexts.get(signal);
+    if (!context) return super.compactRegion(start, end, agent, signal);
+    signal.throwIfAborted();
+    const { session } = agent;
+    const nodes = session.surface.nodes;
+    context.retained = nodes[nodes.indexOf(end) + 1];
+    if (loneCheckpoint(session, start, end)) throw new LoneCheckpointCompactionError();
+    context.lastResult = await super.compactRegion(start, end, agent, signal);
+    return context.lastResult;
+  }
+
+  async checkSwitchBudget(agent, header, signal, context, error) {
+    const { target } = context;
+    const { session } = agent;
+    const seq = session.seq;
+    let info;
+    try {
+      info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal);
+    } catch (failure) {
+      signal.throwIfAborted();
+      throw failure;
+    }
+    signal.throwIfAborted();
+    // A concurrent write (including a new compaction lock) invalidates the
+    // exhaustion decision while the target capacity is being resolved.
+    if (agent.session !== session || session.seq !== seq) throw error;
+    const contextWindow = info?.context?.contextWindow;
+    const reserved = header?.config?.maxTokens ?? info?.defaultMaxTokens ?? 0;
+    if (!Number.isInteger(contextWindow) || contextWindow <= 0 ||
+        !Number.isInteger(reserved) || reserved < 0) throw error;
+    const messageBudgetTokens = contextWindow - reserved;
+    if (messageBudgetTokens <= 0) throw error;
+
+    const measure = () => this.ctx.tokenMeter.measure(session, header);
+    let measurement = measure();
+    if (measurement.totalTokens >= messageBudgetTokens) {
+      const range = tighterPressureRange(session, measurement, context.retained);
+      if (range) {
+        signal.throwIfAborted();
+        try {
+          context.lastResult = await super.compactRegion(range.start, range.end, agent, signal);
+        } catch (failure) {
+          signal.throwIfAborted();
+          if (this.officialSummaryFailures.has(failure) || !noShrink(failure)) throw failure;
+        }
+        signal.throwIfAborted();
+        measurement = measure();
+      }
+    }
+    signal.throwIfAborted();
+    const { totalTokens } = measurement;
+    if (!Number.isSafeInteger(totalTokens) || totalTokens < 0 || totalTokens >= messageBudgetTokens) throw error;
+    this.ctx.logger?.info?.(`spine: model switch accepted within message budget (${totalTokens} < ${messageBudgetTokens} tokens)`);
+    this.recordDecision(this.stateFor(agent), {
+      phase: "official-compaction", trigger: "model-switch", result: "accepted-within-budget",
+      totalTokens, messageBudgetTokens,
+    });
+    return context.lastResult;
+  }
+
+  summaryRoute(agent, signal, answered) {
     const { session } = agent;
     const current = modelRoute(session.requestHeader?.()?.config);
-    let selected = this.switchTargets.get(signal);
+    let selected = this.pressureContexts.get(signal)?.target;
     if (!selected) {
       // DSH 0.2.2 exposes an agent-owned reader. Older API hosts expose the
       // projection directly, while headless hosts may only record events.
@@ -3965,12 +4236,19 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       if (force) throw new Error("spine: no current model for compaction");
       return;
     }
-    if (!force && (!selected || sameRoute(current, selected))) return;
-    const policy = this.config.modelPolicies.find(entry => sameRoute(entry, target));
-    const provider = policy?.summarizationProvider ?? this.config.summarizationProvider;
-    const model = policy?.summarizationModel ?? this.config.summarizationModel;
-    const route = !force && provider ? { provider, model } : target;
-    return { ...route, maxTokens: policy?.maxTokens ?? this.config.maxTokens };
+    // On 0.3 a failed first request on a new route can leave answeredRoute
+    // pointing at the provider the user just left.
+    const staleAnswer = current && answered && !sameRoute(current, answered);
+    if (!force && !staleAnswer && (!selected || sameRoute(current, selected))) return;
+    return summaryTarget(this.config, target, force);
+  }
+
+  pressureSummaryRoute(agent, selected, answered) {
+    // Without a switch override the host still resolves the conversation's
+    // policy. 0.3 prefers the last answer, 0.2 uses the request header.
+    const target = selected ?? summaryTarget(this.config,
+      modelRoute(answered) ?? modelRoute(agent.session.requestHeader?.()?.config) ?? modelRoute(agent.options));
+    return this.providerRoute(agent, target);
   }
 
   async compactIfNeeded(agent, trigger, signal) {
@@ -3981,8 +4259,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const generation = session.surface?.replaceGeneration;
     const backoff = state.officialPressureBackoff;
     if (!signal?.aborted && target && backoff && backoff.generation === generation && Date.now() < backoff.until) {
-      const summaryTarget = this.summaryRoute(agent, signal) ?? target;
-      if (sameRoute(backoff, summaryTarget) && backoff.baseURL === this.providerRoute(agent, summaryTarget).baseURL) return null;
+      const answered = this.answeredRoute == null ? undefined :
+        (await this.answeredRoute).stateOf(session);
+      if (!signal?.aborted && Date.now() < backoff.until && state.officialPressureBackoff === backoff &&
+          session.surface?.replaceGeneration === generation) {
+        const selected = this.summaryRoute(agent, signal, answered);
+        const route = this.pressureSummaryRoute(agent, selected, answered);
+        if (sameRoute(backoff, route) && backoff.baseURL === route.baseURL) return null;
+      }
     }
     state.liveAgent = toLiveRef(agent);
     state.localOnly = false;
@@ -4002,19 +4286,33 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       const failure = this.officialSummaryFailures.get(error);
       if (target?.provider && target.model && Number.isSafeInteger(generation) && !owned.signal.aborted &&
           failure && session.surface.replaceGeneration === generation) {
+        const previous = state.officialPressureBackoff;
+        const sameStreak = previous?.generation === generation && sameRoute(previous, failure) &&
+          previous.baseURL === failure.baseURL;
+        const consecutiveFailures = sameStreak ? previous.consecutiveFailures + 1 : 1;
+        const until = Date.now() + PRESSURE_SUMMARY_RETRY_MS;
         state.officialPressureBackoff = {
           generation,
           provider: failure.provider,
           model: failure.model,
           baseURL: failure.baseURL,
-          until: Date.now() + PRESSURE_SUMMARY_RETRY_MS,
+          until,
+          consecutiveFailures,
         };
+        const retryNotBefore = new Date(until).toISOString();
+        if (consecutiveFailures === PRESSURE_SUMMARY_WARN_AT) {
+          try {
+            this.ctx.logger?.warn?.(`spine: pressure summary failed ${consecutiveFailures} consecutive times. Further attempts may resend a large context. Next pressure attempt on this route no earlier than ${retryNotBefore}.`);
+          } catch {}
+        }
         try {
           this.recordDecision(state, {
             phase: "official-compaction",
             trigger,
             result: "deferred",
             reason: "pressure-summary-backoff",
+            consecutiveFailures,
+            retryNotBefore,
             retryAfterMs: PRESSURE_SUMMARY_RETRY_MS,
           });
         } catch {}
@@ -5753,16 +6051,24 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   async summarizeOfficial(input, agent, signal) {
     this.recordDecision(this.stateFor(agent), { phase: "official-summary", result: "started" });
     signal?.throwIfAborted();
-    const selected = this.summaryRoute(agent, signal);
-    const route = this.officialPressureRequests.has(signal) ? this.providerRoute(agent, selected) : null;
+    const answered = this.answeredRoute == null ? undefined :
+      (await this.answeredRoute).stateOf(agent.session);
+    signal?.throwIfAborted();
+    const selected = this.summaryRoute(agent, signal, answered);
+    // On a switch we only need failure identity. Ordinary pressure also
+    // needs the effective endpoint for the next backoff decision.
+    const route = this.pressureContexts.get(signal)?.target ??
+      (this.officialPressureRequests.has(signal) ? this.pressureSummaryRoute(agent, selected, answered) : null);
     let result;
     try {
       if (selected) {
-        // The stock summarizer reads config and ctx only. Pass a per-call
-        // resolved policy, never edit the live engine or durable request header.
+        // The host reads instance-owned projections, including answeredRoute.
+        // Override only this call. Concurrent agents share the live engine.
         const config = { ...this.config, modelPolicies: [], maxTokens: selected.maxTokens,
           summarizationProvider: selected.provider, summarizationModel: selected.model };
-        result = await super.summarize.call({ ctx: this.ctx, config }, input, agent, signal);
+        const ctx = this.answeredRoute == null ? this.ctx : guardedSummaryContext(this.ctx, selected);
+        const receiver = Object.create(this, { config: { value: config }, ctx: { value: ctx } });
+        result = await super.summarize.call(receiver, input, agent, signal);
       } else {
         result = await super.summarize(input, agent, signal);
       }
@@ -5784,7 +6090,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       if (route) this.officialSummaryFailures.set(error, route);
       throw error;
     }
-    this.recordDecision(this.stateFor(agent), { phase: "official-summary", result: "usable" });
+    // A pressure check that returned null did not necessarily attempt a summary.
+    const state = this.stateFor(agent);
+    if (state.officialPressureBackoff) state.officialPressureBackoff.consecutiveFailures = 0;
+    this.recordDecision(state, { phase: "official-summary", result: "usable" });
     return result;
   }
 }

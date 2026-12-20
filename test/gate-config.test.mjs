@@ -133,19 +133,6 @@ test("isolated compaction groups replace stock in place without a preset id", ()
   assert.equal(rewritePresetConfig(rows, false, {}, groupEntry)[0], rows[0]);
 });
 
-test("custom preset ids are recognized without a static allowlist", () => {
-  const rows = () => [{ id: "compaction", name: "cordis:group", group: true, isolate: { compaction: true }, config: groupRows() }];
-  for (const id of ["qq-chat", "standard-dscompact", "redteam", "unrestricted", "agentic-ci-security-zh-mode", "scientific-evidence-zh-mode", "my-custom-preset"]) {
-    const rewritten = rewritePresetConfig({ id, plugins: rows() }, true, {}, undefined, true);
-    assert.equal(rewritten.plugins[0].config[0].name, "dsh-live-compact", id);
-  }
-  const row = { id: "preset-qq-chat", name: "@deepseek-ai/dsh-agent-preset", config: { id: "qq-chat", plugins: rows() } };
-  const rewrittenRow = rewritePresetConfig(row, true, {}, undefined, true);
-  assert.equal(rewrittenRow.config.plugins[0].config[0].name, "dsh-live-compact");
-  const plugin = { id: "some-plugin", name: "dsh-live-compact", config: { plugins: [] } };
-  assert.deepEqual(rewritePresetConfig(plugin, true, {}, undefined, true), plugin);
-});
-
 test("a preset allowlist leaves an unselected isolated group unchanged", () => {
   const rows = groupRows();
   const unchanged = rewritePresetConfig(rows, true, {}, groupEntry, ["standard"]);
@@ -255,4 +242,36 @@ test("gate 在加载时读取 SPINE_HEADROOM_TOKENS 并复制数字", async () =
     if (previous === undefined) delete process.env.SPINE_HEADROOM_TOKENS;
     else process.env.SPINE_HEADROOM_TOKENS = previous;
   }
+});
+
+test("custom preset ids are recognized without a static allowlist (#97)", () => {
+  const rows = () => [{ ...groupEntry, config: groupRows() }];
+  for (const id of ["qq-chat", "standard-dscompact", "redteam", "unrestricted", "agentic-ci-security-zh-mode", "scientific-evidence-zh-mode", "my-custom-preset"]) {
+    const body = { id, plugins: rows() };
+    assert.equal(rewritePresetConfig(body, true).plugins[0].config[0].name, "dsh-live-compact", id);
+    assert.equal(rewritePresetConfig(body, true, {}, undefined, ["standard"]), body);
+    assert.equal(rewritePresetConfig(body, true, {}, undefined, [id]).plugins[0].config[0].name, "dsh-live-compact");
+    assert.equal(body.plugins[0].config[0].name, STOCK_ENGINE);
+  }
+  for (const [id, name] of [["preset-qq-chat", "@deepseek-ai/dsh-agent-preset"], ["arbitrary", "@deepseek-ai/dsh-agent-preset"], ["preset-custom", "fixture"]]) {
+    const row = { id, name, config: { id: "qq-chat", plugins: rows() } };
+    assert.equal(rewritePresetConfig(row, true).config.plugins[0].config[0].name, "dsh-live-compact");
+    assert.equal(rewritePresetConfig(row, true, {}, undefined, ["qq-chat"]).config.plugins[0].config[0].name, "dsh-live-compact");
+    assert.equal(rewritePresetConfig(row, true, {}, undefined, ["standard"]), row);
+  }
+  for (const node of [
+    { id: "some-plugin", name: "dsh-live-compact", config: { plugins: [] } },
+    { id: "qq-chat", name: "ordinary", plugins: rows(), config: { plugins: rows() } },
+    { id: "qq-chat", name: undefined, plugins: rows() },
+    { id: "preset-fish", config: Object.assign([], { plugins: rows() }) },
+    { id: "preset-fish", config: { plugins: {} } },
+    { id: 5, plugins: rows() },
+    { name: "@deepseek-ai/dsh-agent-preset", config: { plugins: rows() } },
+  ]) assert.equal(rewritePresetConfig(node, true), node);
+});
+
+test("a group id cannot override the preset allowlist", () => {
+  const rows = groupRows();
+  assert.equal(rewritePresetConfig(rows, true, {}, { ...groupEntry, id: "standard", presetId: "fish" }, ["standard"]), rows);
+  assert.equal(rewritePresetConfig(rows, true, {}, { ...groupEntry, presetId: "fish" }, ["fish"])[0].name, "dsh-live-compact");
 });
