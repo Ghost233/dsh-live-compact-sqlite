@@ -133,6 +133,19 @@ test("isolated compaction groups replace stock in place without a preset id", ()
   assert.equal(rewritePresetConfig(rows, false, {}, groupEntry)[0], rows[0]);
 });
 
+test("custom preset ids are recognized without a static allowlist", () => {
+  const rows = () => [{ id: "compaction", name: "cordis:group", group: true, isolate: { compaction: true }, config: groupRows() }];
+  for (const id of ["qq-chat", "standard-dscompact", "redteam", "unrestricted", "agentic-ci-security-zh-mode", "scientific-evidence-zh-mode", "my-custom-preset"]) {
+    const rewritten = rewritePresetConfig({ id, plugins: rows() }, true, {}, undefined, true);
+    assert.equal(rewritten.plugins[0].config[0].name, "dsh-live-compact", id);
+  }
+  const row = { id: "preset-qq-chat", name: "@deepseek-ai/dsh-agent-preset", config: { id: "qq-chat", plugins: rows() } };
+  const rewrittenRow = rewritePresetConfig(row, true, {}, undefined, true);
+  assert.equal(rewrittenRow.config.plugins[0].config[0].name, "dsh-live-compact");
+  const plugin = { id: "some-plugin", name: "dsh-live-compact", config: { plugins: [] } };
+  assert.deepEqual(rewritePresetConfig(plugin, true, {}, undefined, true), plugin);
+});
+
 test("a preset allowlist leaves an unselected isolated group unchanged", () => {
   const rows = groupRows();
   const unchanged = rewritePresetConfig(rows, true, {}, groupEntry, ["standard"]);

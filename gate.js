@@ -77,7 +77,12 @@ export function packageLoadable(load = (name) => require(name)) {
 function isPreset(node) {
   if (!node || typeof node !== "object") return false;
   if (PRESET_IDS.has(node.id)) return true;
-  return Boolean(node.config && typeof node.config === "object" && !Array.isArray(node.config) && PRESET_IDS.has(node.config.id));
+  if (node.config && typeof node.config === "object" && !Array.isArray(node.config) && PRESET_IDS.has(node.config.id)) return true;
+  // Custom agent presets are not in PRESET_IDS; recognize preset shapes so they
+  // are not left with a stock compaction engine that the bundle disabled.
+  if (typeof node.id === "string" && node.id.startsWith("preset-") && node.config && typeof node.config === "object" && Array.isArray(node.config.plugins)) return true;
+  if (typeof node.id === "string" && Array.isArray(node.plugins) && !("name" in node)) return true;
+  return false;
 }
 
 function takeoverSelected(config, entry, selector) {
