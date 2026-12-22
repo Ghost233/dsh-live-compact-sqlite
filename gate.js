@@ -4,11 +4,17 @@ import { configSnapshot, engineConfig } from "./settings.js";
 
 const OURS = "dsh-live-compact";
 const PRESET_IDS = new Set(["standard", "ptc", "minimal", "cordis", "preset-standard", "preset-ptc", "preset-minimal", "preset-cordis"]);
-const COMPETING_COMPRESSORS = new Set(["bili-native", "billion-context"]);
+const COMPETING_COMPRESSORS = new Set(["bili-native", "billion-context", "dsh-compaction-weave"]);
 const COMPETING_FIBER_STATES = new Set([1, 2]); // Cordis 4.1: LOADING=1, ACTIVE=2.
 const standDownNotices = new WeakMap();
 export const GATE_SERVICE = "liveCompactPresetGate";
 export const PRESET_ENGINE_CONFIG = Object.freeze(engineConfig());
+export const ENGINE_GENERATION_KEY = Symbol.for("dsh-live-compact.engine-generation");
+export const ENGINE_GENERATION = Symbol("dsh-live-compact.engine-generation");
+
+export function isCurrentEngine(value) {
+  return value?.[ENGINE_GENERATION_KEY] === ENGINE_GENERATION;
+}
 
 /**
  * Return the exact active compressor runtimes that own the session when they
@@ -148,11 +154,9 @@ function withEngineConfig(entry, rootConfig) {
 function rewriteEntry(entry, loadable, rootConfig) {
   if (!entry || typeof entry !== "object") return entry;
   const next = { ...entry };
-  if (entry.name === STOCK) {
+  if (entry.name === STOCK || entry.name === OURS) {
     if (!loadable || entry.disabled === true) return entry;
-    next.name = OURS;
-    next.config = withEngineConfig(entry, rootConfig);
-    return next;
+    return { ...entry, name: OURS, config: withEngineConfig(entry, rootConfig) };
   }
   if (Array.isArray(entry.config)) next.config = entry.config.map((item) => rewriteEntry(item, loadable, rootConfig));
   else if (entry.config && typeof entry.config === "object") next.config = rewriteNode(entry.config, loadable, rootConfig);
@@ -236,6 +240,29 @@ function retire(entry) {
   }
 }
 
+// Pin just this entry's import while Entry.update initializes it. Other entries
+// still use their real loader. In particular, recovery must not resolve an old
+// OURS name to the newly installed package after its previous fiber retired.
+async function updateMounted(entry, options, moduleNamespace) {
+  const tree = entry.parent.tree;
+  const descriptor = Object.getOwnPropertyDescriptor(tree, "import");
+  const original = tree.import;
+  const getOuterStack = entry.getOuterStack;
+  const pinned = function (name, stack) {
+    if (name === options.name && stack === getOuterStack) return Promise.resolve(moduleNamespace);
+    return original.call(this, name, stack);
+  };
+  tree.import = pinned;
+  try {
+    await entry.update(options, true, true);
+  } finally {
+    if (tree.import === pinned) {
+      if (descriptor) Object.defineProperty(tree, "import", descriptor);
+      else delete tree.import;
+    }
+  }
+}
+
 async function swapMounted(entry, group, allowed, config, log) {
   const stock = entry.options;
   const oldFiber = entry.fiber;
@@ -247,13 +274,23 @@ async function swapMounted(entry, group, allowed, config, log) {
   const key = group.ctx[ISOLATE]?.compaction;
   const record = () => group.ctx.reflect.store[key];
   if (!key || key === rootContext(group.ctx)[ISOLATE]?.compaction ||
-      key !== entry.ctx[ISOLATE]?.compaction || record()?.ctx?.fiber !== oldFiber.ctx.fiber) return;
+      key !== entry.ctx[ISOLATE]?.compaction || record()?.ctx?.fiber !== oldFiber.ctx.fiber ||
+      (stock.name === OURS && isCurrentEngine(record()?.value))) return;
+  const previousModule = entry.moduleNamespace &&
+      entry.loader.unwrapExports(entry.moduleNamespace) === oldFiber.runtime.callback
+    ? entry.moduleNamespace : { default: oldFiber.runtime.callback };
   const replacement = rewriteEntry(stock, true, config);
   const stillIsolated = () => isolatedGroup(entryOf(group.ctx.fiber)?.options)
     && group.ctx[ISOLATE]?.compaction === key && entry.ctx[ISOLATE]?.compaction === key;
   // Preflight in the actual loader realm (including file-based includes).
   // Self-resolution alone cannot prove that the host can import this package.
-  await group.tree.import(OURS, entry.getOuterStack);
+  let moduleNamespace = await group.tree.import(OURS, entry.getOuterStack);
+  if (!isCurrentEngine(entry.loader.unwrapExports(moduleNamespace))) {
+    // A mounted include can retain the old bare-package resolution after root
+    // HMR. Resolve beside this gate so its shell and engine share our generation.
+    moduleNamespace = await group.tree.import(new URL("./shell.js", import.meta.url).href, entry.getOuterStack);
+  }
+  if (!isCurrentEngine(entry.loader.unwrapExports(moduleNamespace))) throw new Error("current preset engine module unavailable");
   if (!allowed() || !owns(stock) || !stillIsolated() || entry.fiber !== oldFiber ||
       oldFiber.state !== 2 || record()?.ctx?.fiber !== oldFiber.ctx.fiber || entry.disabled) return;
   try {
@@ -261,13 +298,13 @@ async function swapMounted(entry, group, allowed, config, log) {
     // releases command-compact's dependency before the disposer waits (#93).
     await retire(entry);
     if (!allowed() || !owns(stock) || !stillIsolated() || entry.fiber !== oldFiber || entry.disabled) return;
-    await entry.update(replacement, true, true);
+    await updateMounted(entry, replacement, moduleNamespace);
     if (!allowed() || !stillIsolated() || !owns(replacement)) return;
     const next = entry.fiber;
     await next?.await();
     if (!allowed() || !stillIsolated() || !owns(replacement) || entry.fiber !== next) return;
     if (next?.state !== 2 || record()?.ctx?.fiber !== next.ctx.fiber ||
-        typeof record()?.value?.recordDecision !== "function") throw new Error("preset activation failed");
+        !isCurrentEngine(record()?.value) || typeof record()?.value?.recordDecision !== "function") throw new Error("preset activation failed");
     group.data = data.with(index, replacement);
     log(true);
   } finally {
@@ -277,7 +314,7 @@ async function swapMounted(entry, group, allowed, config, log) {
       if (owns(replacement) && entry.fiber?.uid) await retire(entry);
       if (stillIsolated() && (owns(replacement) || owns(stock)) && !entry.disabled) {
         const recovery = { ...stock };
-        await entry.update(recovery, true, true);
+        await updateMounted(entry, recovery, previousModule);
         if (owns(recovery)) {
           await entry.fiber?.await();
           if (entry.fiber?.state !== 2) throw new Error("preset recovery failed");
@@ -366,9 +403,11 @@ export function installPresetGate(ctx, config = {}, { legacy = false, deferCommi
       const label = id ?? presetIds[0] ?? entryOf(fiber)?.options?.id;
       for (const options of group.data) {
         if (!permitted()) return;
-        if (options.name !== STOCK) continue;
+        if (options.name !== STOCK && options.name !== OURS) continue;
         const entry = group.tree.store[options.id];
         if (!entry || entry.options !== options || entry.disabled) continue;
+        const key = group.ctx[ISOLATE]?.compaction;
+        if (options.name === OURS && isCurrentEngine(group.ctx.reflect.store[key]?.value)) continue;
         const log = success => {
           const key = (success ? "ok:" : "failed:") + label;
           if (seen.has(key)) return;

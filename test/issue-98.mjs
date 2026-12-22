@@ -540,27 +540,44 @@ test("long reads and pointer expansion cannot reach behind the newest system sec
   assert.equal(x.session.eventAt(span.start).type, "assistant/message");
 });
 
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import Loader, { Group } from "@deepseek-ai/cordis-plugin-loader";
 import Include from "@deepseek-ai/cordis-plugin-include";
 import Agents from "@deepseek-ai/dsh-agent";
 import AgentPresets from "@deepseek-ai/dsh-agent-preset-registry";
 import { createScope } from "@deepseek-ai/dsh-scope";
 import Commands from "@deepseek-ai/dsh-commands";
+import ToolsService from "@deepseek-ai/dsh-tools";
+import { mountPtc } from "./helpers/ptc.mjs";
 import { STOCK_ENGINE } from "../adapter.js";
-import { installPresetGate } from "../gate.js";
+import { ENGINE_GENERATION, ENGINE_GENERATION_KEY, installPresetGate, isCurrentEngine, rewritePresetConfig } from "../gate.js";
 
 const tick102 = () => new Promise(resolve => setImmediate(resolve));
-async function preset102(t) {
+async function preset102(t, { native = false } = {}) {
   const x = await setup(t, {}, null);
   const { ctx } = x;
   const info = [], warnings = [], writes = [], loads = [];
   ctx.logger = { debug() {}, info: line => info.push(line), warn: line => warnings.push(String(line)),
     error: error => warnings.push(String(error)) };
-  for (const plugin of [Loader, Commands, Agents]) await ctx.plugin(plugin).await();
+  let baseUrl;
+  if (native) {
+    const fixture = fs.mkdtempSync(join(dir, "mounted121-"));
+    const pkg = join(fixture, "node_modules", "dsh-live-compact");
+    fs.mkdirSync(pkg, { recursive: true });
+    fs.writeFileSync(join(fixture, "package.json"), JSON.stringify({ private: true, type: "module" }));
+    fs.writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "dsh-live-compact", version: "1.1.23", type: "module", exports: "./shell.js" }));
+    // The pre-hybrid mounted shape: a compaction provider with recordDecision,
+    // but no generation stamp and no live_compact_context owner registration.
+    fs.writeFileSync(join(pkg, "shell.js"), `import { BasicCompactionEngine } from ${JSON.stringify(import.meta.resolve("@deepseek-ai/dsh-compaction-basic"))};\nexport default class Legacy1123 extends BasicCompactionEngine { recordDecision() {} }\n`);
+    fs.symlinkSync(fileURLToPath(new URL("../../", import.meta.resolve("@deepseek-ai/cordis-plugin-loader"))), join(fixture, "node_modules", "@deepseek-ai"), process.platform === "win32" ? "junction" : "dir");
+    baseUrl = pathToFileURL(join(fixture, "profile.yml")).href;
+    ctx.baseUrl = baseUrl;
+  }
+  await ctx.plugin(Loader, { baseUrl }).await();
+  for (const plugin of [Commands, Agents]) await ctx.plugin(plugin).await();
   ctx.loader.builtins.group = { apply: Group, inject: ["loader"] };
   await ctx.plugin(AgentPresets, { default: "standard" }).await();
-  ctx.loader.internal = {
+  if (!native) ctx.loader.internal = {
     async import(name) {
       loads.push(name);
       if (name === "include-fixture") return { default: Include };
@@ -575,7 +592,7 @@ async function preset102(t) {
       isolate: { compaction: true, toolResultPruner: true },
       config: [
         { id: "off", name: STOCK_ENGINE, disabled: true },
-        { id: "basic", name: STOCK_ENGINE, config: { thresholdRatio: 0.6, ...(id === "fish" ? { retainTokens: 1024 } : { retainRatio: 0.05 }) } },
+        { id: "basic", name: native ? "dsh-live-compact" : STOCK_ENGINE, config: { thresholdRatio: 0.6, ...(id === "fish" ? { retainTokens: 1024 } : { retainRatio: 0.05 }) } },
         { id: "cmd", name: "@deepseek-ai/dsh-command-compact" },
         { id: "pruner", name: "@deepseek-ai/dsh-compaction-tool-result-pruner" },
       ],
@@ -651,6 +668,162 @@ async function settle102() {
   for (let n = 0; n < 30; n++) await tick102();
 }
 
+test("mounted121: existing OURS entries inherit root hybrid settings without changing disabled entries", () => {
+  const config = { id: "preset-ptc", plugins: [
+    { id: "live", name: "dsh-live-compact", config: { retainRatio: 0.05, stageFold: false } },
+    { id: "disabled", name: "dsh-live-compact", disabled: true },
+  ] };
+  const original = structuredClone(config);
+  const rewritten = rewritePresetConfig(config, true, { minTokens: 9000, retainTokens: 8192, ingressOffload: false });
+  assert.equal(rewritten.plugins[0].name, "dsh-live-compact");
+  assert.equal(rewritten.plugins[0].config.minTokens, 9000);
+  assert.equal(rewritten.plugins[0].config.ingressOffload, false);
+  assert.equal(rewritten.plugins[0].config.stageFold, false);
+  assert.equal(rewritten.plugins[0].config.retainRatio, 0.05);
+  assert.equal(rewritten.plugins[0].config.retainTokens, undefined);
+  assert.equal(rewritten.plugins[1], config.plugins[1]);
+  assert.equal(rewritePresetConfig(config, false).plugins[0], config.plugins[0]);
+  assert.deepEqual(config, original);
+});
+
+test("mounted121: real loader upgrades a cached 1.1.23-shaped preset-ptc provider and binds its tool", { timeout: 12000 }, async t => {
+  const x = await preset102(t, { native: true });
+  const tools = new ToolsService(x.ctx);
+  const p = await x.register("preset-ptc");
+  const legacy = p.group.ctx.get("compaction");
+  const cached = await p.group.tree.import("dsh-live-compact", p.basic.getOuterStack);
+  const importer = p.group.tree.import;
+  assert.equal(p.basic.moduleNamespace, cached);
+  assert.equal(isCurrentEngine(legacy), false);
+  assert.equal(legacy instanceof Spine, false);
+  const scope = x.ctx.isolate("compaction");
+  const config = { auto: false, takeoverPresets: ["preset-ptc"], minTokens: 9000, ingressOffload: false };
+  const root = scope.plugin(Entry, config);
+  await root.await();
+  const tool = tools.registered("live_compact_context", p.agent);
+  assert.ok(tool);
+  const args = { action: "find", queries: ["test request"] };
+  await assert.rejects(tool.execute(args, { agent: p.agent, signal: x.signal }), /No active Live Compact session/);
+  await settle102();
+  p.clean();
+  const engine = p.group.ctx.get("compaction");
+  assert.equal(p.basic.fiber.state, 2, x.warnings.join("\n"));
+  assert.ok(engine instanceof Spine, x.warnings.join("\n"));
+  assert.ok(isCurrentEngine(engine));
+  assert.equal(p.previous.uid, null);
+  assert.equal(p.basic.options.config.minTokens, 9000);
+  assert.equal(p.basic.options.config.ingressOffload, false);
+  assert.equal(p.basic.options.config.retainRatio, 0.05);
+  assert.equal(p.cmd.fiber.committed.compaction.ctx.fiber, p.basic.fiber.ctx.fiber);
+  await mountPtc(x.ctx, dir, x.session);
+  const batch = await tools.execute({ calls: [{ type: "tool-call", id: "mounted121-outer", name: "run_code",
+    arguments: JSON.stringify({ code: 'await tools.live_compact_context({action:"find",queries:["test request"]})', description: "Read prior work" }) }],
+    agent: p.agent, signal: x.signal });
+  assert.equal(batch.results[0].result.isError, false, JSON.stringify(batch.results[0].result));
+  assert.ok(x.session.snapshotEvents().some(e => e.type === "tool/ptc-dispatch" && e.data.rootCallId === "mounted121-outer"));
+  assert.equal(p.group.tree.import, importer);
+  assert.equal(await p.group.tree.import("dsh-live-compact", p.basic.getOuterStack), cached, "old Node cache remains isolated from the replacement");
+  const current = p.basic.fiber;
+  await root.dispose();
+  await scope.plugin(Entry, config).await();
+  await settle102();
+  assert.equal(p.basic.fiber, current, "a current engine must never be re-swapped");
+  const original = value => value?.[Symbol.for("cordis.original")] ?? value;
+  assert.equal(original(p.group.ctx.get("compaction")), original(engine));
+  assert.deepEqual(x.warnings.filter(line => !line.startsWith("subprocess-local is using weaker process-tree containment")), []);
+  console.log("mounted121 preset-ptc: cached legacy -> current generation; run_code live_compact_context find passed; current fiber retained; writes=0");
+});
+
+function registerOldTool(tools) {
+  return tools.register({
+    name: "live_compact_context", host: "independent", description: "Old shared registration",
+    parameters: { type: "object", properties: {} }, isConcurrencySafe: () => false,
+    output: { schema: { type: "string" }, render: () => [] },
+    async execute() { throw new Error("stale owner"); },
+  });
+}
+
+test("mounted121: disposing a waiting engine cancels deferred tool registration", async t => {
+  const x = await preset102(t);
+  const tools = new ToolsService(x.ctx);
+  const release = registerOldTool(tools);
+  const root = x.ctx.isolate("compaction").plugin(Entry, { auto: false });
+  await root.await();
+  assert.equal(root.state, 2);
+  await root.dispose();
+  release();
+  await settle102();
+  assert.equal(tools.registered("live_compact_context"), undefined);
+  assert.deepEqual(x.warnings, []);
+});
+
+test("mounted121: root and earlier upgrades join after the last 1.2.0 preset releases its tool", async t => {
+  const x = await preset102(t, { native: true });
+  const tools = new ToolsService(x.ctx);
+  const release = registerOldTool(tools);
+  const ptc = await x.register("preset-ptc");
+  const standard = await x.register("preset-standard");
+  standard.previous.ctx.effect(() => release);
+  const scope = x.ctx.isolate("compaction");
+  const root = scope.plugin(Entry, { auto: false });
+  await root.await();
+  await settle102();
+  const tool = tools.registered("live_compact_context");
+  for (const agent of [ptc.agent, standard.agent, { ...x.agent, ctx: scope }]) {
+    const reply = await tool.execute({ action: "find", queries: ["absent"] }, { agent, signal: x.signal });
+    assert.deepEqual(JSON.parse(reply), { matches: [] });
+  }
+  for (const p of [ptc, standard]) {
+    p.clean();
+    assert.ok(isCurrentEngine(p.group.ctx.get("compaction")));
+  }
+  assert.deepEqual(x.warnings, []);
+});
+
+for (const fault of ["import", "activate", "cancel-import", "cancel-retire", "cancel-activate"]) {
+  test("mounted121: cached OURS rollback restores the original module on " + fault, { timeout: 8000 }, async t => {
+    const x = await preset102(t, { native: true });
+    const p = await x.register("preset-ptc");
+    const callback = p.previous.runtime.callback;
+    const namespace = p.basic.moduleNamespace;
+    const importer = p.group.tree.import;
+    const gate = await x.install();
+    const failure = { default: class {
+      static [ENGINE_GENERATION_KEY] = ENGINE_GENERATION;
+      constructor() { throw Error("fixture current generation activation failed"); }
+    } };
+    const injected = p.group.tree.import = async function (name, ...args) {
+      if (name === "dsh-live-compact") {
+        if (fault === "import") throw Error("fixture native import failed");
+        if (fault === "cancel-import") await gate.dispose();
+      }
+      if (name === new URL("../shell.js", import.meta.url).href && fault === "activate") return failure;
+      return importer.call(this, name, ...args);
+    };
+    if (fault === "cancel-retire") p.previous.ctx.effect(() => () => gate.dispose());
+    if (fault === "cancel-activate") {
+      const update = p.basic.update;
+      p.basic.update = async function (options, ...args) {
+        await update.call(this, options, ...args);
+        await gate.dispose();
+      };
+    }
+    await settle102();
+    p.clean();
+    assert.equal(p.basic.options.name, "dsh-live-compact");
+    assert.equal(p.basic.fiber.state, 2, x.warnings.join("\n"));
+    assert.equal(p.basic.fiber.runtime.callback, callback);
+    assert.equal(p.basic.moduleNamespace, namespace);
+    assert.equal(isCurrentEngine(p.group.ctx.get("compaction")), false);
+    assert.equal(p.cmd.fiber.committed.compaction.ctx.fiber, p.basic.fiber.ctx.fiber);
+    assert.equal(p.group.tree.import, injected, "entry import pin must be removed");
+    assert.equal(x.info.filter(s => s.includes("已接管")).length, 0);
+    if (["import", "cancel-import"].includes(fault)) assert.equal(p.basic.fiber, p.previous);
+    else assert.equal(p.previous.uid, null);
+    console.log("mounted121 rollback", fault, "original callback restored, active provider and command rebound, writes=0");
+  });
+}
+
 function verify102(x, p, changed) {
   p.clean();
   const engine = p.group.ctx.get("compaction");
@@ -709,7 +882,7 @@ test("preset102: official /compact runs the rebound command and writes its decis
   assert.deepEqual(x.warnings, []);
 });
 
-for (const selector of [["standard"], ["qq-chat"], [], false, "SPINE_STAND_DOWN", "bili-native", "billion-context", "dispose"]) {
+for (const selector of [["standard"], ["qq-chat"], [], false, "SPINE_STAND_DOWN", "bili-native", "billion-context", "dsh-compaction-weave", "dispose"]) {
   test("preset102: mounted selection " + JSON.stringify(selector), { timeout: 8000 }, async t => {
     const x = await preset102(t);
     const all = [];
@@ -717,7 +890,7 @@ for (const selector of [["standard"], ["qq-chat"], [], false, "SPINE_STAND_DOWN"
     if (selector === "SPINE_STAND_DOWN") {
       process.env.SPINE_STAND_DOWN = "1";
       t.after(() => { delete process.env.SPINE_STAND_DOWN; });
-    } else if (["bili-native", "billion-context"].includes(selector)) {
+    } else if (["bili-native", "billion-context", "dsh-compaction-weave"].includes(selector)) {
       await x.ctx.plugin({ name: selector, apply() {} }).await();
     }
     const gate = await x.install(typeof selector === "string" ? true : selector);
@@ -754,13 +927,20 @@ for (const fault of ["import", "activate", "cancel-import", "cancel-retire", "ca
       if (name === "dsh-live-compact") {
         count++;
         if (fault === "import") throw new Error("fixture import failed");
-        if (fault === "activate") return { apply() { throw new Error("fixture activation failed"); } };
-        if (fault === "cancel-import" || (fault === "cancel-activate" && count === 2)) await gate.dispose();
+        if (fault === "activate") return { [ENGINE_GENERATION_KEY]: ENGINE_GENERATION, apply() { throw new Error("fixture activation failed"); } };
+        if (fault === "cancel-import") await gate.dispose();
         if (fault === "stand-down") process.env.SPINE_STAND_DOWN = "1";
         if (fault === "deselect") enabled = false;
       }
       return original.call(this, name, ...args);
     };
+    if (fault === "cancel-activate") {
+      const update = p.basic.update;
+      p.basic.update = async function (options, ...args) {
+        await update.call(this, options, ...args);
+        if (options.name === "dsh-live-compact") await gate.dispose();
+      };
+    }
     if (fault === "cancel-retire") p.previous.ctx.effect(() => () => gate.dispose());
     t.after(() => { delete process.env.SPINE_STAND_DOWN; });
     await settle102();
@@ -781,18 +961,19 @@ test("preset102: a successor gate waits for interrupted activation to roll back"
   const x = await preset102(t);
   const p = await x.register("fish");
   const gate = await x.install();
-  const loader = x.ctx.loader.internal;
-  const original = loader.import;
-  let imports = 0;
-  loader.import = async function (name, ...args) {
-    if (name === "dsh-live-compact" && ++imports === 2) {
+  const update = p.basic.update;
+  let interrupted = false;
+  p.basic.update = async function (options, ...args) {
+    await update.call(this, options, ...args);
+    if (options.name === "dsh-live-compact" && !interrupted) {
+      interrupted = true;
       await gate.dispose();
       await x.install(["fish"]);
       await tick102();
     }
-    return original.call(this, name, ...args);
   };
   await settle102();
+  assert.equal(interrupted, true);
   verify102(x, p, true);
   assert.deepEqual(x.warnings, []);
 });

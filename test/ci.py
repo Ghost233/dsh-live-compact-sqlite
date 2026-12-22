@@ -25,15 +25,18 @@ def peers(version):
     modules = """agent agent-preset-registry brand commands command-compact compaction
         compaction-tool-result-pruner compaction-basic llm session session-projection
         scope system-prompt tools token-meter""".split()
+    if version != "0.2.2-rc.1":
+        modules += """ptc-runtime ptc-runtime-node sandbox sandbox-policy fs subprocess
+            subprocess-local http-proxy session-persistence session-persistence-jsonl
+            session-format-catalog""".split()
     if version == "0.2.0-rc.2":
-        modules += """invariants typert-protocol util-values ptc-runtime sandbox sandbox-policy
+        modules += """invariants typert-protocol util-values
             user-approval settings attachment compaction-image-offload llm-retry timeout""".split()
     else:
         modules += """attachment app-boot compaction-image-offload config-editor home-paths
             launch-environment llm-retry settings timeout typert-protocol user-approval""".split()
     if version.startswith("0.3."):
-        modules += """session-store session-data session-persistence
-            session-persistence-jsonl session-format-catalog tool-todo""".split()
+        modules += """session-store session-data tool-todo tool-registry-ptc working-directory""".split()
     versions.update({"dsh-" + name: version for name in modules})
     return ["@deepseek-ai/" + name + "@" + v for name, v in versions.items()] + ["js-yaml@4", "react@19"]
 
