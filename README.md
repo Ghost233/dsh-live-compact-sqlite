@@ -1,10 +1,32 @@
 # 边做边压 Live Compact
 
+Live Compact 是 DSH 的上下文压缩插件。它先备份原文，再在本地归档过长的工具结果、缩短旧输出，保留切点之前的缓存前缀。备份失败时保留原文。只有在阶段折叠更划算或上下文窗口紧张时，插件才提示模型整理摘要。
+
+## 安装
+
+`headless` 和 `web` 是独立的 profile，按需运行对应命令。两端都用就各装一次。
+
+```sh
+dsh plugin --profile headless add dsh-live-compact@1.2.0
+dsh plugin --profile web add dsh-live-compact@1.2.0
+```
+
+支持 DSH `>=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-rc.2 <=0.3.0`。
+
+**Desktop** 请在桌面端的插件设置中安装，或下载 `.tgz` 离线安装。桌面端不支持 `dsh plugin --profile desktop`。
+
+[国内镜像与 .tgz 下载](https://download.merkyorlynn.com/live-compact.html) · [GitHub Release v1.2.0](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.2.0)
+
+**全局 CLI（可选）** 用于查看版本、用 `stats` 查看压缩统计或用 `repair-v4` 修复旧会话。
+
+```sh
+npm install -g dsh-live-compact@1.2.0
+dsh-live-compact --version
+```
+
+[小切开关建议](#localcut) · [修复 #104 旧会话](#修复-104-旧会话) · [按需安装 1.1.15](#按需安装-1115) · [版本变更](CHANGELOG.md)
+
 > **姐妹项目**：如果你在使用 **Pi（`@earendil-works/pi-coding-agent`）**，请前往 [MerkyorLynn/pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact)（`v0.1.8`）。两者共享同一套“本地就地小切、不调模型、保前缀缓存、切前备份”路线，详见下方 [姐妹项目](#姐妹项目)。
-
-一段对话做久了，日志、命令和工具输出会越积越多。Live Compact 先归档过长的工具结果，再在本地收短旧输出，保留切点之前的缓存前缀。这两步都不额外请求模型。只有在折叠更划算或窗口紧张时，插件才提示模型把已完成的阶段整理成摘要。原文先备份，备份失败就保留原文。
-
-**默认安装 [1.2.0](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.2.0)** · [安装命令](#安装) · [修复 #104 旧会话](#修复-104-旧会话) · [版本变更](CHANGELOG.md)。需要由 Billion Context 接管新压缩并按需只读恢复旧卡，可[按需安装 1.1.15](#按需安装-1115)。
 
 ## 1.2.0 · Live Compact × Penro Loop 三层动态缓存经济学融合
 
@@ -226,33 +248,14 @@ STEP-5 较 1.1.22 多用 2,209.3 秒，其中首个计时流块到助手消息�
 
 ## 云端和本地怎么用
 
-- **用 DeepSeek、GLM 这类云端 API**，按下面的命令安装即可。先看答案是否正确，再一起看缓存命中、未命中输入和实际费用。命中率的百分比不是费用本身，输入变少时要连同 token 数一起比较。
-- **用本机或内网跑的模型**，同样按下面的命令安装。优先看答案对不对、当前上下文有没有降低、实际少了多少 token。界面显示「上下文 2 万多」是还留着的内容量，不是没有压缩。本地缓存复用也会尽量改善，但不套云端计费缓存的固定命中率门槛；同一任务前后还可以比较复用量和预填充耗时。
+- **用 DeepSeek、GLM 这类云端 API**，按[顶部的安装命令](#安装)安装即可。先看答案是否正确，再一起看缓存命中、未命中输入和实际费用。命中率的百分比不是费用本身，输入变少时要连同 token 数一起比较。
+- **用本机或内网跑的模型**，安装方式与云端相同。优先看答案对不对、当前上下文有没有降低、实际少了多少 token。界面显示「上下文 2 万多」是还留着的内容量，不是没有压缩。本地缓存复用也会尽量改善，但不套云端计费缓存的固定命中率门槛；同一任务前后还可以比较复用量和预填充耗时。
 
 默认到 2 万 token 才开始检查本地小切，入站归档另按工具结果和缓存成本判断。实际会不会压缩，还要看这轮读进了什么、下一轮可能有多长。上下文接近窗口上限时，DSH 仍可调用模型做一次大摘要。
 
 已执行工具的任务触及单步输出上限时，1.1.13 会在同一会话中续接，沿用原任务、已有改动和原输出上限。若首次续接仍在纯思考阶段触顶，插件会最后续接一次，提示模型从一个小的工具调用开始。自动续接会避让待处理输入、已取消的任务和含未执行工具调用的响应。
 
 平常用默认设置就够了。`SPINE_THUNDER` 是实验性的模型摘要模式，默认关闭。需要试用时才设为 `1`。本机或内网模型建议保持关闭。
-
-headless：
-
-```sh
-dsh plugin --profile headless add dsh-live-compact@1.2.0
-```
-
-网页端：
-
-```sh
-dsh plugin --profile web add dsh-live-compact@1.2.0
-```
-
-想先装到本机看版本：
-
-```sh
-npm install -g dsh-live-compact@1.2.0
-dsh-live-compact --version
-```
 
 ## 云端和本地怎么切
 
@@ -419,23 +422,9 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
     compactionRetries: 0
 ```
 
-## 安装
+## 备份目录与旧版共存
 
-从 npm 装。headless 和网页是两个 profile，要各装一次。桌面端是另一个 profile，普通 `dsh plugin --profile desktop` 会被拒绝。
-
-```sh
-dsh plugin --profile headless add dsh-live-compact@1.2.0
-dsh plugin --profile web add dsh-live-compact@1.2.0
-```
-
-想先装到本机看版本：
-
-```sh
-npm install -g dsh-live-compact@1.2.0
-dsh-live-compact --version
-```
-
-国内镜像下载页见 [download.merkyorlynn.com/live-compact.html](https://download.merkyorlynn.com/live-compact.html)（历史直链如 `1.1.17` 仍保留）。
+DSH-TUI 先不要装。本包已补预设压缩隔离组的接管；TUI 仍需适配 `spine-checkpoint` 的局部卡片显示，两仓联合验收后再开放支持。
 
 ### 按需安装 1.1.15
 
@@ -446,9 +435,9 @@ dsh plugin --profile headless add dsh-live-compact@1.1.15
 dsh plugin --profile web add dsh-live-compact@1.1.15
 ```
 
-需要 DSH `>=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-rc.2 <=0.3.0`。装上后跑长任务，日志里出现 `spine cut …ms` 才算这刀生效。页面：https://download.merkyorlynn.com/live-compact.html
+### Shadow 备份与轮换
 
-DSH-TUI 先不要装。本包已补预设压缩隔离组的接管；TUI 仍需适配 `spine-checkpoint` 的局部卡片显示，两仓联合验收后再开放支持。
+长任务日志里出现 `spine cut …ms`，表示这次本地小切已生效。
 
 被切掉的原文会写到 `~/.dsh/compaction-spine/shadow`。Unix 权限为目录 0700 / 文件 0600；Windows 新建/修正后的备份允许当前用户、SYSTEM、Administrators，历史文件及缓存限制见上面的 ACL 说明。上限 256MB。快满时删最老的备份。卡片里的序号是会话日志的事件号。要在当前会话的备份里找一行，用 `import { searchShadow } from "dsh-live-compact/shadow-search"`。插件自己不会去搜。
 
