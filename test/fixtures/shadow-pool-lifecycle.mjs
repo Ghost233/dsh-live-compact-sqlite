@@ -30,7 +30,16 @@ try {
   const save = (name) => Engine.prototype.saveShadowAsync.call(host, [], true, join(root, name), "test");
   const first = save("first.txt");
   const old = workers[0];
-  old.complete(0);
+  // A Windows worker idles for a full minute. Advance only that timer
+  // when the fake worker completes, preserving the actual retirement callback.
+  const timer = globalThis.setTimeout;
+  try {
+    if (process.platform === "win32") globalThis.setTimeout = (fn, ms, ...args) =>
+      timer(fn, ms === 60000 ? 50 : ms, ...args);
+    old.complete(0);
+  } finally {
+    globalThis.setTimeout = timer;
+  }
   await first;
   await new Promise((resolve) => { retired = resolve; });
   retired = null;

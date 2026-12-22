@@ -522,10 +522,12 @@ test("two Node processes publish parseable cursors without losing distinct sessi
     const engine = new Spine(ctx.isolate('compaction'), { auto: false });
     process.send('ready');
     process.once('message', async () => {
-      for (let i = 1; i <= 300; i++) {
+      for (let i = 1; i < 300; i++) {
         engine.writeCaptureCursor(process.argv[1], i);
         await new Promise(resolve => setImmediate(resolve));
       }
+      await new Promise(resolve => { process.once("message", resolve); process.send("drain"); });
+      engine.writeCaptureCursor(process.argv[1], 300);
       await ctx.fiber.dispose(); process.disconnect();
     });`;
   const children = keys.map((key) => spawn(process.execPath, ["--input-type=module", "-e", script, key], {
@@ -539,11 +541,18 @@ test("two Node processes publish parseable cursors without losing distinct sessi
     child.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`cursor worker exit ${code}: ${stderr}`)));
   }));
   await Promise.all(children.map((child) => new Promise((resolve) => child.once("message", resolve))));
-  for (const child of children) child.send("go");
-  let done = false;
-  const completion = Promise.all(exits).finally(() => { done = true; });
+  // Readers can temporarily prevent MoveFileEx from replacing an open
+  // destination on NTFS. Keep racing the first 299 best-effort writes, then
+  // drain readers before both processes publish their final cursors together.
+  const drained = new Set();
+  for (const child of children) {
+    child.once("message", () => drained.add(child));
+    child.send("go");
+  }
+  const completion = Promise.all(exits);
   let observations = 0;
-  while (!done) {
+  while (drained.size < children.length) {
+    if (children.some(child => child.exitCode !== null)) throw new Error("cursor worker exited before drain");
     for (const key of keys) {
       const file = engine.captureCursorFile(key);
       if (!existsSync(file)) continue;
@@ -554,6 +563,7 @@ test("two Node processes publish parseable cursors without losing distinct sessi
     }
     await setImmediate();
   }
+  for (const child of children) child.send("finish");
   await completion;
   assert.ok(observations > 0);
   for (const key of keys) assert.equal(engine.readCaptureCursor(key), 300);

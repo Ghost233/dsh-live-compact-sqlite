@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
@@ -64,7 +64,9 @@ export function runtime(t, { liveSessions = false, modelTransport } = {}) {
     "SPINE_SHADOW_MAX_BYTES", "SPINE_SHADOW_MAX_MB"];
   const saved = new Map(keys.map((key) => [key, process.env[key]]));
   for (const key of keys) delete process.env[key];
-  const root = mkdtempSync(join(tmpdir(), "spine-runtime-"));
+  const temp = mkdtempSync(join(tmpdir(), "spine-runtime-"));
+  // NTFS may expose TEMP through an 8.3 alias. Inject faults on canonical paths.
+  const root = process.platform === "win32" ? realpathSync.native(temp) : temp;
   process.env.SPINE_SHADOW_DIR = root;
   resetShadowAccessState();
   const contexts = [];

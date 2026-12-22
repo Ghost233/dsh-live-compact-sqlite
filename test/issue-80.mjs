@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs, { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
 import { createAssistantMessage, createToolResultMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
@@ -14,6 +14,37 @@ import { windowsAclCall } from "./helpers/windows-acl.mjs";
 
 const provider = "commandcode";
 const model = "native-test-model";
+
+// NTFS disallows moving the parent of an open file. Inject the same swap
+// after both handles close, before readRawToolResult checks the directory.
+function swapDuringRead(t, swap) {
+  const open = fs.openSync, close = fs.closeSync;
+  let raw = null, fired = false;
+  const onOpen = t.mock.method(fs, "openSync", (p, ...args) => {
+    const fd = open(p, ...args);
+    if (process.platform === "win32") {
+      if (String(p).endsWith(rawName("long"))) raw = fd;
+    } else if (!fired && String(p).endsWith(`${rawName("long")}.meta.json`)) {
+      swap();
+      fired = true;
+    }
+    return fd;
+  });
+  const onClose = t.mock.method(fs, "closeSync", (fd) => {
+    close(fd);
+    if (!fired && fd === raw) {
+      swap();
+      fired = true;
+    }
+  });
+  syncBuiltinESMExports();
+  return () => {
+    onOpen.mock.restore();
+    onClose.mock.restore();
+    syncBuiltinESMExports();
+    assert.ok(fired, "raw read must reach directory swap");
+  };
+}
 
 function makeWxiMarker(rawPath, body, pid = 999999997, owner = "c".repeat(48), rand = "abcdef01") {
   const st = statSync(rawPath, { bigint: true });
@@ -2231,7 +2262,7 @@ test("concurrent rotation during saveShadowTransaction body write cannot sweep i
   const origOpen = fs.openSync;
   let sweptDuringWrite = null;
   const mock = t.mock.method(fs, "openSync", (p, ...args) => {
-    if (sweptDuringWrite === null && typeof p === "string" && p.includes("/.cut-7001-abcdef12.txt-") && p.endsWith(".tmp")) {
+    if (sweptDuringWrite === null && typeof p === "string" && basename(p).startsWith(".cut-7001-abcdef12.txt-") && p.endsWith(".tmp")) {
       sweptDuringWrite = false;
       rotateShadow({ dir: h.root, sessionKey: "inflight-sweep", cap: 1000, incomingBytes: 0 });
       sweptDuringWrite = !existsSync(`${dest}.pending`);
@@ -2480,7 +2511,7 @@ test("temp unlink failures after linkSync roll back cleanly, contention preserve
   const origUnlink = fs.unlinkSync;
   let injectedBodyUnlink = false;
   let mock = t.mock.method(fs, "unlinkSync", (p) => {
-    if (!injectedBodyUnlink && String(p).includes("/.cut-9301-11111111.txt-") && String(p).endsWith(".tmp")) {
+    if (!injectedBodyUnlink && basename(String(p)).startsWith(".cut-9301-11111111.txt-") && String(p).endsWith(".tmp")) {
       injectedBodyUnlink = true;
       throw Object.assign(new Error("injected body temp EIO"), { code: "EIO" });
     }
@@ -2520,7 +2551,7 @@ test("temp unlink failures after linkSync roll back cleanly, contention preserve
   const dest2 = join(dir, "cut-9302-22222222.txt");
   let injectedMarkerUnlink = false;
   mock = t.mock.method(fs, "unlinkSync", (p) => {
-    if (!injectedMarkerUnlink && String(p).includes("/.cut-9302-22222222.txt.pending-") && String(p).endsWith(".tmp")) {
+    if (!injectedMarkerUnlink && basename(String(p)).startsWith(".cut-9302-22222222.txt.pending-") && String(p).endsWith(".tmp")) {
       injectedMarkerUnlink = true;
       throw Object.assign(new Error("injected marker temp EIO"), { code: "EIO" });
     }
@@ -3412,7 +3443,9 @@ test("Round 13 invariants: unreadable meta never unlinks or rebinds, ENOENT/2-li
     let contended = false;
     let landed = false;
     const origLink2 = fs.linkSync;
-    const origOpen2 = fs.openSync;
+    // On NTFS the pre-open lstat observes absence first.
+    const metaLookup = process.platform === "win32" ? "lstatSync" : "openSync";
+    const origOpen2 = fs[metaLookup];
     const linkRace = t.mock.method(fs, "linkSync", (src, dst) => {
       if (!contended && String(dst).endsWith(rawName(id2))) {
         contended = true;
@@ -3420,8 +3453,9 @@ test("Round 13 invariants: unreadable meta never unlinks or rebinds, ENOENT/2-li
       }
       return origLink2(src, dst);
     });
-    const openRace = t.mock.method(fs, "openSync", (p, ...args) => {
-      if (!landed && String(p).endsWith(`${rawName(id2)}.meta.json`)) {
+    const openRace = t.mock.method(fs, metaLookup, (p, ...args) => {
+      if (contended && !landed && String(p).endsWith(`${rawName(id2)}.meta.json`) &&
+          (process.platform !== "win32" || new Error().stack.includes("readExistingSafe"))) {
         landed = true;
         writeFileSync(meta2, JSON.stringify({ toolCallId: id2, bytes: helper2.bytes, sha256: helper2.sha256 }), { mode: 0o600 });
         throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
@@ -4058,7 +4092,7 @@ test("Round 16 invariants: shared meta repair re-verifies raw & publishes atomic
     const origLinkOwner = fs.linkSync;
     let peerInstalledOwner = false;
     const linkOwnerMock = t.mock.method(fs, "linkSync", (src, dst) => {
-      if (!peerInstalledOwner && String(dst).endsWith("/owner")) {
+      if (!peerInstalledOwner && basename(String(dst)) === "owner") {
         peerInstalledOwner = true;
         writeFileSync(join(diffDir, "owner"), String(process.ppid), { mode: 0o600 });
       }
@@ -4191,6 +4225,14 @@ test("Round 16 invariants: shared meta repair re-verifies raw & publishes atomic
   }
 });
 
+// The writer still has the published file open. NTFS permits moving that
+// shared-delete handle aside, but not renaming over it. Both renames finish
+// inside the synchronous hook, before the writer can inspect the new inode.
+function displaceOpenMetadata(rename, peer, target) {
+  if (process.platform === "win32") rename(target, peer + ".displaced");
+  rename(peer, target);
+}
+
 test("Round 17 invariants: linkless fsync EIO keeps peer-pinned raw, concurrent meta renames succeed, stale owner takeover serialized via claim, empty raw recovers on both FS modes, lstat EIO & canRestoreHistorical stay retryable, warm-ok visible recovery catches root B", async (t) => {
   const h = runtime(t);
   const dir = join(h.root, "r17-invariants");
@@ -4256,10 +4298,10 @@ test("Round 17 invariants: linkless fsync EIO keeps peer-pinned raw, concurrent 
       const out = origRename2(src, dst);
       if (!displacedMeta2 && String(dst).endsWith(`${rawName("long")}.meta.json`)) {
         displacedMeta2 = true;
-        // Peer atomically renames an identical valid metaPath over ours before our post-rename fstat check.
+        // Peer publishes an identical valid metaPath in place of ours before our post-rename fstat check.
         const peerTmp = `${dst}.peer-tmp`;
         writeFileSync(peerTmp, readFileSync(dst), { mode: 0o600 });
-        origRename2(peerTmp, dst);
+        displaceOpenMetadata(origRename2, peerTmp, dst);
       }
       return out;
     });
@@ -4372,7 +4414,8 @@ test("Round 17 invariants: linkless fsync EIO keeps peer-pinned raw, concurrent 
     if (existsSync(lockFile)) unlinkSync(lockFile);
   }
 
-  // 5. readRawToolResult openSync EIO returns retryable unreadable-file AND canRestoreHistorical EIO schedules retry.
+  // 5. Exercise openSync EIO after the Windows pre-open lstat succeeds.
+  writeFileSync(join(dir, rawName("r17-lstat-eio")), "open probe", { mode: 0o600 });
   const origOpen5 = fs.openSync;
   let injectedOpen5 = false;
   const openM5 = t.mock.method(fs, "openSync", (p, ...args) => {
@@ -4503,7 +4546,7 @@ test("Round 18 invariants: linkless partial-write keeps peer-pinned prefix, Wind
         displaced2 = true;
         const peerTmp = `${dst}.peer2`;
         writeFileSync(peerTmp, origRead2.call(fs, dst), { mode: 0o600 });
-        origRename2(peerTmp, dst);
+        displaceOpenMetadata(origRename2, peerTmp, dst);
       }
       return out;
     });
@@ -4588,20 +4631,21 @@ test("Round 18 invariants: linkless partial-write keeps peer-pinned prefix, Wind
   h5.capture(eng5, f5);
   let scheduledRetries5 = 0;
   eng5.scheduleMaintenanceRetry = () => { scheduledRetries5 += 1; };
-  const origLstat5 = fs.lstatSync;
+  const origOpen5 = fs.openSync;
   let injectedHistEio5 = false;
-  const lstatM5 = t.mock.method(fs, "lstatSync", (p, ...args) => {
-    if (!injectedHistEio5 && String(p).endsWith(rawName("long"))) {
+  const openM5 = t.mock.method(fs, "openSync", (p, ...args) => {
+    if (!injectedHistEio5 && String(p).endsWith(rawName("long")) &&
+        new Error().stack.includes("canRestoreHistorical")) {
       injectedHistEio5 = true;
       throw Object.assign(new Error("transient historical probe EIO"), { code: "EIO" });
     }
-    return origLstat5.call(fs, p, ...args);
+    return origOpen5.call(fs, p, ...args);
   });
   syncBuiltinESMExports();
   try {
     await eng5.finishTurn(f5.agent(), f5.session.snapshotEvents(), { skipCapture: true });
   } finally {
-    lstatM5.mock.restore();
+    openM5.mock.restore();
     syncBuiltinESMExports();
   }
   assert.equal(injectedHistEio5, true);
@@ -4851,7 +4895,7 @@ test("Round 19 invariants: linkless forbids prefix adoption & rolls back short w
         displaced2 = true;
         const peerTmp = `${dst}.peer-win`;
         writeFileSync(peerTmp, origRead2.call(fs, dst), { mode: 0o600 });
-        origRename2(peerTmp, dst);
+        displaceOpenMetadata(origRename2, peerTmp, dst);
       }
       return out;
     });
@@ -4902,20 +4946,21 @@ test("Round 19 invariants: linkless forbids prefix adoption & rolls back short w
   st5.rawCutRetryAttempts = 8; // Exhaust CAPTURE_RETRY_LIMIT!
   let scheduled5 = 0;
   eng5.scheduleMaintenanceRetry = () => { scheduled5 += 1; };
-  const origLstat5 = fs.lstatSync;
+  const origOpen5 = fs.openSync;
   let injected5 = false;
-  const lstatM5 = t.mock.method(fs, "lstatSync", (p, ...args) => {
-    if (!injected5 && String(p).endsWith(rawName("long"))) {
+  const openM5 = t.mock.method(fs, "openSync", (p, ...args) => {
+    if (!injected5 && String(p).endsWith(rawName("long")) &&
+        new Error().stack.includes("canRestoreHistorical")) {
       injected5 = true;
       throw Object.assign(new Error("exhausted-budget EIO"), { code: "EIO" });
     }
-    return origLstat5.call(fs, p, ...args);
+    return origOpen5.call(fs, p, ...args);
   });
   syncBuiltinESMExports();
   try {
     await eng5.finishTurn(f5.agent(), f5.session.snapshotEvents(), { skipCapture: true });
   } finally {
-    lstatM5.mock.restore();
+    openM5.mock.restore();
     syncBuiltinESMExports();
   }
   assert.equal(injected5, true);
@@ -5205,13 +5250,14 @@ test("Round 20 invariants: replay detects visible duplicates, ordinary cut reche
         firstDisplace7 = true;
         const peer1 = `${dst}.peer-win1`;
         writeFileSync(peer1, origRead7.call(fs, dst), { mode: 0o600 });
-        origRename7(peer1, dst);
+        displaceOpenMetadata(origRename7, peer1, dst);
       }
       return out;
     });
     syncBuiltinESMExports();
     let cap7;
     try {
+      resetShadowAccessState(); // forget native SID cached during fixture initialization
       cap7 = eng7.captureOne(f7.session, longEv7, winAccess7);
     } finally {
       renM7.mock.restore();
@@ -5666,28 +5712,18 @@ test("Round 22 invariants: dead partial raw refuses contradicting body & seriali
   const longText6b = f6b.session.eventAt(f6b.longRound[1]).data.message.content[0].text;
   captureOwnedToolResult({ dir: sDir6b, root: h6b.root, toolCallId: "long", text: longText6b });
   captureOwnedToolResult({ dir: altDir6b, root: h6b.root, toolCallId: "long", text: longText6b });
-  const origOpen6b = fs.openSync;
-  let swappedMidRead6b = false;
-  const openM6b = t.mock.method(fs, "openSync", (p, ...rest) => {
-    const out = origOpen6b(p, ...rest);
-    if (!swappedMidRead6b && String(p).endsWith(`${rawName("long")}.meta.json`)) {
-      swappedMidRead6b = true;
-      fs.renameSync(sDir6b, `${sDir6b}-old-a`);
-      fs.renameSync(altDir6b, sDir6b);
-    }
-    return out;
+  const restoreSwap6b = swapDuringRead(t, () => {
+    fs.renameSync(sDir6b, `${sDir6b}-old-a`);
+    fs.renameSync(altDir6b, sDir6b);
   });
-  syncBuiltinESMExports();
   try {
     eng6b.recoverVisibleRaw(f6b.session);
   } finally {
-    openM6b.mock.restore();
-    syncBuiltinESMExports();
+    restoreSwap6b();
     fs.rmSync(`${sDir6b}-old-a`, { recursive: true, force: true });
     fs.rmSync(altDir6b, { recursive: true, force: true });
   }
   const rec6b = eng6b.rawSeen.get(eng6b.rawKey(f6b.session, "long"));
-  assert.equal(swappedMidRead6b, true, `expected mid-read swap to trigger; rec6b=${JSON.stringify(rec6b)}`);
   assert.equal(rec6b?.ok, false, `directory swapped mid-read must be refused; rec6b=${JSON.stringify(rec6b)}`);
   assert.equal(rec6b?.retryable, true, `directory swapped mid-read must stay retryable; rec6b=${JSON.stringify(rec6b)}`);
   assert.equal(Boolean(eng6b.trustedRawIdentities?.has(eng6b.rawKey(f6b.session, "long"))), false, "swapped directory must never populate trustedRawIdentities");
@@ -5893,30 +5929,19 @@ test("Round 23 invariants: owned root refuses contradicting dead/orphan raw, kno
   const longText6a = f6a.session.eventAt(f6a.longRound[1]).data.message.content[0].text;
   captureOwnedToolResult({ dir: sDir6a, root: h6a.root, toolCallId: "long", text: longText6a });
   captureOwnedToolResult({ dir: altDir6a, root: h6a.root, toolCallId: "long", text: longText6a });
-  const origOpen6a = fs.openSync;
-  let roundTripSwapped6a = false;
-  const openM6a = t.mock.method(fs, "openSync", (p, ...rest) => {
-    const out = origOpen6a(p, ...rest);
-    if (!roundTripSwapped6a && String(p).endsWith(`${rawName("long")}.meta.json`)) {
-      roundTripSwapped6a = true;
-      // Full A -> B -> A round-trip swap so pathname identity returns to A before readRawToolResult exits!
-      fs.renameSync(sDir6a, `${sDir6a}-aside-a`);
-      fs.renameSync(altDir6a, sDir6a);
-      fs.renameSync(sDir6a, altDir6a);
-      fs.renameSync(`${sDir6a}-aside-a`, sDir6a);
-    }
-    return out;
+  const restoreSwap6a = swapDuringRead(t, () => {
+    fs.renameSync(sDir6a, `${sDir6a}-aside-a`);
+    fs.renameSync(altDir6a, sDir6a);
+    fs.renameSync(sDir6a, altDir6a);
+    fs.renameSync(`${sDir6a}-aside-a`, sDir6a);
   });
-  syncBuiltinESMExports();
   try {
     eng6a.recoverVisibleRaw(f6a.session);
   } finally {
-    openM6a.mock.restore();
-    syncBuiltinESMExports();
+    restoreSwap6a();
     fs.rmSync(altDir6a, { recursive: true, force: true });
     fs.rmSync(`${sDir6a}-aside-a`, { recursive: true, force: true });
   }
-  assert.equal(roundTripSwapped6a, true);
   if (process.platform !== "linux") {
     const rec6a = eng6a.rawSeen.get(eng6a.rawKey(f6a.session, "long"));
     assert.equal(rec6a?.ok, false, "A->B->A temporary directory swap during read must be refused");
@@ -5931,15 +5956,16 @@ test("Round 23 invariants: owned root refuses contradicting dead/orphan raw, kno
   const sDir6b = join(h6b.root, f6b.session.id);
   mkdirSync(sDir6b, { recursive: true, mode: 0o700 });
   const longText6b = f6b.session.eventAt(f6b.longRound[1]).data.message.content[0].text;
-  const origOpen6b2 = fs.openSync;
+  const lookup6b = process.platform === "win32" ? "lstatSync" : "openSync";
+  const origLookup6b = fs[lookup6b];
   let publishedAfterMiss6b = false;
-  const openM6b2 = t.mock.method(fs, "openSync", (p, ...rest) => {
+  const lookupM6b = t.mock.method(fs, lookup6b, (p, ...rest) => {
     try {
-      return origOpen6b2(p, ...rest);
+      return origLookup6b(p, ...rest);
     } catch (err) {
       if (!publishedAfterMiss6b && err?.code === "ENOENT" && String(p).endsWith(rawName("long"))) {
         publishedAfterMiss6b = true;
-        // Concurrent writer lands BOTH raw and meta right after openSync saw ENOENT!
+        // Concurrent writer lands BOTH raw and meta right after the first lookup saw ENOENT!
         captureOwnedToolResult({ dir: sDir6b, root: h6b.root, toolCallId: "long", text: longText6b });
       }
       throw err;
@@ -5949,7 +5975,7 @@ test("Round 23 invariants: owned root refuses contradicting dead/orphan raw, kno
   try {
     eng6b.recoverVisibleRaw(f6b.session);
   } finally {
-    openM6b2.mock.restore();
+    lookupM6b.mock.restore();
     syncBuiltinESMExports();
   }
   assert.equal(publishedAfterMiss6b, true);
@@ -6274,29 +6300,19 @@ test("Round 24 invariants: owned guard refuses extending unmarked original (incl
     const longText5 = f5.session.eventAt(f5.longRound[1]).data.message.content[0].text;
     captureOwnedToolResult({ dir: sDir5, root: h5.root, toolCallId: "long", text: longText5 });
     captureOwnedToolResult({ dir: altSDir5, root: altRoot5, toolCallId: "long", text: longText5 });
-    const origOpen5 = fs.openSync;
-    let ancestorSwapped5 = false;
-    const openM5 = t.mock.method(fs, "openSync", (p, ...rest) => {
-      const out = origOpen5(p, ...rest);
-      if (!ancestorSwapped5 && String(p).endsWith(`${rawName("long")}.meta.json`)) {
-        ancestorSwapped5 = true;
-        fs.renameSync(h5.root, `${h5.root}-aside`);
-        fs.renameSync(altRoot5, h5.root);
-        fs.renameSync(h5.root, altRoot5);
-        fs.renameSync(`${h5.root}-aside`, h5.root);
-      }
-      return out;
+    const restoreSwap5 = swapDuringRead(t, () => {
+      fs.renameSync(h5.root, `${h5.root}-aside`);
+      fs.renameSync(altRoot5, h5.root);
+      fs.renameSync(h5.root, altRoot5);
+      fs.renameSync(`${h5.root}-aside`, h5.root);
     });
-    syncBuiltinESMExports();
     try {
       eng5.recoverVisibleRaw(f5.session);
     } finally {
-      openM5.mock.restore();
-      syncBuiltinESMExports();
+      restoreSwap5();
       fs.rmSync(altRoot5, { recursive: true, force: true });
       fs.rmSync(`${h5.root}-aside`, { recursive: true, force: true });
     }
-    assert.equal(ancestorSwapped5, true);
     const rec5 = eng5.rawSeen.get(eng5.rawKey(f5.session, "long"));
     assert.equal(rec5?.ok, false, "ancestor A->B->A substitution during recovery must be refused");
     assert.equal(rec5?.retryable, true);
@@ -6808,11 +6824,11 @@ test("Round 26 invariants: inode-bound .wxi blocks dead pre-open marker from rep
     const midParent4 = join(h4.root, "mid-parent");
     mkdirSync(midParent4, { recursive: true, mode: 0o700 });
     const midLink4 = join(midParent4, "mid-link");
-    fs.symlinkSync(realSub4, midLink4);
+    fs.symlinkSync(realSub4, midLink4, "dir");
     const aliasParent4 = join(h4.root, "alias-parent");
     mkdirSync(aliasParent4, { recursive: true, mode: 0o700 });
     const aliasRoot4 = join(aliasParent4, "hop-root");
-    fs.symlinkSync(join(midLink4, "leaf"), aliasRoot4);
+    fs.symlinkSync(join(midLink4, "leaf"), aliasRoot4, "dir");
     const longText4 = f4.session.eventAt(f4.longRound[1]).data.message.content[0].text;
     assert.equal(captureOwnedToolResult({ dir: realSess4, root: realLeaf4, toolCallId: "long", text: longText4 }).ok, true);
     assert.equal(captureOwnedToolResult({ dir: evilSess4, root: evilLeaf4, toolCallId: "long", text: longText4 }).ok, true);
@@ -6829,7 +6845,7 @@ test("Round 26 invariants: inode-bound .wxi blocks dead pre-open marker from rep
         if (!swappedMid4 && String(p).endsWith(rawName("long"))) {
           swappedMid4 = true;
           unlinkSync(midLink4);
-          fs.symlinkSync(evilSub4, midLink4);
+          fs.symlinkSync(evilSub4, midLink4, "dir");
         }
         return fd;
       });
@@ -6846,8 +6862,11 @@ test("Round 26 invariants: inode-bound .wxi blocks dead pre-open marker from rep
       assert.equal(rec4a?.retryable, true);
       // Restore midLink4 -> realSub4 for 4b:
       unlinkSync(midLink4);
-      fs.symlinkSync(realSub4, midLink4);
+      fs.symlinkSync(realSub4, midLink4, "dir");
 
+      // The deliberate path substitution in 4a can trip the Windows ACL
+      // fuse. Test the independent failure below with a fresh permission cache.
+      resetShadowAccessState();
       // 4b: realpathSync.native error during snapshotAncestorChain must NOT be swallowed!
       const { engine: eng4b } = h4.engine({}, "local");
       const origReal4b = fs.realpathSync.native;
@@ -7069,12 +7088,15 @@ test("Round 27 invariants: root A->B->A re-warm & limit=1 failing-B drain invali
     const p2Dir = join(h2.root, "p1", "p2");
     mkdirSync(p2Dir, { recursive: true, mode: 0o700 });
     const midSym2 = join(p2Dir, "mid_sym");
-    fs.symlinkSync(realD2, midSym2);
+    // Win32 normalizes .. before traversing reparse points. Use a relative
+    // directory link to the redirectable leaf on that platform.
+    const windows = process.platform === "win32";
+    fs.symlinkSync(windows ? realLeaf2 : realD2, midSym2, "dir");
     const aliasParent2 = join(h2.root, "alias-parent");
     mkdirSync(aliasParent2, { recursive: true, mode: 0o700 });
     const hop2 = join(aliasParent2, "hop");
     // Relative target with ".." crossing unexpanded mid_sym; p1/leaf does NOT exist!
-    fs.symlinkSync("../p1/p2/mid_sym/../../leaf", hop2);
+    fs.symlinkSync(windows ? "../p1/p2/mid_sym" : "../p1/p2/mid_sym/../../leaf", hop2, "dir");
     const longText2 = f2.session.eventAt(f2.longRound[1]).data.message.content[0].text;
     assert.equal(captureOwnedToolResult({ dir: realSess2, root: realLeaf2, toolCallId: "long", text: longText2 }).ok, true);
     assert.equal(captureOwnedToolResult({ dir: evilSess2, root: evilLeaf2, toolCallId: "long", text: longText2 }).ok, true);
@@ -7087,7 +7109,7 @@ test("Round 27 invariants: root A->B->A re-warm & limit=1 failing-B drain invali
       assert.equal(eng2a.rawSeen.get(eng2a.rawKey(f2.session, "long"))?.ok, true, "relative multi-hop symlink with .. across mid_sym must recover cleanly when untouched");
 
       // Even if decoy p1/leaf -> realLeaf2 ALSO exists, swapping mid_sym during read must fail closed!
-      fs.symlinkSync(realLeaf2, join(h2.root, "p1", "leaf"));
+      fs.symlinkSync(realLeaf2, join(h2.root, "p1", "leaf"), "dir");
       const { engine: eng2b } = h2.engine({}, "local");
       const origOpen2b = fs.openSync;
       let swappedMid2 = false;
@@ -7096,7 +7118,7 @@ test("Round 27 invariants: root A->B->A re-warm & limit=1 failing-B drain invali
         if (!swappedMid2 && String(p).endsWith(rawName("long"))) {
           swappedMid2 = true;
           unlinkSync(midSym2);
-          fs.symlinkSync(evilD2, midSym2);
+          fs.symlinkSync(windows ? evilLeaf2 : evilD2, midSym2, "dir");
         }
         return fd;
       });
@@ -7410,7 +7432,7 @@ test("Round 29 invariants: writeShadowFileLocked unregisters wxWriteToken in fin
   });
   const unlinkM2 = t.mock.method(fs, "unlinkSync", (p) => {
     const s = String(p);
-    if (s.includes("r29-owner-claim-wedge") && /\/\.owner-claim-[^/]+$/.test(s) && !s.endsWith(".tmp")) {
+    if (s.includes("r29-owner-claim-wedge") && /^\.owner-claim-[0-9a-zA-Z-]+$/.test(basename(s)) && !s.endsWith(".tmp")) {
       throw Object.assign(new Error("claim rollback unlink EIO"), { code: "EIO" });
     }
     return origUnlink(p);

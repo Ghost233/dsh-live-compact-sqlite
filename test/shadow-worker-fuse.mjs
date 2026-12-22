@@ -17,7 +17,9 @@ const previousRoot = process.env.SPINE_SHADOW_DIR;
 process.env.SPINE_SHADOW_DIR = root;
 const probes = [];
 const managed = [];
-const deadline = setTimeout(() => { throw new Error("shared shadow fuse regression timed out"); }, 10000);
+// This test observes a real worker exiting after the Windows 60 s idle period.
+const deadline = setTimeout(() => { throw new Error("shared shadow fuse regression timed out"); },
+  process.platform === "win32" ? 90000 : 10000);
 const trip = () => assert.throws(() => defaultShadowAccessRunner({
   path: root, kind: "dir", platform: "win32", env: {},
 }), { code: "ESHADOWACCESS" });

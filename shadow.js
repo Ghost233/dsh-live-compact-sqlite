@@ -37,6 +37,7 @@ import {
 import { basename, dirname, join, resolve, win32 } from "node:path";
 
 const DRIVE_ROOT = /^[A-Za-z]:[\\/]/;
+const HYBRID_NAME = /^(?:ingress-[a-f0-9]{64}\.raw|fold-[a-f0-9-]{36}\.txt|(?:fold-[a-f0-9-]{36}|ingress-[a-f0-9]{64})\.json)$/;
 const PLUGIN_NAME = /^(?:(?:cut|official|shadow)-\d+-[0-9a-f]{8}|raw-[0-9a-f]{16}|\d+-[0-9a-f]{8}-[0-9a-f]{8}|\d+-[0-9a-f]{8,16})\.txt$/;
 let cachedSid = "";
 const lockedDirs = new Map();
@@ -1522,7 +1523,7 @@ export function noteShadowWarning(logger, error) {
 const SESSION_MARK = /^# spine-session (\S+)/;
 
 export function isPluginShadowName(name) {
-  return name === "spine-decisions.jsonl" || PLUGIN_NAME.test(name);
+  return name === "spine-decisions.jsonl" || HYBRID_NAME.test(name) || PLUGIN_NAME.test(name);
 }
 
 export function sanitizeSessionKey(key) {
@@ -2825,6 +2826,8 @@ export function readCutStats(dir) {
   try {
     const parsed = JSON.parse(readFileSync(join(dir, STATS_NAME), "utf8"));
     return {
+      ...Object.fromEntries(["ingressOffloadCount","ingressSavedTokens","stageFoldCount","recallCount"]
+        .filter(k => Number.isSafeInteger(parsed[k]) && parsed[k] > 0).map(k => [k, parsed[k]])),
       cuts: Number(parsed.cuts) || 0,
       savedTokens: Number(parsed.savedTokens) || 0,
       rewriteTokens: Number(parsed.rewriteTokens) || 0,
@@ -3042,7 +3045,7 @@ function writeCutStats(dir, next) {
   const file = join(dir, STATS_NAME);
   const tmp = `${file}.${process.pid}-${randomBytes(8).toString("hex")}.tmp`;
   try {
-    writeFileSync(tmp, JSON.stringify(next));
+    writeFileSync(tmp, JSON.stringify(next), { flag: "wx", mode: 0o600 });
     renameSync(tmp, file);
     return next;
   } finally {
@@ -3080,6 +3083,7 @@ export function flushDrainStats(dir, notes, meta = {}) {
       try {
         const prev = readCutStats(dir);
         writeCutStats(dir, {
+          ...prev,
           cuts: prev.cuts + cuts.length,
           savedTokens: prev.savedTokens + saved,
           rewriteTokens: prev.rewriteTokens + charged,
@@ -3093,11 +3097,20 @@ export function flushDrainStats(dir, notes, meta = {}) {
   return charged;
 }
 
+export function recordHybridStats(dir, field, saved) {
+  return withCutStatsLock(dir, () => {
+    const prev = readCutStats(dir);
+    return writeCutStats(dir, { ...prev, [field]: (prev[field] ?? 0) + 1,
+      ingressSavedTokens: (prev.ingressSavedTokens ?? 0) + saved, updatedAt: new Date().toISOString() });
+  });
+}
+
 export function recordCutStats(dir, { saved = 0, rewrite = 0 } = {}) {
   if (!(saved > 0)) return readCutStats(dir);
   return withCutStatsLock(dir, () => {
     const prev = readCutStats(dir);
     return writeCutStats(dir, {
+      ...prev,
       cuts: prev.cuts + 1,
       savedTokens: prev.savedTokens + saved,
       rewriteTokens: prev.rewriteTokens + rewrite,
@@ -4151,7 +4164,7 @@ export function saveShadowTransaction({
       }
       writeShadowFile(file, body, access, {
         root: shadow,
-        exclusive: isPendingBackup,
+        exclusive: isPendingBackup || HYBRID_NAME.test(basename(file)),
         ...(isPendingBackup ? { canRollbackPostPublish: () => true } : {}),
       });
       bodyWritten = true;
@@ -4265,6 +4278,9 @@ function rotateShadowLocked({
       if (pendingState === "inflight" || pendingState === "unknown") continue;
     }
     if (file.sessionKey === current) {
+      // An ingress pointer can be the only copy remaining on the surface.
+      // Current-session archive pairs are immutable until the session retires.
+      if (HYBRID_NAME.test(file.name)) continue;
       // Reconcile under the lock. Protect any current-session backup (raw, cut,
       // or official) touched or published after the caller's dispatch cursor so a
       // queued save can never delete a freshly flushed cut or late raw reuse.

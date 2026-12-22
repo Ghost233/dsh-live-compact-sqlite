@@ -1,5 +1,17 @@
 # 版本变更
 
+## 1.2.0（2026-12-22）
+
+- [四模型前后端 416 场全矩阵实测报告](docs/benchmark-dsh-1.2.0.md) · [结构化数据](docs/benchmark-dsh-1.2.0.json)。默认三层融合对比 Billion Context，整题全过 85/104 对 71/104（+13.5 个百分点），检查通过 2,636/2,668（+46 项），加权缓存命中率提升 6.8 个百分点，未缓存输入减少 47.5%。后端 24/24 全过，仅 1 次原生大压缩，未缓存输入减少 58.3%。
+
+- 常用设置新增 `localCut`，默认开启三层融合。使用 `localCut: false` 或 `SPINE_LOCAL_CUT=0` 进入原生 Penro Loop 模式，停用轮中、轮末小切和小切后台捕获，保留动态归档、阶段折叠和官方大压缩。经典模式保留小切并关闭 `ingressOffload` 和 `stageFold`，两者也支持 `SPINE_INGRESS_OFFLOAD` 和 `SPINE_STAGE_FOLD`。
+
+- 使用 Penro 动态入口门槛和折叠决策，按实际模型用量学习摘要成本。区分本地小切、模型折叠与官方摘要，保留完整的已完成步骤和回读反馈。
+
+- 修复 #104。DSH 0.3 本地小切和阶段折叠遵循原生 prune/replace 协议，增加旧日志修复命令 `dsh-live-compact repair-v4`。
+- 新增入站结构化预览、按会话隔离的 Shadow 回读、临时阶段提示、多层折叠目录和轻量模型保护。保留 1.1.23 本地小切与官方压力摘要路径。
+- 感谢 Xiangjin Xie（向近，[@muzhi-xie](https://github.com/muzhi-xie)）的 [muzhi-xie/penro-loop](https://github.com/muzhi-xie/penro-loop)（Apache-2.0，[arXiv:2612.27532](https://arxiv.org/abs/2612.27532)）。移植的策略代码和授权说明见 NOTICE、LICENSE-PENRO。
+
 ## 1.1.23（2026-12-20）
 
 - [三模型同题对照](docs/benchmark-dsh-1.1.23.md) 满分 46/60，评分点 1,156/1,173，加权命中 94.519%。较 1.1.22 少 1 道满分题、多过 1 项，三路合计多用 3,444.4 秒。

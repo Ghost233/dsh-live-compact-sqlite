@@ -292,9 +292,8 @@ Read-only inspection on this implementation host verified installed
 - `dsh-llm-pi-ai/lib/index.js` SHA256
   `d46dbc30aeb3414190000e6f8aeaaf994246b5e5c651de07639f4a7e92de37ef`
 
-The exact local installation root is
-`/Users/lynn/.nvm/versions/node/v22.22.2/lib/node_modules/@deepseek-ai/dsh`;
-these dependency paths are under its `node_modules/@deepseek-ai/` directory.
+The installation root was `$HOME/.nvm/versions/node/v22.22.2/lib/node_modules/@deepseek-ai/dsh`.
+The dependency paths above are relative to its `node_modules/@deepseek-ai/` directory.
 `dsh-llm/lib/types/types.d.ts:153–174` defines `TokenUsage`: uncached input,
 cache read and cache write are disjoint; authoritative `totalTokens` includes
 aggregate prompt plus output. `dsh-llm-pi-ai/lib/index.js:1369–1377` maps pi-ai

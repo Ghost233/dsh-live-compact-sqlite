@@ -53,7 +53,7 @@ function check(name, fn) {
     console.log(`pass ${name}`);
   } catch (error) {
     failures.push(`${name}: ${error.message}`);
-    console.error(`fail ${name}: ${error.message}`);
+    console.error(`fail ${name}: ${error.stack}`);
   }
 }
 
@@ -63,7 +63,7 @@ async function checkAsync(name, fn) {
     console.log(`pass ${name}`);
   } catch (error) {
     failures.push(`${name}: ${error.message}`);
-    console.error(`fail ${name}: ${error.message}`);
+    console.error(`fail ${name}: ${error.stack}`);
   }
 }
 
@@ -458,9 +458,9 @@ await checkAsync("p0-12 commitSelectedSpan writes a path-free spine checkpoint",
 });
 
 check("p0-1 card text does not receive the backup path", () => {
-  const path = "/Users/lynn/.dsh/compaction-spine/shadow/cut-1.txt";
+  const path = "/home/test-user/.dsh/compaction-spine/shadow/cut-1.txt";
   const card = attachBackupHint({ ok: true, text: "卡片正文没有路径。" }, path);
-  assert.equal(card.text.includes("/Users/lynn"), false);
+  assert.equal(card.text.includes("/home/test-user"), false);
   assert.equal(card.text.includes("compaction-spine"), false);
   assert.equal(card.text.includes(path), false);
   assert.equal(withoutFullBackupClaim(card.text, path).includes(path), false);
@@ -597,7 +597,7 @@ for (const item of writeCases) {
       );
       const protectedFiles = actions.filter((action) => action.kind === "file").map((action) => action.path);
       assert.equal(protectedFiles.every((path) => String(path).endsWith(".tmp")), true);
-      assert.equal(protectedFiles.every((path) => String(path).startsWith(`${realpathSync(root)}${sep}`)), true);
+      assert.equal(protectedFiles.every((path) => String(path).startsWith(`${realpathSync.native(root)}${sep}`)), true);
       if (item.name === "saveShadow") {
         const written = filesUnder(root).filter((file) => file.endsWith("p0-backup.txt"));
         assert.equal(written.length, 1);
@@ -767,8 +767,8 @@ check("p0-15 importing index never resolves shadow-search.js", () => {
   assert.equal(/shadow-search/.test(resolved), false);
 });
 
-check("p0-15 package version is 1.1.23", () => {
-  assert.equal(packageJson.version, "1.1.23");
+check("p0-15 package version is 1.2.0", () => {
+  assert.equal(packageJson.version, "1.2.0");
 });
 
 check("p0-15 README drops obsolete backup limits", () => {

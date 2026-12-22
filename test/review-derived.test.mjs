@@ -219,7 +219,7 @@ test("raw-only recovery remains retryable and can rebuild the missing metadata p
     engine.writeCaptureCursor = () => {};
     engine.noteCaptureResult = () => {};
     engine.noteEvent = () => {};
-    engine.recoverVisibleRaw(session, { platform: "linux" });
+    engine.recoverVisibleRaw(session, { platform: process.platform });
     const cached = engine.rawSeen.get(engine.rawKey(session, "call-raw"));
     assert.equal(cached.reason, "missing-meta");
     assert.equal(cached.retryable, true);

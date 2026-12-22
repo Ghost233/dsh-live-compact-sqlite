@@ -1,6 +1,6 @@
 {
   "name": "dsh-live-compact",
-  "version": "1.1.23",
+  "version": "1.2.0",
   "description": "In-place newest-turn compaction for DeepSeek Harness. Compress while the task runs and keep the prefix.",
   "license": "MIT",
   "author": "MerkyorLynn <268568828+MerkyorLynn@users.noreply.github.com>",
@@ -15,7 +15,8 @@
     "./engine": "./index.js",
     "./gate": "./gate.js",
     "./shadow-search": "./shadow-search.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./penro": "./penro-policy.js"
   },
   "files": [
     "CHANGELOG.md",
@@ -35,7 +36,11 @@
     "bin",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "NOTICE",
+    "LICENSE-PENRO",
+    "penro-*.js",
+    "repair-v4.js"
   ],
   "keywords": [
     "dsh-plugin",
@@ -48,7 +53,9 @@
     "test:compat03": "node --test test/issue-98.mjs",
     "test:compat41": "node test/compat-cordis41.mjs",
     "test:cache": "python3 -B -m unittest discover -s test/cache",
-    "test:live-gate": "python3 -B -m unittest discover -s test/live-fill -p test_*.py"
+    "test:live-gate": "python3 -B -m unittest discover -s test/live-fill -p test_*.py",
+    "test:issue104": "node --test test/issue-104.mjs",
+    "test:penro": "node --test test/penro-policy.test.mjs test/penro-hybrid.mjs"
   },
   "engines": {
     "node": "^22.19 || >=24",

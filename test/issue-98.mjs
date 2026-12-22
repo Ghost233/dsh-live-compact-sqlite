@@ -438,6 +438,8 @@ for (const dynamic of [true, false])
     {
       assert.equal(event.data.shadowedTokenCount, price);
       assert.equal(event.seq + 1, checkpoint.seq);
+      assert.deepEqual(checkpoint.sourceEventSeqs, [event.seq, ...event.data.shadowedSeqs]);
+      assert.ok(!evs.some(e => ["compaction/start", "compaction/end"].includes(e.type)));
     }
   });
 

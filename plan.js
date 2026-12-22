@@ -25,6 +25,10 @@ const TOKEN = /`([^`]{2,80})`|\b([A-Z][A-Za-z0-9]+(?:[A-Z][a-z0-9]+)+)\b|\b([a-z
 const IDENT_VERB = /`[^`]{2,80}`[\s\S]{0,80}\b(?:move|place|clear|preserve|require|requires|keep)\b|\b(?:move|place|clear|preserve|require|requires|keep)\b[\s\S]{0,80}`[^`]{2,80}`/i;
 const ERROR_LINE = /^(?:Error:|Exception:|Traceback\b|FAILED\b|panic!)/;
 
+export function isCheckpointKind(kind) {
+  return kind === "spine-checkpoint" || kind === "spine-fold" || kind === "compact-checkpoint";
+}
+
 export function sourceRole(role) {
   return SOURCE_ROLES.has(role) ? role : "other";
 }
@@ -1180,6 +1184,19 @@ export function commandLine(command) {
   const first = String(command || "").split("\n")[0].trim();
   if (!first) return "";
   return `命令：${first.slice(0, 80)}`;
+}
+
+// Keep the original ingress target reachable when a later local cut
+// summarizes a preview. Only the enclosing tool's own ID can be carried.
+export function checkpointPointers(compactionId, messages) {
+  const pointers = new Set(["[shadow:cut:" + compactionId + "]"]);
+  for (const message of messages) {
+    const id = message.toolCallId;
+    if (!id || !/^[A-Za-z0-9_@.-]{1,240}$/.test(id) || id.includes("..")) continue;
+    const pointer = "[shadow:ingress:" + id + "]";
+    if (messageText(message).includes(pointer)) pointers.add(pointer);
+  }
+  return { type: "text", text: [...pointers].join("\n") };
 }
 
 export function backupHint(shadowFile) {

@@ -128,3 +128,26 @@ export const loadLlm = () => loadHostDependency("@deepseek-ai/dsh-llm", () => im
 
 // 官方设置界面读的是 schemastery schema，构造器同样从这里取。
 export const loadSchema = () => loadHostDependency("@deepseek-ai/schemastery", () => import("@deepseek-ai/schemastery"));
+
+// These dependencies belong to the installed V4 host. Never load a second
+// format catalog, native lock or registry on the 0.2 startup path.
+export const loadV4Catalog = () => loadHostDependency("@deepseek-ai/dsh-session-format-catalog",
+  () => import("@deepseek-ai/dsh-session-format-catalog"));
+export const loadSessionLock = () => loadHostDependency("@deepseek-ai/node-addon-system/flock",
+  () => import("@deepseek-ai/node-addon-system/flock"));
+
+// DSH Windows ownership is a named semaphore, not an advisory file lock.
+export async function acquireWindowsSessionLease(dir, id) {
+  const { JsonlSessionPersistence } = await loadHostDependency("@deepseek-ai/dsh-session-persistence-jsonl",
+    () => import("@deepseek-ai/dsh-session-persistence-jsonl"));
+  const { Context } = await loadHostDependency("@deepseek-ai/cordis", () => import("@deepseek-ai/cordis"));
+  const ctx = new Context();
+  try {
+    const backend = new JsonlSessionPersistence(ctx, { root: dir });
+    const lease = await backend.acquireLease(id, undefined, dir);
+    return async () => { try { await lease.release(); } finally { await ctx.fiber.dispose(); } };
+  } catch (error) {
+    await ctx.fiber.dispose();
+    throw error;
+  }
+}

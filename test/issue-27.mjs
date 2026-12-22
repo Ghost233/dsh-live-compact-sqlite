@@ -8,7 +8,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { syncBuiltinESMExports } from "node:module";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { saveShadow } from "../index.js";
@@ -1039,7 +1039,7 @@ test("UTF-8, Buffer, raw, owner and metadata scopes, overwrite and partial failu
     unlink() { throw new Error("cleanup denied"); },
   }), /cleanup failed/);
   assert.equal(existsSync(failure), false);
-  assert.equal(readdirSync(f.dir).some((name) => name.startsWith(`.${failure.split("/").at(-1)}-`)), true);
+  assert.equal(readdirSync(f.dir).some((name) => name.startsWith(`.${basename(failure)}-`)), true);
   assert.equal(rotation(f).used, 122);
   // Only a full scan can correct overcounting, including external deletions.
   unlinkSync(file);

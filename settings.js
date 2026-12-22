@@ -47,7 +47,33 @@ const ENGINE_ENV = Object.freeze({
   headroomTokens: "SPINE_HEADROOM_TOKENS",
   retainTokens: "SPINE_RETAIN_TOKENS",
 });
-const PLUGIN_KEYS = new Set(["takeoverPresets", "forceCurrentModel", ...Object.keys(DEFAULTS)]);
+export const HYBRID_DEFAULTS = Object.freeze({
+  localCut: true, ingressOffload: true, ingressMinTokens: 0, stageFold: true, foldConservatism: "auto",
+});
+
+function bool(cfgVal, envVal, fallback) {
+  const value = plain(cfgVal);
+  if (typeof value === "boolean") return value;
+  if (typeof envVal === "string") {
+    if (/^(?:0|false|off|no)$/i.test(envVal.trim())) return false;
+    if (/^(?:1|true|on|yes)$/i.test(envVal.trim())) return true;
+  }
+  return fallback;
+}
+
+export function hybridSettings(config = {}, env = process.env) {
+  const floor = finite(config.ingressMinTokens) ?? finite(env?.SPINE_INGRESS_MIN_TOKENS);
+  const mode = plain(config.foldConservatism);
+  return {
+    localCut: bool(config.localCut, env?.SPINE_LOCAL_CUT, true),
+    ingressOffload: bool(config.ingressOffload, env?.SPINE_INGRESS_OFFLOAD, true),
+    ingressMinTokens: Number.isSafeInteger(floor) && floor >= 0 ? floor : HYBRID_DEFAULTS.ingressMinTokens,
+    stageFold: bool(config.stageFold, env?.SPINE_STAGE_FOLD, true),
+    foldConservatism: ["light", "standard"].includes(mode) || (Number.isFinite(mode) && mode > 0) ? mode : "auto",
+  };
+}
+
+const PLUGIN_KEYS = new Set([...Object.keys(HYBRID_DEFAULTS), "takeoverPresets", "forceCurrentModel", ...Object.keys(DEFAULTS)]);
 
 /** 只剥离本插件字段；其余字段（包括未知键）交给实际安装的 stock 校验。 */
 export function engineConfig(config = {}, env = process.env) {
@@ -115,6 +141,12 @@ export function configSchema(z, stockSchema) {
     forceCurrentModel: z.boolean().default(false)
       .description("强制官方大压缩跟随当前会话所选模型，覆盖专用摘要模型。开启后历史内容可能发送至新供应商。")
       .volatile(),
+    localCut: z.boolean().description("启用本地确定性小切。默认 true（三层融合）适合前端调试、高频命令和测试循环，默认从 20K token 起在本地修剪旧工具轮，无需模型摘要。跨多轮重构、排障或调研需要保留更多原文时，设为 false（原生 Penro Loop），停用轮中和轮末小切，保留动态归档和阶段折叠。").volatile(),
+    ingressOffload: z.boolean().description("在工具结果进入上下文前归档大型文本。").volatile(),
+    ingressMinTokens: count(0).description("工具结果动态归档的附加下限；0（默认）表示完全由 Penro 信息流缓存经济学动态计算。").volatile(),
+    stageFold: z.boolean().description("允许按缓存收益提示折叠已完成阶段。").volatile(),
+    foldConservatism: z.union([z.const("auto"), z.const("light"), z.const("standard"), z.number().min(0.001)])
+      .description("折叠策略 auto、light、standard 或正数倍率。").volatile(),
     minTokens: count(0)
       .description("轮后小切的起点，上下文到这个 token 数才切一刀。")
       .volatile(),

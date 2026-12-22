@@ -12,10 +12,10 @@ import Entry from "../shell.js";
 import Spine from "../index.js";
 import { STOCK_ENGINE } from "../adapter.js";
 import Gate, { rewritePresetConfig } from "../gate.js";
-import { DEFAULTS, ENV, engineConfig, readSettings } from "../settings.js";
+import { DEFAULTS, ENV, engineConfig, hybridSettings, readSettings } from "../settings.js";
 
 // Only these plugin test variables are read or changed. Never use a real profile.
-const envKeys = [...Object.values(ENV), "SPINE_THRESHOLD_RATIO", "SPINE_HEADROOM_TOKENS", "SPINE_RETAIN_TOKENS",
+const envKeys = ["SPINE_LOCAL_CUT", "SPINE_STAGE_FOLD", "SPINE_INGRESS_OFFLOAD", ...Object.values(ENV), "SPINE_THRESHOLD_RATIO", "SPINE_HEADROOM_TOKENS", "SPINE_RETAIN_TOKENS",
   "SPINE_ENGINE_FAIL", "SPINE_STOCK_FAIL", "SPINE_SHADOW_DIR", "SPINE_THUNDER"];
 const savedEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
 for (const key of envKeys) delete process.env[key];
@@ -505,4 +505,36 @@ test("forceCurrentModel stays plugin-local, supports live changes and is copied 
   await updateFiberConfig(root, { forceCurrentModel: false });
   assert.equal(root.engine.summaryRoute(agent), undefined);
   assert.equal(preset.plugins[0].config.forceCurrentModel, true);
+});
+
+test("hybrid flags respect explicit volatile booleans before env and stay plugin-local", () => {
+  for (const [name, key] of Object.entries({
+    localCut: "SPINE_LOCAL_CUT", stageFold: "SPINE_STAGE_FOLD", ingressOffload: "SPINE_INGRESS_OFFLOAD",
+  })) {
+    const config = Entry.Config({});
+    for (const value of [" 0 ", "FALSE", "Off", " no "])
+      assert.equal(hybridSettings(config, { [key]: value })[name], false);
+    for (const value of [" 1 ", "TRUE", "On", " yes ", "invalid", undefined])
+      assert.equal(hybridSettings(config, { [key]: value })[name], true);
+    for (const v of [true, false]) {
+      const explicit = Entry.Config({ [name]: v });
+      assert.equal(hybridSettings(explicit, { [key]: String(!v) })[name], v);
+      assert.equal(name in engineConfig(explicit), false);
+    }
+  }
+});
+
+test("localCut volatile save, disable and reset gate real cuts on one engine", async (t) => {
+  const h = host(t);
+  const { engine, config } = h.engine();
+  assert.equal(await h.finish(engine), true);
+  updateVolatile(config.localCut, Entry.Config({ localCut: false }).localCut);
+  assert.equal(await h.finish(engine), false);
+  process.env.SPINE_LOCAL_CUT = "0";
+  try {
+    updateVolatile(config.localCut, Entry.Config({ localCut: true }).localCut);
+    assert.equal(await h.finish(engine), true);
+    updateVolatile(config.localCut, Entry.Config({}).localCut);
+    assert.equal(await h.finish(engine), false);
+  } finally { delete process.env.SPINE_LOCAL_CUT; }
 });

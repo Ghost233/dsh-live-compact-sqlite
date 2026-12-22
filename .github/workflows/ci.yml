@@ -1,0 +1,86 @@
+name: CI
+on:
+  push:
+    branches: [main, 'feat/**', 'fix/**', 'release/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+# npm normalizes executable shebangs on Windows. Check out the actual Git
+# bytes everywhere so the tarball and installed CLI can be compared exactly.
+env:
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+
+jobs:
+  gate-dsh02:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.2'
+          registry-url: 'https://registry.npmjs.org'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python test/ci.py 0.2.0-rc.2
+      - if: runner.os == 'Linux'
+        run: npm run test:cache
+      - if: runner.os == 'Linux'
+        name: Install native shell for live-gate
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends zsh
+      - if: runner.os == 'Linux'
+        run: npm run test:live-gate
+
+  compat-cordis41:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.2'
+          registry-url: 'https://registry.npmjs.org'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python test/ci.py 0.2.2-rc.1
+
+  dsh03-v4-persistence:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        dsh03: ['0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.2'
+          registry-url: 'https://registry.npmjs.org'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python test/ci.py ${{ matrix.dsh03 }}

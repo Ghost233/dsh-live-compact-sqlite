@@ -196,7 +196,8 @@ test("issue 89: a failed optional snapshot estimate preserves the verified card"
     });
     for (const field of ["summaryText", "surfaceText", "rawText"]) {
       assert.equal(actual[field].includes("上下文快照"), false, String(invalid));
-      assert.equal(actual[field], reference[field]);
+      const normalize = value => value.replace(/\[shadow:cut:[a-f0-9-]{36}\]$/, "[shadow:cut:<uuid>]");
+      assert.equal(normalize(actual[field]), normalize(reference[field]));
     }
   }
 });

@@ -8,10 +8,11 @@ window.__ModuleLoader__.load({
 
     const NS = "compaction-spine";
     const GROUPS = [
-      { id: "basic", keys: ["minTokens", "pointerTokens", "keepRounds"] },
+      { id: "basic", keys: ["localCut", "minTokens", "pointerTokens", "keepRounds"] },
       {
         id: "advanced",
         keys: [
+          "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism",
           "chunkMin", "chunkMax", "keepRoundTokens", "bigGate", "cooldownMs",
           "thresholdRatio", "headroomTokens", "retainTokens", "compactionRetries",
         ],
@@ -44,7 +45,27 @@ window.__ModuleLoader__.load({
         if (raw === "true" || raw === "false") return { kind: "set", value: raw === "true" };
       },
     };
+    const hybridFields = {
+      localCut: { ...FORCE_FIELD, field: "localCut" },
+      ingressOffload: { ...FORCE_FIELD, field: "ingressOffload" },
+      stageFold: { ...FORCE_FIELD, field: "stageFold" },
+      foldConservatism: {
+        field: "foldConservatism",
+        format: String,
+        parse(text) {
+          const value = text.trim();
+          if (!value) return { kind: "clear" };
+          if (["auto", "light", "standard"].includes(value)) return { kind: "set", value };
+          if (Number.isFinite(Number(value)) && Number(value) > 0) return { kind: "set", value: Number(value) };
+        },
+      },
+    };
     const LABELS = {
+      localCut: ["启用本地确定性小切", "true / false，默认 true；设 false 即原生 Penro Loop 模式"],
+      ingressOffload: ["大结果入站归档", "true / false，默认 true"],
+      ingressMinTokens: ["工具结果归档附加下限", "默认 0，由 Penro 动态计算"],
+      stageFold: ["阶段折叠", "true / false，默认 true"],
+      foldConservatism: ["折叠保守程度", "auto / light / standard 或正数倍率"],
       minTokens: ["起切 token 数", "默认 20000"],
       pointerTokens: ["大结果只留指针", "0 = 跟随一刀上限"],
       keepRounds: ["保留原文轮数", "至少 1 轮，默认 3"],
@@ -60,6 +81,7 @@ window.__ModuleLoader__.load({
     };
 
     const zh = {
+      localCutHint: "默认 true（三层融合）：适合前端 UI 构建调试、高频命令/测试循环与轻量 Flash 模型，20K 起零模型自动修剪旧工具轮，零摘要开销。设为 false（原生 Penro Loop 模式）：适合跨多轮深度架构重构、长链排障调研或希望保留更多前序推理原文的场景，完全由 Penro 信息流缓存经济学动态决定入站归档与阶段折叠。",
       forceCurrentModel: "大压缩强制跟随当前模型",
       forceHint: "填 true 可覆盖专用摘要模型，历史内容将发送给当前所选模型的供应商。默认 false，未指定摘要模型时也会跟随会话切换。",
       forceInvalid: "请填 true 或 false，留空恢复默认。",
@@ -79,6 +101,7 @@ window.__ModuleLoader__.load({
       unavailableHost: "宿主没有提供这一项配置",
     };
     const en = {
+      localCutHint: "Default true (3-layer hybrid): best for iterative UI/test loops and lightweight Flash models, trimming older tool rounds locally with zero LLM summary turns. Set false (Pure Penro Loop mode): best for multi-turn architectural refactors, deep investigations, or preserving longer raw reasoning chains under Penro's dynamic KV-cache economics.",
       forceCurrentModel: "Force compaction to use the selected model",
       forceHint: "Enter true to override a dedicated summary model and send history to the selected provider. Default false follows switches when no summary model is pinned.",
       forceInvalid: "Enter true or false, or leave blank to reset.",
@@ -102,14 +125,14 @@ window.__ModuleLoader__.load({
       const { t } = props;
       const state = props.useLiveCompact((snapshot) => snapshot);
       if (props.view === "summary") return t("summary");
-      const section = (group) => group.keys.map((name) => {
+      const section = (group) => group.keys.flatMap((name) => {
         const [label, hint] = LABELS[name];
-        return h(SettingsValueField, {
+        const field = h(SettingsValueField, {
           key: name,
           id: `live-compact-${name}`,
           label,
           hint,
-          numeric: true,
+          numeric: !hybridFields[name],
           disabled: !state.writable || state.saving,
           overriddenLabel: t("overridden"),
           resetLabel: t("reset"),
@@ -118,6 +141,9 @@ window.__ModuleLoader__.load({
           onEdit: (text) => props.edit(name, text),
           onReset: () => props.resetField(name),
         });
+        return name === "localCut"
+          ? [field, h("p", { key: "localCutHint" }, t("localCutHint"))]
+          : [field];
       });
       return h(SettingsForm, {
         state,
@@ -170,7 +196,7 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         const t = ctx.locale.bind("liveCompact");
         ctx.effect(() => ctx.locale.register("liveCompact", { zh, en }), "live-compact: settings dictionary");
-        const model = new SettingsFormModel(ctx.configForms.get(NS), [PRESET_FIELD, FORCE_FIELD, ...KEYS.map(settingsNumberField)]);
+        const model = new SettingsFormModel(ctx.configForms.get(NS), [PRESET_FIELD, FORCE_FIELD, ...KEYS.map(name => hybridFields[name] ?? settingsNumberField(name))]);
         const store = model.bind(() => ({
           ...model.shell(),
           forceCurrentModel: model.field("forceCurrentModel"),
