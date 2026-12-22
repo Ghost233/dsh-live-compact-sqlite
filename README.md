@@ -18,7 +18,7 @@
 >
 > **个人版安装与版本**
 >
-> 个人版版本号跟随上游加 `-sqlite.N` 后缀，当前为 **`1.2.0-sqlite.4`**（基于上游 `1.2.0` 的第 3 次个人修订）。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
+> 个人版版本号跟随上游加 `-sqlite.N` 后缀，当前为 **`1.2.0-sqlite.4`**（基于上游 `1.2.0` 的第 4 次个人修订）。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
 >
 > - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v1.2.0-sqlite.4/dsh-live-compact-1.2.0-sqlite.4.tgz
 > - **Station 桌面端**：下载 `.tgz` 在插件设置中离线安装，或在插件管理中将 `dsh-live-compact` 依赖指定为上述 URL。
@@ -450,3 +450,73 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 每个新的 `compact-checkpoint` 只让下一次小切跳过一次，`spine-checkpoint` 不触发这个跳过。
 
 `gate.js` 的官方压缩预设默认使用 `thresholdRatio: 0.8`、`headroomTokens: 65536`、`retainTokens: 8192`，可在启动前用对应环境变量覆盖。这些数值只管官方大压缩，不改小切切点。
+
+云端默认仍是 `0.8`、`65536`、`8192`，不按地址改小。TUI 的 `/settings` 没有这一项。`cordis.patch.yml` 本身不插值环境变量；未显式填写的字段由引擎按环境变量和默认值补齐。若直接在配置块填写，显式值优先，例如：
+
+```yaml
+- id: compaction-spine
+  name: dsh-live-compact
+  config:
+    auto: true
+    thresholdRatio: 0.8
+    headroomTokens: 16384
+    retainTokens: 8192
+    compactionRetries: 0
+```
+
+## 备份目录与旧版共存
+
+DSH-TUI 先不要装。本包已补预设压缩隔离组的接管；TUI 仍需适配 `spine-checkpoint` 的局部卡片显示，两仓联合验收后再开放支持。
+
+### 按需安装 1.1.15
+
+Billion Context 接管新压缩后，1.1.15 支持按需只读恢复 Live Compact 旧卡。 [1.1.15 发布说明](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.1.15)
+
+```sh
+dsh plugin --profile headless add dsh-live-compact@1.1.15
+dsh plugin --profile web add dsh-live-compact@1.1.15
+```
+
+### Shadow 备份与轮换
+
+长任务日志里出现 `spine cut …ms`，表示这次本地小切已生效。
+
+被切掉的原文会写到 `~/.dsh/compaction-spine/shadow`。Unix 权限为目录 0700 / 文件 0600；Windows 新建/修正后的备份允许当前用户、SYSTEM、Administrators，历史文件及缓存限制见上面的 ACL 说明。上限 256MB。快满时删最老的备份。卡片里的序号是会话日志的事件号。要在当前会话的备份里找一行，用 `import { searchShadow } from "dsh-live-compact/shadow-search"`。插件自己不会去搜。
+
+`spine-maintenance.jsonl` 在已有 shadow 目录记录轮末维护状态。同一个 `operation` 对应一次尝试，`deferred` 表示补抓未结束，`completed` 的 `cuts` 是该次提交的小切数。宿主拒绝模型压力预算时，配置原因会写入 `spine-decisions.jsonl`。
+
+`dsh-live-compact stats` 中的 `saved` 是小切前后减少的 token，`rewrite` 是需要重写的后缀估算。两者都不能直接换算成计费节省。每个 shadow 根的 `spine-cuts.jsonl` 最多保留 1 MiB 最近的完整逐刀记录，累计计数在 `spine-stats.json`。
+
+从 1.1.22 起，逐刀记录的 `trigger` 区分 `mid-turn`（轮中）和 `turn-end`（轮末）。轮中的 `stepEndSeq` 对应本次触发的步骤结束事件，可与 `spine-decisions.jsonl` 对照。判断是否影响当前任务，还要核对同轮是否有后续模型调用和用量回执。历史记录缺少这些字段时，不能据此推断触发阶段。
+
+POSIX 备份目录所在的文件系统须实际强制 0700/0600 权限。插件会读回目录及文件的权限，并在写正文前拒绝权限不符的备份。
+
+改上限：
+
+```sh
+export SPINE_SHADOW_MAX_BYTES=67108864
+```
+
+想自己清：
+
+```sh
+rm -f ~/.dsh/compaction-spine/shadow/*/*.txt ~/.dsh/compaction-spine/shadow/*.txt
+```
+
+设了 `DSH_HOME` 或 `SPINE_SHADOW_DIR` 时，目录在那边。删不掉旧文件时，这一刀不切，同一次会话只警告一次。
+
+默认目录（包括 `DSH_HOME` 下的目录）和未声明独占的目录，每次仍执行完整轮换扫描，可继续与旧版 writer 共用。仅设置 `SPINE_SHADOW_DIR` 不开启估算。需要减少扫描时，可将它指向一个**专用本地目录**，并另设 `SPINE_SHADOW_SINGLE_PROCESS=1`；即使显式指定默认目录，也不会开启。这个声明要求整个目录只由本进程的这一份插件使用，不能与旧版、不遵守协调协议的 writer、外部修改目录树或正文的程序共用。自定义代码调用底层备份函数时，必须传入同一 `root`，不能把会话子目录当根。无法满足契约时保持默认设置。
+
+专用根首次完整扫描后，只有目录身份、容量和所有权不变、预计用量严格低于 80%，且完整校准还不到 60 秒时，才省去正文遍历。60 秒到期后，在下一次轮转时重新扫描；没有后台定时清理。快返回和写入都不会延长有效期。时钟异常或回退也改走全扫。扫描不完整或计量不合法时拒绝本次需要容量准入的备份，保留原内容，不用漏算后的数字放行。
+
+正常锁路径下，所有普通 raw/cut/official 写入先在根目录取得原子锁并检查协作标记；cut/official 的容量检查和正文写入也在同一临界区。按 UTF-8 或 Buffer 的实际正文长度保守计账，覆盖写和失败清理不随意扣回，完整扫描后再校正。raw 沿用原来的捕获规则，写入本身不触发容量轮转；连续 raw 写入可能先超过限额，由下一次轮转处理。容量沿用正文口径，不含伴随 meta、owner、统计或锁文件，不是整个目录的物理占用硬配额。超大备份例外和删除顺序、引用保护不变；其他会话进程只有明确已死亡才按原规则清理，权限不足或 owner 状态不明时保守保留。普通 cut/official 的容量扫描、删除和发布事务在受管 worker 中执行，同一个 root 的任务串行，空闲 worker 自动回收；共享目录仍完整扫描，不以估算跳过。底层同步 API 和原始 raw 捕获保留各自的同步语义。
+
+`.spine-rotation.owner` 保存 PID 与随机生命周期标识。没有 shared 围栏、记录格式有效且旧 PID 明确已死亡时，新生命周期可安全重建所有权并重新完整扫描；不能确认死亡时不得抢占。第二个参与进程、worker 或插件副本（含路径别名）会先创建 `.spine-rotation.shared`，再写正文；之后此根一直退回完整扫描，另一进程退出也不自动恢复估算。该标记只检测协作方，不能发现旧版或外部 writer。锁由同目录临时文件完整写入、刷盘并关闭后，通过原子硬链接发布为 `.spine-rotation.lock`，包含持有者 PID 和每次事务唯一的随机标识。发布成功后的临时名称清理失败不会丢失锁的精确所有权，也不会阻断后续备份；可能残留不参与轮换的临时名称。
+
+仅当硬链接操作本身返回 `ENOTSUP`、`EOPNOTSUPP` 或 `ENOSYS` 时，先刷盘 shared 围栏，再确认没有先前的活跃或潜在独占事务，才允许原来的完整轮换和 raw/cut/official/游标写入；此根不再启用独占估算。正文写入前继续核验围栏和锁状态。`EPERM`、`EACCES`、`EIO`、`EXDEV`、`EINVAL` 等不明确错误，以及其他步骤返回的 unsupported 错误，都拒绝本次备份。该回退沿用旧共享并发语义，不提供独占容量保证。
+
+活跃锁、PID 已复用、旧版空目录锁、记录损坏或无法确认死亡时，本次备份被拒绝，原文保留；不按锁龄抢占，`EPERM` 和未知错误也不代表死亡。只有 `process.kill(pid, 0)` 明确返回 `ESRCH`，才先持久化 shared 标记、清除估算，并将该锁的完整身份原子记录到 `.spine-rotation.recovered`；硬链接不支持时以 `.spine-rotation.recovered-<pid>-<事务标识>` 空文件的完整名称记录并刷盘，避免半写 JSON。原锁始终保留作围栏，不删除、不替换；之后所有协作实例对这个已确认死亡的身份均走原来的完整轮换和正文写入，PID 后来复用也不改变该身份已经死亡的事实。恢复后共享操作沿用原来的并发语义，不再提供独占容量临界区。标记文件均刷盘，POSIX 另刷目录；Windows 的 Node 接口不能刷目录句柄，不承诺突然断电后的目录项持久性。
+
+正常重启没有遗留锁时，仅格式有效且 PID 明确死亡的 owner 可以重建；旧版无 PID 的 owner、已有 shared 围栏和无法确认的记录仍保守退回全扫。主线程与 worker 的不同生命周期也可能触发 shared，因此该开关不保证每次生产写入都使用估算。需要人工重新启用独占估算时，应选新专用目录，或仅在所有使用者停止后清除 `.spine-rotation.lock`、`.spine-rotation.owner`、`.spine-rotation.shared`、`.spine-rotation.recovered` 及该根的事务专属 recovered 空文件。旧版空锁等不明确的记录也只能在确认全部使用者停止后人工处理。与不遵守协议的旧版 writer 共用时，仍不得声明专用目录契约。
+
+MIT，见 `LICENSE`。
