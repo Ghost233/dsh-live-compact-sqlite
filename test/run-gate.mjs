@@ -1,8 +1,9 @@
-// Cross-platform file-backend gate runner: keeps upstream file safety tests isolated per test file.
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+// Cross-platform file-backend gate runner: keeps upstream file safety tests isolated per test file,
+// but runs them with bounded concurrency so slow CI runners (especially Windows) finish well within limits.
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpus, tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 const spec = pkg.scripts["test:gate:files"] || "";
@@ -19,26 +20,85 @@ for (const part of spec.split(" && ")) {
   }
 }
 
-let failed = 0;
-const startedAll = Date.now();
-for (const argv of jobs) {
+const concurrency = Math.max(1, Math.min(8, Number(process.env.SPINE_GATE_CONCURRENCY || Math.max(2, Math.min(4, cpus().length || 2)))));
+const timeoutMs = Number(process.env.SPINE_GATE_TIMEOUT_MS || 360000);
+const results = new Array(jobs.length);
+let next = 0;
+
+function killTree(proc) {
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  try {
+    if (process.platform === "win32") {
+      spawn("taskkill", ["/pid", String(proc.pid), "/T", "/F"], { stdio: "ignore" });
+    } else {
+      process.kill(-proc.pid, "SIGKILL");
+    }
+  } catch {}
+}
+
+function runOne(index) {
+  const argv = jobs[index];
+  const label = argv.join(" ");
   const home = mkdtempSync(join(tmpdir(), "spine-gate-home-"));
+  const shadowDir = join(home, "shadow");
+  mkdirSync(shadowDir, { recursive: true });
   const t0 = Date.now();
-  const r = spawnSync(argv[0], argv.slice(1), {
-    stdio: "pipe",
-    encoding: "utf8",
-    env: { ...process.env, SPINE_SQLITE: "0", DSH_HOME: home },
-    // Some upstream multi-process suites (e.g. issue-27) exceed 120s on CI runners.
-    timeout: Number(process.env.SPINE_GATE_TIMEOUT_MS || 360000),
+  return new Promise((resolve) => {
+    const proc = spawn(argv[0], argv.slice(1), {
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      env: { ...process.env, SPINE_SQLITE: "0", DSH_HOME: home, SPINE_SHADOW_DIR: shadowDir },
+    });
+    let out = "";
+    let err = "";
+    let timedOut = false;
+    const append = (s, chunk) => (s.length < 200000 ? s + chunk : s);
+    proc.stdout.on("data", (c) => { out = append(out, c.toString("utf8")); });
+    proc.stderr.on("data", (c) => { err = append(err, c.toString("utf8")); });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(proc);
+    }, timeoutMs);
+    const finish = (code) => {
+      clearTimeout(timer);
+      try { rmSync(home, { recursive: true, force: true }); } catch {}
+      results[index] = {
+        label,
+        ok: code === 0 && !timedOut,
+        ms: Date.now() - t0,
+        code,
+        timedOut,
+        out: out.slice(-3000),
+        err: err.slice(-3000),
+      };
+      resolve();
+    };
+    proc.on("error", (e) => { err += "\n" + String(e); });
+    proc.on("close", (code) => finish(code));
   });
-  rmSync(home, { recursive: true, force: true });
-  const ok = r.status === 0 && !r.error;
-  if (!ok) failed += 1;
-  console.log((ok ? "PASS " : "FAIL ") + argv.join(" ") + " (" + (Date.now() - t0) + "ms)");
-  if (!ok) {
-    console.error(String(r.stdout || "").slice(-2500));
-    console.error(String(r.stderr || "").slice(-2500));
+}
+
+async function worker() {
+  while (next < jobs.length) {
+    const index = next++;
+    await runOne(index);
   }
 }
-console.log("file-backend gate: " + (jobs.length - failed) + "/" + jobs.length + " passed in " + (Date.now() - startedAll) + "ms");
+
+const startedAll = Date.now();
+await Promise.all(Array.from({ length: Math.min(concurrency, jobs.length) }, () => worker()));
+
+let failed = 0;
+for (const r of results) {
+  if (!r.ok) failed += 1;
+  console.log((r.ok ? "PASS " : "FAIL ") + r.label + " (" + r.ms + "ms)" + (r.timedOut ? " [TIMEOUT]" : ""));
+}
+for (const r of results) {
+  if (!r.ok) {
+    console.error("--- failure detail: " + r.label + " (exit " + r.code + ") ---");
+    if (r.out) console.error(r.out);
+    if (r.err) console.error(r.err);
+  }
+}
+console.log("file-backend gate: " + (jobs.length - failed) + "/" + jobs.length + " passed in " + (Date.now() - startedAll) + "ms (concurrency=" + concurrency + ")");
 process.exit(failed ? 1 : 0);
