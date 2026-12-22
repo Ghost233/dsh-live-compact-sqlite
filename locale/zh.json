@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "dsh-live-compact-sqlite",
+    "description": "Live Compact（SQLite 存储版）：原文归档存于 SQLite，减少小文件与文件句柄开销。"
+  }
+}

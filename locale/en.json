@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "dsh-live-compact-sqlite",
+    "description": "Live Compact SQLite edition (personal fork): SQLite archive storage, automatic migration and offline rollback export."
+  }
+}

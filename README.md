@@ -14,15 +14,16 @@
 > - **保持上游原有机制**：压缩算法、localCut / ingressOffload / stageFold、Penro 策略、容量上限与清理保护规则、提示词、设置项、Worker 协调和补录调度全部沿用上游。我们不新增 Worker、不新增设置页面、不新增日常管理命令、不做新旧双写。
 > - **首次升级自动迁移**：检测到旧版原文文件时，通过上游统一的停机机制（`standDown`）自动暂停压缩（不影响 Host 其他功能），打包备份到 `<归档根>/backups/pre-sqlite-*/` 并校验可恢复后分批导入 SQLite；核验通过才清理已迁移的旧文件（备份始终保留），随后恢复压缩并由上游补录机制补齐暂停期间的记录。中断后下次启动自动续传；失败保留原数据并提示一次，绝不降级混写两套格式。
 > - **可离线退回官方版**：提供独立导出脚本，停写后可把 SQLite 中的全部记录（含最新数据）导出为上游兼容的文件格式，随时切回上游原版。
+> - **列表显示名区分**：在「插件」列表中的主标题显示为 **`dsh-live-compact-sqlite`**（通过官方 `locale` 元数据指定显示标题；内部包名 `name` 仍为上游 `dsh-live-compact`，`gate.js` 与上游测试零改动，方便跟随上游合并）。
 > - **方便跟随上游**：SQLite 实现集中在独立的 `sqlite-store.js`、`sqlite-migrate.js`、`sqlite-export.js` 三个模块，上游源码只保留极少量调用入口；CI 与发版只针对当前 Station 使用的 DSH `0.3.0-rc.4` 做定点兼容检查并运行 SQLite 专项测试（`npm run test:sqlite`），不再维护旧版本宿主兼容性测试矩阵；原上游文件后端仍可通过 `npm run test:gate:files` 手动验证。
 >
 > **个人版安装与版本**
 >
-> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.2.2`** 已同步上游 `1.2.1`，含 PTC `solo fold` 与热升级修复；非 SQLite 的额外改动已还原，尽量贴近上游便于后续同步），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
+> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.2.3`** 已同步上游 `1.2.1`，含 PTC `solo fold` 与热升级修复；非 SQLite 的额外改动已还原，尽量贴近上游便于后续同步），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
 >
-> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.2.2/dsh-live-compact-10.2.2.tgz
+> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.2.3/dsh-live-compact-10.2.3.tgz
 > - **Station 桌面端**：下载 `.tgz` 在插件设置中离线安装，或在插件管理中将 `dsh-live-compact` 依赖指定为上述 URL。
-> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.2.2/dsh-live-compact-10.2.2.tgz`
+> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.2.3/dsh-live-compact-10.2.3.tgz`
 >
 > 安装后无需任何配置，默认使用 SQLite。
 >
