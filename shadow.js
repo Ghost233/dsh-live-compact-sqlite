@@ -8,6 +8,7 @@
  * Never delete the current card's file or another live session. ENOENT counts as already freed.
  */
 import { execFileSync } from "node:child_process";
+import { isSqliteManagedDir, isSqliteRawPath, sqliteDeleteRaw, sqliteListRaws, sqliteReadPins, sqliteRecordPin } from "./sqlite-store.js";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { performance } from "node:perf_hooks";
@@ -2080,6 +2081,7 @@ function readRawPinsOnce(dir) {
 }
 
 function readRawPins(dir) {
+  if (isSqliteManagedDir(dir)) return sqliteReadPins(dir);
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const state = readRawPinsOnce(dir);
     if (state?.retry) continue;
@@ -2203,12 +2205,14 @@ function writeRawPinJournalLocked(dir, seq, name) {
 }
 
 export function readSessionRawPinSeq(dir) {
+  if (isSqliteManagedDir(dir)) return sqliteReadPins(dir).seq;
   const state = readRawPins(dir);
   if (!state.ok) return -1;
   return state.seq;
 }
 
 export function recordSessionRawPin(dir, rawFileName, root = shadowRootForDir(dir)) {
+  if (isSqliteManagedDir(dir)) return sqliteRecordPin(dir, basename(String(rawFileName || "")));
   const name = basename(String(rawFileName || ""));
   if (!RAW_PIN_FILE_RE.test(name)) return false;
   return withShadowRoot(root, () => {
@@ -3964,6 +3968,7 @@ export function listPluginShadows(dir, {
   for (const name of names) {
     if (!isPluginShadowName(name)) continue;
     const path = resolve(dir, name);
+    if (isSqliteRawPath(path)) continue;
     try {
       const info = stat(path);
       if (!info.isFile()) continue;
@@ -3975,6 +3980,9 @@ export function listPluginShadows(dir, {
         sessionKey: includeSessionKey ? readSessionKey(path) : "",
       });
     } catch { onError?.(); }
+  }
+  for (const item of sqliteListRaws(dir)) {
+    files.push({ ...item, sessionKey: includeSessionKey ? item.sessionKey : "" });
   }
   return files;
 }
@@ -4369,6 +4377,14 @@ function rotateShadowLocked({
       // Re-verify sibling session owner is still dead right before unlinking,
       // and never unlink sibling files under a non-exclusive shared/recovered lock.
       if (sharedOverlap || sessionDirLive(dirname(file.path), alive)) continue;
+    }
+    if (isSqliteRawPath(file.path)) {
+      sqliteDeleteRaw(file.path);
+      releaseLockedFile(file.path);
+      used -= file.size;
+      freed += file.size;
+      deleted += 1;
+      continue;
     }
     let rawMarkers = null;
     const attemptedWxiMarkers = [];

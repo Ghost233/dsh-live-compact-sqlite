@@ -4,3 +4,6 @@ shadow/
 .DS_Store
 test/equivalence/work/
 test/memory/.tmp/
+/.ghswitch
+/.scratch/
+/*.tgz

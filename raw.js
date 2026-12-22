@@ -34,6 +34,24 @@ import {
   writeShadowOwner,
   withShadowRoot,
 } from "./shadow.js";
+import {
+  isSqliteManagedDir,
+  isSqliteRawPath,
+  isSqliteUnavailableDir,
+  sqliteCaptureRaw,
+  sqliteReadBodyBuffer,
+  sqliteReadRawByPath,
+  sqliteRawExists,
+} from "./sqlite-store.js";
+
+export function hasInjectedAccess(access = {}) {
+  return Object.values(access || {}).some((value) => typeof value === "function");
+}
+
+export function rawRecordExists(filePath) {
+  if (isSqliteRawPath(filePath)) return sqliteRawExists(filePath);
+  return existsSync(filePath) && existsSync(`${filePath}.meta.json`);
+}
 
 export const PRUNE_MARKER = "[... tool result middle pruned ...]";
 
@@ -327,6 +345,10 @@ function snapshotAncestorChain(dir, dirStat) {
 export function readRawToolResult({ dir, toolCallId, access = {}, tighten = true, expectedDirIdentity = "", includeText = false }) {
   const base = rawName(toolCallId);
   const file = join(dir, base);
+  if (isSqliteManagedDir(dir) && !hasInjectedAccess(access)) {
+    return sqliteReadRawByPath(file, { includeText });
+  }
+  if (isSqliteUnavailableDir(dir)) return { ok: false, reason: "unreadable-file", toolCallId, retryable: true };
   if (expectedDirIdentity) {
     if (process.platform === "linux") {
       let dirFd = null;
@@ -496,7 +518,10 @@ export function verifiedRaw(record, readFile = readFileSync) {
   const id = record?.toolCallId || "";
   if (!record?.ok || !record.path || !record.sha256 || !id) return { ok: false, toolCallId: id };
   let stored;
-  if (readFile === readFileSync) {
+  if (readFile === readFileSync && isSqliteRawPath(record.path)) {
+    stored = sqliteReadBodyBuffer(record.path);
+    if (!stored) return { ok: false, toolCallId: id };
+  } else if (readFile === readFileSync) {
     const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0);
     let fd = null;
     try {
@@ -558,6 +583,10 @@ export function rawExcerptText(surface, record) {
 export function captureToolResult(options) {
   const { dir, toolCallId, access = {}, root = shadowRootForDir(dir) } = options;
   if (!toolCallId) return { ok: false, reason: "missing-id", toolCallId: "" };
+  if (isSqliteManagedDir(dir) && !hasInjectedAccess(access)) {
+    return sqliteCaptureRaw(options);
+  }
+  if (isSqliteUnavailableDir(dir)) return { ok: false, reason: "unwritable", toolCallId, retryable: true };
   if (!existsSync(join(dir, rawName(toolCallId))) && String(options.text ?? "").includes(PRUNE_MARKER)) {
     return { ok: false, reason: "already-pruned", toolCallId, unrecoverable: true };
   }
@@ -1087,6 +1116,10 @@ function captureToolResultLocked({
 
 export function captureOwnedToolResult(options) {
   const { dir, access = {}, root = shadowRootForDir(dir) } = options;
+  if (isSqliteManagedDir(dir) && !hasInjectedAccess(access)) {
+    return sqliteCaptureRaw(options);
+  }
+  if (isSqliteUnavailableDir(dir)) return { ok: false, reason: "unwritable", toolCallId: options.toolCallId, retryable: true };
   ensureShadowDir(dir, access);
   return withShadowRoot(root, () => captureOwnedToolResultLocked({ ...options, root }));
 }

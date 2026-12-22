@@ -1,3 +1,45 @@
+> **个人分支 · dsh-live-compact-sqlite**
+>
+> 本仓库 Fork 自 [Tranquillitatis-Lab / dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)，基线为上游 **1.2.0**（提交 `95caa83`）。感谢 **MerkyorLynn** 与所有上游贡献者——Live Compact“边做边压、保留前缀、原文可回读”的设计非常契合我的使用习惯，本分支无意替代上游，只为解决我个人项目中的特定卡顿。
+>
+> **为什么做这个分支（个人项目个案，非上游普遍缺陷）**
+>
+> 我的个人项目在**同一个 DSH Host 里长期运行多个长会话**，其中一个会话积累了约 1.4 万条工具结果、保护索引增量日志达数千个文件。重新打开会话后，上游按原有语义追赶历史补录：在共享恢复路径下，每登记一条原文保护记录都要**反复扫描并打开上万个保护日志小文件**（CPU Profile 中 `open` 自身占采样 55.3%，`readRawPinsOnce` 所在栈占 86.4%）。这会长时间占用共享 Host 主线程，导致其他会话打开设置或发送消息也变慢。
+>
+> 这是我个人的**超长会话规模、多会话共享同一 Host、长期积累的小文件和特定锁恢复分支**共同造成的个案；一般使用强度或归档规模下，上游实现运行良好。
+>
+> **我们的优化（只换存储，不改压缩策略）**
+>
+> - **工具原文、元数据、原文保护记录（pins）和补录游标改存 SQLite**：每个归档根目录只用一个数据库（`spine.sqlite`），复用数据库连接和索引查询，不再为每条工具结果写 `raw-*.txt` / `.meta.json`，也不再产生 `.spine-raw-pin-*.json` 增量日志文件。
+> - **保持上游原有机制**：压缩算法、localCut / ingressOffload / stageFold、Penro 策略、容量上限与清理保护规则、提示词、设置项、Worker 协调和补录调度全部沿用上游。我们不新增 Worker、不新增设置页面、不新增日常管理命令、不做新旧双写。
+> - **首次升级自动迁移**：检测到旧版原文文件时，通过上游统一的停机机制（`standDown`）自动暂停压缩（不影响 Host 其他功能），打包备份到 `<归档根>/backups/pre-sqlite-*/` 并校验可恢复后分批导入 SQLite；核验通过才清理已迁移的旧文件（备份始终保留），随后恢复压缩并由上游补录机制补齐暂停期间的记录。中断后下次启动自动续传；失败保留原数据并提示一次，绝不降级混写两套格式。
+> - **可离线退回官方版**：提供独立导出脚本，停写后可把 SQLite 中的全部记录（含最新数据）导出为上游兼容的文件格式，随时切回上游原版。
+> - **方便跟随上游**：SQLite 实现集中在独立的 `sqlite-store.js`、`sqlite-migrate.js`、`sqlite-export.js` 三个模块，上游源码只保留极少量调用入口；原上游文件后端完整保留，`npm run test:gate` 以文件后端模式跑上游全套门禁（用于验证跟随上游升级无回归），`npm run test:sqlite` 跑 SQLite 后端专项测试，`npm run test:all` 两者都跑。
+>
+> **个人版安装与版本**
+>
+> 个人版版本号跟随上游加 `-sqlite.N` 后缀，当前为 **`1.2.0-sqlite.1`**（基于上游 `1.2.0` 的第 1 次个人修订）。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
+>
+> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v1.2.0-sqlite.1/dsh-live-compact-1.2.0-sqlite.1.tgz
+> - **Station 桌面端**：下载 `.tgz` 在插件设置中离线安装，或在插件管理中将 `dsh-live-compact` 依赖指定为上述 URL。
+> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v1.2.0-sqlite.1/dsh-live-compact-1.2.0-sqlite.1.tgz`
+>
+> 安装后无需任何配置，默认使用 SQLite。
+>
+> **切回上游官方版（离线操作，先停止所有写入该归档的 Host 进程）**
+>
+> 1. 退出 Station / 停止 DSH Host，确保没有进程正在写入归档目录。
+> 2. 用独立脚本把 SQLite 导出为一个**全新的空目录**（脚本绝不覆盖已有目录）：
+>    ```sh
+>    node bin/export-sqlite-to-files.mjs <原shadow归档根目录> <新的导出目录>
+>    ```
+>    （若使用默认位置，macOS/Linux 归档根目录通常为 `~/.dsh/compaction-spine/shadow`，安装了插件依赖后也可直接从安装包目录运行该脚本。）
+> 3. 备份原 `shadow` 目录（连同其中的 `backups/` 个人备份包），将导出目录的内容放回原 `shadow` 位置（或通过 `SPINE_SHADOW_DIR` 指定导出目录）。
+> 4. 卸载个人版，按下方上游官方说明安装 `dsh-live-compact@1.2.0`。导出文件已经过上游原版读取验证，旧卡片回读、补录游标与容量轮转均可继续使用。
+>
+> ---
+>
+> 以下为**上游文档原文**，其中的安装命令、npm 包名和下载链接均指向上游官方发行版。
 # 边做边压 Live Compact
 
 Live Compact 是 DSH 的上下文压缩插件。它先备份原文，再在本地归档过长的工具结果、缩短旧输出，保留切点之前的缓存前缀。备份失败时保留原文。只有在阶段折叠更划算或上下文窗口紧张时，插件才提示模型整理摘要。

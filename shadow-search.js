@@ -17,6 +17,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { listPluginShadows, sessionDir } from "./shadow.js";
+import { isSqliteRawPath, sqliteReadRawByPath } from "./sqlite-store.js";
 
 /** 单文件默认上限：超过就跳过，避免一次把几百 MB 读进内存。 */
 const DEFAULT_MAX_FILE_BYTES = 8 * 1024 * 1024;
@@ -75,7 +76,9 @@ export function searchShadow(options = {}) {
     }
     let text;
     try {
-      text = readFileSync(file.path, "utf8");
+      text = isSqliteRawPath(file.path)
+        ? (sqliteReadRawByPath(file.path, { includeText: true }).text ?? "")
+        : readFileSync(file.path, "utf8");
     } catch {
       skipped += 1;
       continue;

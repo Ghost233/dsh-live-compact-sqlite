@@ -24,7 +24,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext } from "./adapter.js";
 import { DEFAULTS, engineConfig, forceCurrentModel, hybridSettings, readSettings } from "./settings.js";
 import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
-import { captureOwnedToolResult, contentHash, PRUNE_MARKER, prunedTextContradictsOriginal, rawExcerptText, rawName, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
+import { captureOwnedToolResult, contentHash, PRUNE_MARKER, prunedTextContradictsOriginal, rawExcerptText, rawName, rawRecordExists, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
+import { isSqliteManagedDir, sqliteReadCursor, sqliteWriteCursor } from "./sqlite-store.js";
+import { sqliteMigrationHold } from "./sqlite-migrate.js";
 import {
   ensureShadowDir,
   ensureShadowDirIdentity,
@@ -830,6 +832,7 @@ function recoveryRetryable(record, dir, toolCallId) {
   // AND raw now exists too, a valid pair landed concurrently (retryable).
   // Only when metadata exists while raw remains absent was the body damaged.
   if (record?.reason === "missing-file") {
+    if (isSqliteManagedDir(dir)) return true;
     const file = join(dir, rawName(toolCallId));
     if (!existsSync(`${file}.meta.json`)) return true;
     return existsSync(file);
@@ -2434,6 +2437,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   standDown() {
+    if (sqliteMigrationHold(shadowDirectory(), this.ctx?.logger)) return true;
     const peers = activeCompactionPeers(this.ctx);
     if (peers.length) warnCompactionStandDown(this.ctx);
     return peers.length > 0;
@@ -4803,7 +4807,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const dir = dirname(record.path);
     noteTouchedSessionRaw(dir, basename(record.path));
     if (id) this.sessionBucket(session).retiredRawIds.delete(id);
-    if (!existsSync(record.path) || !existsSync(`${record.path}.meta.json`)) {
+    if (!rawRecordExists(record.path)) {
       return fail("missing-file", true);
     }
     try {
@@ -5179,6 +5183,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
 
   readCaptureCursor(key, access = {}) {
     if (this.persistCapture !== true) return null;
+    if (isSqliteManagedDir(sessionDir(shadowDirectory(), key))) {
+      try { return sqliteReadCursor(shadowDirectory(), key); } catch { return null; }
+    }
     try {
       const current = this.captureCursorFile(key);
       const legacy = !existsSync(current);
@@ -5198,6 +5205,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   writeCaptureCursor(key, cursor, access = {}) {
     if (this.standDown?.()) return;
     if (this.persistCapture !== true || !Number.isSafeInteger(cursor) || cursor < 0) return;
+    if (isSqliteManagedDir(sessionDir(shadowDirectory(), key))) {
+      try { sqliteWriteCursor(shadowDirectory(), key, cursor); } catch (error) { noteShadowWarning(this.ctx?.logger, error); }
+      return;
+    }
     let tmp;
     let fd;
     let tmpIdentity = "";

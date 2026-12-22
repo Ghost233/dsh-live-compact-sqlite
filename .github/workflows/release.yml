@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签（例如 v1.2.0-sqlite.1），留空则按 package.json 版本推导'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  GIT_CONFIG_COUNT: '1'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+          registry-url: 'https://registry.npmjs.org'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 校验版本与标签
+        id: meta
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if [ -z "$TAG" ]; then TAG="v$VERSION"; fi
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::标签 $TAG 与 package.json 版本 $VERSION 不一致"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: 安装源码依赖并运行 SQLite 专项测试
+        run: |
+          npm install --no-audit --no-fund --package-lock=false
+          npm run test:sqlite
+
+      - name: 运行上游官方 CI（DSH 0.2.0-rc.2 文件后端门禁）
+        run: python3 test/ci.py 0.2.0-rc.2
+
+      - name: 运行上游官方 CI（DSH 0.3.0-rc.4 持久化与兼容）
+        run: python3 test/ci.py 0.3.0-rc.4
+
+      - name: 打包发布产物
+        id: pack
+        run: |
+          npm pack --pack-destination . > pack-name.txt
+          TGZ=$(tail -n 1 pack-name.txt | tr -d '\r\n')
+          sha256sum "$TGZ" > "$TGZ.sha256"
+          echo "tgz=$TGZ" >> "$GITHUB_OUTPUT"
+
+      - name: 生成 Release 说明
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          TGZ: ${{ steps.pack.outputs.tgz }}
+          REPO: ${{ github.repository }}
+        run: |
+          {
+            echo "## Live Compact SQLite $TAG（个人分支）"
+            echo ""
+            echo "基于上游 [Tranquillitatis-Lab/dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) `1.2.0`，感谢 MerkyorLynn 及上游贡献者。"
+            echo ""
+            echo "这是针对我个人项目「同一 Host 多个超长会话、历史 pin 日志小文件反复全扫导致 Host 卡顿」的存储优化分支：工具原文、元数据、保护记录和补录游标存入 SQLite，压缩策略与交互保持上游原样。这是个人使用场景的个案优化，不能代表上游在一般场景存在问题。"
+            echo ""
+            echo "### 下载与安装"
+            echo ""
+            echo "- **资产直链**：https://github.com/$REPO/releases/download/$TAG/$TGZ"
+            echo "- **Station 桌面端**：下载 `$TGZ` 在插件设置中离线安装，或在插件依赖中引用上述 URL。"
+            echo "- **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/$REPO/releases/download/$TAG/$TGZ`"
+            echo ""
+            echo "### 升级与回退"
+            echo ""
+            echo "- 首次检测到旧版原文文件会自动备份到 `<shadow>/backups/` 并迁移到 `spine.sqlite`，完成后恢复压缩。"
+            echo "- 如需退回官方版，先停止写入，再用包内 `node bin/export-sqlite-to-files.mjs <归档根> <新目录>` 导出后安装上游官方版。"
+            echo ""
+            echo "### SHA256"
+            echo ""
+            echo "```text"
+            cat "$TGZ.sha256"
+            echo "```"
+          } > release-notes.md
+
+      - name: 发布到 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "${{ steps.meta.outputs.tag }}" "${{ steps.pack.outputs.tgz }}" "${{ steps.pack.outputs.tgz }}.sha256" --title "Live Compact SQLite ${{ steps.meta.outputs.tag }}" --notes-file release-notes.md
