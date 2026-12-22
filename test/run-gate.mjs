@@ -28,7 +28,8 @@ for (const argv of jobs) {
     stdio: "pipe",
     encoding: "utf8",
     env: { ...process.env, SPINE_SQLITE: "0", DSH_HOME: home },
-    timeout: 120000,
+    // Some upstream multi-process suites (e.g. issue-27) exceed 120s on CI runners.
+    timeout: Number(process.env.SPINE_GATE_TIMEOUT_MS || 360000),
   });
   rmSync(home, { recursive: true, force: true });
   const ok = r.status === 0 && !r.error;

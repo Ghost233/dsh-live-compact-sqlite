@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { DatabaseSync } from "node:sqlite";
 import { existsSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -54,6 +53,8 @@ export function openSqliteStore(root, { create = true } = {}) {
   if (cached && !cached.closed) return cached.db;
   if (!create && !existsSync(sqliteDbPath(canonical))) return null;
   if (create) mkdirSync(canonical, { recursive: true, mode: 0o700 });
+  // Lazy-load node:sqlite so file-backend mode never initializes it (Node 22 prints an ExperimentalWarning to stderr).
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
   const db = new DatabaseSync(sqliteDbPath(canonical));
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA synchronous = FULL");
