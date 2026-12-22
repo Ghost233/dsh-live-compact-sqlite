@@ -58,8 +58,6 @@ def check(root, version):
         args.append(str(root / pack["filename"]))
     run(root, NPM, *args)
     if version.startswith("0.2."):
-        # 0.2.x source gates verify the upstream file backend (including direct node --test file-lock suites).
-        os.environ["SPINE_SQLITE"] = "0"
         # Keep the checkout, including docs and fixtures, intact for source gates.
         source = root / "source"
         shutil.copytree(REPO, source, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))

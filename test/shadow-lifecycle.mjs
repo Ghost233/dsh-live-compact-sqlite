@@ -458,7 +458,7 @@ test("cursor publication persists while another process holds the payload rotati
     });
     process.disconnect();`;
   const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
-    cwd: new URL("..", import.meta.url), env: { SPINE_SHADOW_DIR: h.root, SPINE_SQLITE: process.env.SPINE_SQLITE }, stdio: ["ignore", "ignore", "pipe", "ipc"],
+    cwd: new URL("..", import.meta.url), env: { SPINE_SHADOW_DIR: h.root }, stdio: ["ignore", "ignore", "pipe", "ipc"],
   });
   t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
   let stderr = "";
@@ -531,7 +531,7 @@ test("two Node processes publish parseable cursors without losing distinct sessi
       await ctx.fiber.dispose(); process.disconnect();
     });`;
   const children = keys.map((key) => spawn(process.execPath, ["--input-type=module", "-e", script, key], {
-    cwd: new URL("..", import.meta.url), env: { SPINE_SHADOW_DIR: h.root, SPINE_SQLITE: process.env.SPINE_SQLITE }, stdio: ["ignore", "ignore", "pipe", "ipc"],
+    cwd: new URL("..", import.meta.url), env: { SPINE_SHADOW_DIR: h.root }, stdio: ["ignore", "ignore", "pipe", "ipc"],
   }));
   t.after(() => { for (const child of children) if (child.exitCode === null) child.kill(); });
   const exits = children.map((child) => new Promise((resolve, reject) => {

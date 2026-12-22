@@ -768,7 +768,7 @@ check("p0-15 importing index never resolves shadow-search.js", () => {
 });
 
 check("p0-15 package version is semver", () => {
-  assert.match(packageJson.version, /^\d+\.\d+\.\d+(?:-sqlite\.\d+)?$/);
+  assert.match(packageJson.version, /^\d+\.\d+\.\d+$/);
 });
 
 check("p0-15 README drops obsolete backup limits", () => {
