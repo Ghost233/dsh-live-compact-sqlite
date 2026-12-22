@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { setup, persist } from "./helpers/hybrid.mjs";
+import { setup, persist, outerCall } from "./helpers/hybrid.mjs";
 
 test("104: multiple local cuts reopen through strict V4, read and write", async (t) => {
   const x = await setup(t);
@@ -132,16 +132,18 @@ test("104: stage fold uses adjacent prune/replace and survives fresh V4 reopen",
   const request = x.notice({ contextWindow: 40000 });
   assert.match(request.messages.at(-1).content[0].text, /live_compact_notice/);
   const { matches } = await x.context({ action: "find", queries: ["healthy response"] });
+  const outer = outerCall(x);
   const n = x.session.seq;
   await x.context({
     action: "fold",
     changes: [{ start_id: matches[0].id, end_id: matches.at(-1).id, text: "Earlier work complete." }],
-  });
+  }, outer.exec);
   const [price, card, ...rest] = x.session.snapshotEvents().slice(n);
   assert.equal(rest.length, 0);
   assert.equal(price.type, "compaction/prune");
   assert.equal(card.type, "user/message");
   assert.deepEqual(card.sourceEventSeqs, [price.seq, ...price.data.shadowedSeqs]);
+  outer.finish();
   x.end();
   await (await persist(x)).reopen();
 });
@@ -237,9 +239,11 @@ test("104: ingress, local checkpoint, stage fold, nested merge and both official
   x.notice({ contextWindow: 20000 });
   const { matches } = await x.context({ action: "find", queries: ["healthy response"] });
   assert.equal(matches[3].id, "x" + String(cards[0].seq).padStart(6, "0"));
+  const first = outerCall(x);
   const folded = await x.context({ action: "fold", changes: [
     { start_id: matches[0].id, end_id: matches[2].id, text: "First investigation complete" },
-  ] });
+  ] }, first.exec);
+  first.finish();
   x.round("trigger", "resume work");
   x.notice({ contextWindow: 1500 });
   const pair = await x.context({ action: "find", queries: ["First investigation complete", "Spine extract"] });
@@ -247,9 +251,11 @@ test("104: ingress, local checkpoint, stage fold, nested merge and both official
   const [a, b] = pair.matches;
   assert.deepEqual([a, b].map((m) => x.session.eventAt(Number(m.id.slice(1))).data.source.kind),
     ["spine-fold", "spine-checkpoint"]);
+  const second = outerCall(x);
   const merged = await x.context({ action: "replace", changes: [
     { start_id: a.id, end_id: b.id, text: "Merged investigation and checkpoint" },
-  ] });
+  ] }, second.exec);
+  second.finish();
   x.end();
   await pressure(x, "official");
   const lifecycle = { compactionId: "failed-summary", turn: null };

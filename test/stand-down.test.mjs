@@ -19,20 +19,24 @@ function runtimeContext(runtimes = []) {
   return { ctx, warnings };
 }
 
-test("active compressor detection only counts bili-native/billion-context loading or active fibers", () => {
+test("active compressor detection only counts supported loading or active fibers, including Weave", () => {
   const runtimes = new Map([
     ["gate", { name: "bili-compaction-gate", fibers: [{ state: 2 }] }],
     ["context", { name: "dsh-context", fibers: [{ state: 2 }] }],
     ["failed", { name: "bili-native", fibers: [{ state: 3 }] }],
     ["loading", { name: "billion-context", fibers: [{ state: 1 }] }],
     ["active", { name: "bili-native", fibers: [{ state: 2 }] }],
+    ["weave-failed", { name: "dsh-compaction-weave", fibers: [{ state: 3 }] }],
+    ["weave-loading", { name: "dsh-compaction-weave", fibers: [{ state: 1 }] }],
+    ["weave-active", { name: "dsh-compaction-weave", fibers: [{ state: 2 }] }],
   ]);
   const { ctx } = runtimeContext(runtimes);
-  assert.deepEqual(activeCompactionPeers(ctx), ["billion-context", "bili-native"]);
+  assert.deepEqual(activeCompactionPeers(ctx), ["billion-context", "bili-native", "dsh-compaction-weave"]);
 });
 
-test("preset gate leaves the stock engine untouched while a peer is active", () => {
-  const runtimes = new Map([["peer", { name: "bili-native", fibers: [{ state: 2 }] }]]);
+for (const name of ["bili-native", "billion-context", "dsh-compaction-weave"]) {
+test("preset gate leaves the stock engine untouched while " + name + " is active", () => {
+  const runtimes = new Map([["peer", { name, fibers: [{ state: 2 }] }]]);
   const listeners = [];
   const { ctx, warnings } = runtimeContext(runtimes);
   ctx.fiber = {};
@@ -43,10 +47,10 @@ test("preset gate leaves the stock engine untouched while a peer is active", () 
   const rewritten = listeners[0]({ entry: { options: { id: "standard" } } }, () => original);
   assert.equal(rewritten, original);
   assert.equal(warnings.length, 1);
-  assert.match(warnings[0], /bili-native/);
+  assert.ok(warnings[0].includes(name));
 });
 
-test("live engine performs one large local cut alone and becomes a no-op with an active peer", async (t) => {
+test("live engine becomes a no-op with active " + name, async (t) => {
   const root = new Context();
   const shadowDir = mkdtempSync(join(tmpdir(), "spine-stand-down-"));
   const previousShadow = process.env.SPINE_SHADOW_DIR;
@@ -77,7 +81,7 @@ test("live engine performs one large local cut alone and becomes a no-op with an
   await engine.finishTurn(agent);
   assert.ok(session.snapshotEvents().length >= before);
 
-  const peer = root.plugin({ name: "bili-native", apply() {} });
+  const peer = root.plugin({ name, apply() {} });
   await peer.await();
   const frozen = JSON.stringify(session.snapshotEvents());
   await engine.finishTurn(agent);
@@ -85,6 +89,7 @@ test("live engine performs one large local cut alone and becomes a no-op with an
   assert.equal(await engine.compactIfNeeded(agent, "pressure", new AbortController().signal), null);
   assert.equal(await engine.compactNow(agent, new AbortController().signal), null);
 });
+}
 
 test("SPINE_STAND_DOWN forces the same gate", () => {
   const previous = process.env.SPINE_STAND_DOWN;

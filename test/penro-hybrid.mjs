@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createUserMessage, isAgentLoopRequest } from "@deepseek-ai/dsh-llm";
 import { fidelityContract, POLICY_PRIORS } from "../penro-policy.js";
 import { isCheckpoint } from "../index.js";
-import { setup, persist } from "./helpers/hybrid.mjs";
+import { setup, persist, outerCall } from "./helpers/hybrid.mjs";
 import { sessionDir, shadowDirectory } from "../shadow.js";
 
 const block = (text) => ({ type: "text", text });
@@ -304,11 +304,13 @@ test("hybrid: single group fold, checkpoint floor and separate lifecycle account
   assert.match(text, /Low headroom .*Fold now/);
   assert.ok(!text.includes(id + ".." + id));
   const args = { action: "fold", changes: [{ start_id: id, text: "Single stage complete." }] };
+  const outer = outerCall(x);
   const n = x.session.seq;
-  const result = await x.context(args);
+  const activeTokens = x.meter.measure(x.session).totalTokens - before;
+  const result = await x.context(args, { callId: outer.exec.callId });
   assert.equal(c.lastOutputTokens, undefined);
   assert.equal(c.policy.est.ewmaCompactOut, 1150);
-  assert.equal(c.latest, x.meter.measure(x.session).totalTokens + 9000);
+  assert.equal(c.latest, x.meter.measure(x.session).totalTokens + 9000 - activeTokens);
   assert.equal(c.policy.est.prevLatest, c.latest);
   assert.equal(c.latestSurfaceGen, x.session.surface.contentGeneration);
   assert.equal(c.grant, null);
@@ -317,7 +319,10 @@ test("hybrid: single group fold, checkpoint floor and separate lifecycle account
   const card = x.session.eventAt(n + 1);
   assert.equal(result.folded[0], "fold:" + card.data.source.foldId);
   assert.ok(isCheckpoint(x.session, card.seq));
-  await assert.rejects(x.context(args), /No current fold notice/);
+  outer.finish();
+  const retry = outerCall(x);
+  await assert.rejects(x.context(args, retry.exec), /No current fold notice/);
+  retry.finish();
   await assert.rejects(
     x.engine.commitSelectedSpan(
       x.agent,
@@ -375,15 +380,18 @@ for (const mode of ["hybrid", "pure"]) test(`${mode}: branded transient notice, 
   const { matches } = await x.context({ action: "find", queries: ["alpha marker"] });
   assert.equal(matches.length, 12);
   const change = (a, b, text) => ({ start_id: matches[a].id, end_id: matches[b].id, text });
-  const fold = (changes) => x.context({ action: "fold", changes });
+  const outer = outerCall(x);
+  const fold = (changes) => x.context({ action: "fold", changes }, outer.exec);
+  const pendingSeq = x.session.seq;
   await assert.rejects(fold([change(4, 1, "backwards")]));
   await assert.rejects(fold([change(0, 5, "first"), change(5, 8, "overlap")]));
   await assert.rejects(fold([change(0, 2, "first"), change(4, 8, "gap")]), /non-contiguous fold boundary/);
-  assert.equal(x.session.seq, seq);
+  assert.equal(x.session.seq, pendingSeq);
   const c = x.controller();
   observeUsage(x, { outputTokens: 2800 });
   const before = x.meter.measure(x.session).totalTokens;
   const result = await fold([change(0, 5, "first milestone"), change(6, 11, "second milestone with evidence and follow-up")]);
+  outer.finish();
   assert.ok(x.meter.measure(x.session).totalTokens < before);
   assert.equal(result.folded.length, 2);
   const aTokens = c.estimate("first milestone"), bTokens = c.estimate("second milestone with evidence and follow-up");
@@ -402,10 +410,12 @@ for (const mode of ["hybrid", "pure"]) test(`${mode}: branded transient notice, 
   const [a, b] = summaries.matches;
   assert.ok(a.id.startsWith("x") && b.id.startsWith("x"));
   const originalCatalog = await x.context({ action: "read", target: result.folded[0] + ":catalog" });
+  const replacement = outerCall(x);
   const nested = await x.context({
     action: "replace",
     changes: [{ start_id: a.id, end_id: b.id, text: "Combined milestones" }],
-  });
+  }, replacement.exec);
+  replacement.finish();
   const catalog = await x.context({ action: "read", target: nested.folded[0] + ":catalog" });
   assert.ok(catalog.lines.some((row) => row.text.includes(result.folded[0])));
   assert.ok(catalog.lines.some((row) => row.text === originalCatalog.lines[0].text));
@@ -458,19 +468,157 @@ test("hybrid: archive failure, active todo and sibling calls cannot change a sur
   const { matches } = await x.context({ action: "find", queries: ["marker", "unfinished"] });
   assert.ok(matches.length && matches.every((m) => !m.cue.includes("unfinished")));
   const change = { start_id: matches[0].id, end_id: matches.at(-1).id, text: "Complete." };
+  const outer = outerCall(x);
   const before = [...x.session.surface.nodes];
   const args = { action: "fold", changes: [change] };
-  await assert.rejects(x.context(args, { parent: {} }), /alone/);
+  await assert.rejects(x.context(args, { ...outer.exec, parent: {}, rootCallId: "unmatched" }), /alone/);
   const root = shadowDirectory();
   const bad = join(x.root, "plain");
   fs.writeFileSync(bad, "file");
   process.env.SPINE_SHADOW_DIR = bad;
   try {
-    await assert.rejects(x.context(args));
+    await assert.rejects(x.context(args, outer.exec));
   } finally {
     process.env.SPINE_SHADOW_DIR = root;
   }
   assert.deepEqual(x.session.surface.nodes, before);
+  outer.finish();
+});
+
+async function foldFixture(t) {
+  const x = await setup(t);
+  x.begin();
+  x.round("ptc-source", "PTC evidence\n".repeat(8000));
+  x.end();
+  x.begin("next phase");
+  x.notice({ contextWindow: 12000 });
+  const c = x.controller();
+  assert.ok(c.grant);
+  const [id] = c.grant.spans.keys();
+  return { x, c, changes: [{ start_id: id, text: "Completed stage and evidence." }] };
+}
+
+function ptcEvent(x, type, outerId, subCallId, name = "live_compact_context") {
+  return x.append(type, { rootCallId: outerId, parentCallId: outerId, subCallId, name, arguments: {},
+    ...(type === "tool/ptc-dispatch" && { isError: false, content: [block("done")] }),
+  });
+}
+
+function guardReason(x, extra) {
+  const exec = { agent: x.agent, name: "bash", arguments: {}, signal: x.signal, ...extra };
+  return typeof x.tools.guardReason === "function" ? x.tools.guardReason(exec)
+    : x.tools.checkGuards(exec)?.reason;
+}
+
+for (const action of ["fold", "replace"]) {
+  test(`hybrid PTC: solo ${action} retains its outer call and seals every later context action`, async (t) => {
+    const { x, c, changes } = await foldFixture(t);
+    const outer = outerCall(x, { name: "run_code" });
+    const exec = { parent: {}, rootCallId: outer.exec.callId, callId: outer.exec.callId + ":ptc:1" };
+    ptcEvent(x, "tool/ptc-dispatch-start", exec.rootCallId, exec.callId);
+    const result = await x.context({ action, changes }, exec);
+    assert.equal(result.folded.length, 1);
+    assert.ok(x.session.surface.nodes.includes(outer.event.seq), "pending outer assistant remains on the surface");
+    const nodes = [...x.session.surface.nodes], seq = x.session.seq;
+    const metrics = [x.engine.stateFor(x.agent).stageFoldCount, x.engine.stateFor(x.agent).recallCount,
+      x.engine.stateFor(x.agent).ingressOffloadCount, c.policy.est.archiveMisses, c.pending.size];
+    for (const suffix of ["", ":next"]) for (const action of ["read", "find", "fold", "replace"]) {
+      await assert.rejects(x.context({ action, target: result.folded[0], queries: ["PTC"], changes },
+        { ...exec, callId: exec.callId + suffix }), /Fold must be called alone/);
+    }
+    const sibling = { parent: {}, rootCallId: exec.rootCallId, callId: exec.rootCallId + ":ptc:2" };
+    assert.equal(guardReason(x, sibling), "Fold must be called alone");
+    assert.equal(guardReason(x, { callId: "unrelated", rootCallId: "unrelated" }), undefined);
+    assert.equal((await ingress(x, sibling.callId, huge, "bash", { exec: sibling })).content, undefined);
+    assert.deepEqual(x.session.surface.nodes, nodes);
+    assert.equal(x.session.seq, seq);
+    assert.deepEqual([x.engine.stateFor(x.agent).stageFoldCount, x.engine.stateFor(x.agent).recallCount,
+      x.engine.stateFor(x.agent).ingressOffloadCount, c.policy.est.archiveMisses, c.pending.size], metrics);
+    ptcEvent(x, "tool/ptc-dispatch", exec.rootCallId, exec.callId);
+    outer.finish();
+    if (x.engine.answeredRoute != null) await (await persist(x)).reopen();
+  });
+
+  test(`hybrid PTC: ${action} rejects stale, multiple, and prior sibling calls without a replacement`, async (t) => {
+    for (const scenario of ["missing", "stale", "multi", "unfinished-multi", "non-ptc-parent", "same-id-parent", "sibling-start", "sibling-result"]) {
+      await t.test(scenario, async (t) => {
+        const { x, c, changes } = await foldFixture(t);
+        let unfinished;
+        if (scenario === "unfinished-multi") unfinished = outerCall(x, { name: "bash",
+          siblings: [{ id: "unfinished-sibling", name: "read", arguments: "{}" }],
+        });
+        let outer;
+        if (unfinished) {
+          const id = "pending-compact";
+          const data = unfinished.event.data;
+          const event = x.append("assistant/message", { ...data, message: { ...data.message,
+            content: [{ type: "tool-call", id, name: "run_code", arguments: "{}" }],
+          } }, { surfaceOp: "append" });
+          outer = { event, exec: { callId: id, rootCallId: id } };
+        } else if (scenario !== "missing") outer = outerCall(x, { name: scenario === "non-ptc-parent" ? "live_compact_context" : "run_code",
+          ...(scenario === "multi" && { siblings: [{ id: "parallel-outer", name: "run_code", arguments: "{}" }] }),
+        });
+        const rootCallId = scenario === "stale" ? "older-root" : outer?.exec.callId ?? "absent-root";
+        const exec = { parent: {}, rootCallId, callId: scenario === "same-id-parent" ? rootCallId : rootCallId + ":ptc:1" };
+        if (scenario.startsWith("sibling-")) ptcEvent(x,
+          scenario === "sibling-start" ? "tool/ptc-dispatch-start" : "tool/ptc-dispatch",
+          rootCallId, rootCallId + ":ptc:0", "bash");
+        const nodes = [...x.session.surface.nodes], seq = x.session.seq;
+        await assert.rejects(x.context({ action, changes }, exec), /Fold must be called alone/);
+        assert.deepEqual(x.session.surface.nodes, nodes);
+        assert.equal(x.session.seq, seq);
+        assert.ok(!c.sealed(exec));
+        assert.equal(x.session.snapshotEvents().some((e) => e.data.source?.kind === "spine-fold"), false);
+        outer?.finish?.();
+        unfinished?.finish();
+      });
+    }
+  });
+}
+
+test("hybrid PTC: seal is installed before append callbacks and remains while durable flush is pending", async (t) => {
+  const { x, c, changes } = await foldFixture(t);
+  const outer = outerCall(x, { name: "run_code" });
+  const exec = { parent: {}, rootCallId: outer.exec.callId, callId: outer.exec.callId + ":ptc:1" };
+  ptcEvent(x, "tool/ptc-dispatch-start", exec.rootCallId, exec.callId);
+  const sibling = { ...exec, callId: exec.rootCallId + ":ptc:2" };
+  let release, atAppend;
+  x.ctx.sessions.flush = () => new Promise((resolve) => { release = resolve; });
+  const append = x.session.append.bind(x.session);
+  x.session.append = (type, ...rest) => {
+    if (type === "compaction/prune") atAppend = guardReason(x, sibling);
+    return append(type, ...rest);
+  };
+  const fold = x.context({ action: "fold", changes }, exec);
+  assert.equal(atAppend, "Fold must be called alone");
+  assert.equal(typeof release, "function");
+  assert.equal(c.busy, true);
+  assert.equal(guardReason(x, sibling), "Fold must be called alone");
+  await assert.rejects(x.context({ action: "find", queries: ["PTC"] }, sibling), /Fold must be called alone/);
+  release();
+  await fold;
+  assert.equal(c.busy, false);
+  ptcEvent(x, "tool/ptc-dispatch", exec.rootCallId, exec.callId);
+  outer.finish();
+});
+
+test("hybrid PTC: notices use the exact transport guidance only for a sole run_code surface", async (t) => {
+  const { x, c } = await foldFixture(t);
+  const native = "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.";
+  const ptc = "Call run_code alone with only await tools.live_compact_context({action:'fold',changes:[{start_id,end_id,text}]}). Use tools.live_compact_context({action:'find',queries:[...]}) to inspect groups.";
+  const service = x.engine.hostService.bind(x.engine);
+  for (const api of ["getAll", "wireSchemas"]) for (const names of [["run_code"], ["run_code", "read"], ["read"]]) {
+    const tools = {
+      get(name, agent) { assert.equal(agent, x.agent); return names.includes(name) ? { name } : undefined; },
+      [api](agent) { assert.equal(agent, x.agent); const entries = names.map((name) => ({ name }));
+        return api === "wireSchemas" ? { schemas: entries } : entries; },
+    };
+    x.engine.hostService = (name) => name === "tools" ? tools : service(name);
+    c.invalidateGrant();
+    const text = x.notice({ contextWindow: 12000 }).messages.at(-1).content[0].text;
+    assert.ok(text.includes(names.length === 1 && names[0] === "run_code" ? ptc : native));
+    assert.equal(text.includes(ptc), names.length === 1 && names[0] === "run_code");
+  }
 });
 
 test("hybrid: exact long-line pagination, SHA tampering and bounded stats", async (t) => {
@@ -718,6 +866,7 @@ test("hybrid: a failed post-fold measurement cannot bypass durable flush", async
   const c = x.controller();
   const [id] = c.grant.spans.keys();
   observeUsage(x, { inputTokens: 42000 });
+  const outer = outerCall(x);
   const generation = x.session.surface.contentGeneration;
   const measure = x.meter.measure.bind(x.meter);
   let flushed = 0;
@@ -726,7 +875,8 @@ test("hybrid: a failed post-fold measurement cannot bypass durable flush", async
     if (session.surface.contentGeneration !== generation) throw Error("unavailable meter");
     return measure(session);
   };
-  await x.context({ action: "fold", changes: [{ start_id: id, text: "completed stage" }] });
+  await x.context({ action: "fold", changes: [{ start_id: id, text: "completed stage" }] }, outer.exec);
+  outer.finish();
   assert.equal(flushed, 1);
   assert.equal(c.grant, null);
   assert.equal(c.latestFromUsage, false);

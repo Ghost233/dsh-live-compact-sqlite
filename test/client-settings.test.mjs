@@ -24,6 +24,7 @@ class ContractModel {
     this.names = new Set(specs.map((spec) => spec.field));
     this.drafts = new Map();
     this.listeners = new Set();
+    this.baseline = undefined;
     this.saving = false;
     this.failed = false;
     this.unsubscribe = scope.subscribe(() => this.publish());
@@ -36,57 +37,86 @@ class ContractModel {
   }
   shell() {
     const snapshot = this.scope.getSnapshot();
+    const plan = this.plan();
     return { available: snapshot.status === "ready", writable: snapshot.writable,
-      dirty: this.drafts.size > 0, invalid: false, saving: this.saving, failed: this.failed };
+      dirty: plan.length > 0, invalid: plan.some(item => item.op === undefined),
+      saving: this.saving, failed: this.failed };
   }
   field(name) {
     assert.equal(this.names.has(name), true, `unknown field: ${String(name)}`);
-    return { text: this.drafts.get(name) ?? String(this.scope.getSnapshot().value[name]),
-      overridden: this.drafts.has(name), invalid: this.drafts.has(name) && ["forceCurrentModel", "localCut"].includes(name) &&
-        !this.specs.get(name).parse(this.drafts.get(name)) };
+    const spec = this.specs.get(name);
+    const draft = this.drafts.get(name);
+    const snapshot = this.scope.getSnapshot();
+    if (draft === undefined) return { text: spec.format(snapshot.value?.[name]),
+      overridden: Object.hasOwn(snapshot.user ?? {}, name), invalid: false };
+    const parsed = draft.clear ? { kind: "clear" } : spec.parse(draft.text);
+    return { text: draft.text, overridden: parsed?.kind === "set", invalid: parsed === undefined };
+  }
+  stage(name, text, clear = false) {
+    assert.equal(typeof name, "string", "edit expects a field name, not field state");
+    this.field(name);
+    this.baseline ??= this.scope.getSnapshot();
+    this.drafts.set(name, { text, clear });
+    this.failed = false;
+    this.publish();
   }
   actions() {
     return {
-      edit: (name, text) => {
-        assert.equal(typeof name, "string", "edit expects a field name, not field state");
-        this.field(name);
-        this.drafts.set(name, text);
-        this.publish();
+      edit: (name, text) => { this.stage(name, text); },
+      resetField: (name) => {
+        this.stage(name, this.specs.get(name).format(this.scope.getSnapshot().base?.[name]), true);
       },
-      resetField: (name) => { this.drafts.set(name, ""); this.publish(); },
-      discard: () => { this.drafts.clear(); this.publish(); },
+      discard: () => {
+        this.drafts.clear(); this.baseline = undefined; this.failed = false; this.publish();
+      },
       save: () => { void this.save(); },
     };
   }
-  async save() {
-    if (!this.scope.getSnapshot().writable) return;
-    this.saving = true; this.publish();
-    const ops = [...this.drafts].map(([name, text]) => {
-      if (text === "") return { op: "unset", path: [name] };
-      if (["forceCurrentModel", "localCut"].includes(name)) {
-        const parsed = this.specs.get(name).parse(text);
-        return { op: "set", path: [name], value: parsed.value };
+  plan() {
+    const snapshot = this.scope.getSnapshot();
+    const plan = [];
+    for (const [name, draft] of this.drafts) {
+      if (draft.clear) {
+        if (Object.hasOwn(snapshot.user ?? {}, name)) plan.push({ op: { op: "unset", path: [name] } });
+        continue;
       }
-      if (name !== "takeoverPresets") return { op: "set", path: [name], value: Number(text) };
-      if (text === "true" || text === "false") return { op: "set", path: [name], value: text === "true" };
-      try {
-        const parsed = JSON.parse(text);
-        if (Array.isArray(parsed) && parsed.every((id) => typeof id === "string" && id.length > 0)) {
-          return { op: "set", path: [name], value: parsed };
-        }
-      } catch {}
-      return { op: "set", path: [name], value: text };
-    });
-    const accepted = await this.scope.mutate(ops, this.scope.getSnapshot().revision);
-    this.failed = !accepted;
-    if (accepted) this.drafts.clear();
-    this.saving = false; this.publish();
+      const spec = this.specs.get(name);
+      if (draft.text === spec.format(snapshot.value?.[name])) continue;
+      const parsed = spec.parse(draft.text);
+      if (parsed === undefined) plan.push({});
+      else if (parsed.kind === "clear") plan.push({ op: { op: "unset", path: [name] } });
+      else plan.push({ op: { op: "set", path: [name], value: parsed.value } });
+    }
+    return plan;
+  }
+  async save() {
+    const plan = this.plan();
+    if (!plan.length || this.saving || !this.scope.getSnapshot().writable || plan.some(item => item.op === undefined)) return;
+    this.saving = true; this.failed = false; this.publish();
+    try {
+      const accepted = await this.scope.mutate(plan.map(item => item.op), this.baseline?.revision);
+      this.failed = !accepted;
+      if (accepted) { this.drafts.clear(); this.baseline = undefined; }
+    } catch {
+      this.failed = true;
+    } finally {
+      this.saving = false; this.publish();
+    }
   }
   dispose() { this.unsubscribe(); this.listeners.clear(); }
 }
 
 let SettingsFormModel = ContractModel;
-let settingsNumberField = (field) => ({ field });
+let settingsNumberField = (field) => ({
+  field,
+  format: (value) => typeof value === "number" ? String(value) : "",
+  parse: (text) => {
+    const trimmed = text.trim();
+    if (!trimmed) return { kind: "clear" };
+    const value = Number(trimmed);
+    if (Number.isFinite(value)) return { kind: "set", value };
+  },
+});
 if (upstream) {
   const compiled = stripTypeScriptTypes(readFileSync(upstream, "utf8"), { mode: "transform" })
     .replace(/^import .*$/m, "").replace(/^export /gm, "");
@@ -96,12 +126,13 @@ if (upstream) {
   settingsNumberField = context.numberField;
 }
 
-function harness({ writable = true, accept = true } = {}) {
-  let snapshot = { status: "ready", writable, revision: 7, base: {}, user: {},
-    value: { takeoverPresets: true, forceCurrentModel: false, localCut: true, minTokens: 20000, pointerTokens: 40000, keepRounds: 3,
-      chunkMin: 1000, chunkMax: 32000, keepRoundTokens: 32000, bigGate: 650000,
-      cooldownMs: 0, thresholdRatio: 0.8, headroomTokens: 65536, retainTokens: 8192, compactionRetries: 0 } };
-  const defaults = { ...snapshot.value };
+function harness({ writable = true, accept = true, defaults: defaultOverrides = {}, base = {}, user = {} } = {}) {
+  // Hybrid fields have no schema default: a fresh Host snapshot leaves them undefined.
+  const defaults = { takeoverPresets: true, forceCurrentModel: false, minTokens: 20000, pointerTokens: 40000, keepRounds: 3,
+    chunkMin: 1000, chunkMax: 32000, keepRoundTokens: 32000, bigGate: 650000,
+    cooldownMs: 0, thresholdRatio: 0.8, headroomTokens: 65536, retainTokens: 8192, compactionRetries: 0,
+    ...defaultOverrides };
+  let snapshot = { status: "ready", writable, revision: 7, base, user, value: { ...defaults, ...base, ...user } };
   const listeners = new Set();
   const writes = [];
   const scope = {
@@ -115,7 +146,7 @@ function harness({ writable = true, accept = true } = {}) {
         if (op.op === "unset") delete user[op.path[0]];
         else user[op.path[0]] = op.value;
       }
-      snapshot = { ...snapshot, user, value: { ...defaults, ...user }, revision: revision + 1 };
+      snapshot = { ...snapshot, user, value: { ...defaults, ...snapshot.base, ...user }, revision: revision + 1 };
       for (const listener of listeners) listener();
       return true;
     },
@@ -173,6 +204,7 @@ function harness({ writable = true, accept = true } = {}) {
       if (!store.getSnapshot().saving) { unsubscribe(); resolve(); }
     });
     render().props.onSave();
+    if (!store.getSnapshot().saving) { unsubscribe(); resolve(); }
   });
   return { entry, render, fields, face, writes, save, snapshot: () => snapshot,
     dispose: () => { for (const dispose of effects.reverse()) dispose(); }, listeners };
@@ -188,6 +220,43 @@ test("native slot exposes takeover, common and advanced fields", () => {
   assert.equal(ui.fields()[0].text, "true");
   assert.equal(ui.fields()[0].disabled, false);
   assert.equal(typeof ui.render("summary"), "string");
+  ui.dispose();
+});
+
+const HYBRID_FIELDS = ["localCut", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism"];
+
+test("unconfigured hybrid fields stay empty without overrides or validation errors", async () => {
+  const ui = harness();
+  for (const name of HYBRID_FIELDS) {
+    const field = ui.fields().find(entry => entry.id === `live-compact-${name}`);
+    assert.equal(ui.snapshot().value[name], undefined, name);
+    assert.equal(field.text, "", name);
+    assert.equal(field.overridden, false, name);
+    assert.equal(field.invalid, false, name);
+    assert.equal(field.numeric, name === "ingressMinTokens", name);
+  }
+  for (const name of ["localCut", "ingressOffload", "stageFold"]) {
+    assert.equal(ui.fields().find(entry => entry.id === `live-compact-${name}`).hint, "留空默认 true；可填 true / false");
+  }
+  assert.equal(ui.fields().find(entry => entry.id === "live-compact-foldConservatism").hint,
+    "留空默认 auto；可填 auto / light / standard 或正数倍率");
+  assert.equal(ui.render().props.state.dirty, false);
+  assert.equal(ui.render().props.state.invalid, false);
+  await ui.save();
+  assert.deepEqual(ui.writes, [], "opening or saving an untouched form must not create overrides");
+  ui.dispose();
+});
+
+test("missing takeover and forceCurrentModel values render empty rather than invented values", async () => {
+  const ui = harness({ defaults: { takeoverPresets: undefined, forceCurrentModel: undefined } });
+  for (const name of ["takeoverPresets", "forceCurrentModel"]) {
+    const field = ui.fields().find(entry => entry.id === `live-compact-${name}`);
+    assert.equal(field.text, "", name);
+    assert.equal(field.overridden, false, name);
+    assert.equal(field.invalid, false, name);
+  }
+  await ui.save();
+  assert.deepEqual(ui.writes, []);
   ui.dispose();
 });
 
@@ -300,19 +369,152 @@ test("localCut scenario guidance follows its field in both locales", () => {
   ui.dispose();
 });
 
-test("first common setting stores a boolean localCut override and resets it", async () => {
+for (const name of ["localCut", "ingressOffload", "stageFold", "forceCurrentModel"]) {
+  test(`${name} validates boolean edits, saves both values, and resets to an unset`, async () => {
+    const ui = harness({ defaults: { forceCurrentModel: undefined } });
+    const field = () => ui.fields().find(entry => entry.id === `live-compact-${name}`);
+    assert.equal(field().text, "");
+    assert.equal(field().overridden, false);
+    assert.equal(field().invalid, false);
+    assert.equal(field().numeric, false);
+    field().onEdit("maybe");
+    assert.equal(field().invalid, true);
+    assert.equal(field().overridden, false);
+    assert.equal(ui.render().props.state.invalid, true);
+    await ui.save();
+    assert.deepEqual(ui.writes, [], "invalid drafts must block mutation");
+    assert.equal(field().text, "maybe");
+    for (const value of [true, false]) {
+      field().onEdit(String(value));
+      assert.equal(field().invalid, false);
+      assert.equal(field().overridden, true);
+      await ui.save();
+      assert.deepEqual(ui.writes.at(-1).ops, [{ op: "set", path: [name], value }]);
+      assert.equal(ui.snapshot().value[name], value);
+      assert.equal(field().text, String(value));
+      assert.equal(field().overridden, true);
+    }
+    field().onReset();
+    assert.equal(field().text, "");
+    assert.equal(field().overridden, false);
+    assert.equal(field().invalid, false);
+    await ui.save();
+    assert.deepEqual(ui.writes.at(-1).ops, [{ op: "unset", path: [name] }]);
+    assert.equal(Object.hasOwn(ui.snapshot().user, name), false);
+    assert.equal(ui.snapshot().value[name], undefined);
+    assert.equal(field().text, "");
+    assert.equal(field().overridden, false);
+    assert.equal(ui.render().props.state.dirty, false);
+    ui.dispose();
+  });
+}
+
+test("foldConservatism validates modes and positive multipliers, saves typed values, and resets", async () => {
   const ui = harness();
-  const field = () => ui.fields()[1];
-  assert.equal(field().id, "live-compact-localCut");
-  assert.equal(field().numeric, false);
-  assert.equal(field().text, "true");
-  field().onEdit("maybe");
-  assert.equal(field().invalid, true);
-  field().onEdit("false");
-  await ui.save();
-  assert.equal(ui.snapshot().value.localCut, false);
+  const field = () => ui.fields().find(entry => entry.id === "live-compact-foldConservatism");
+  assert.equal(field().text, "");
+  for (const text of ["unknown", "0", "-1", "Infinity", "NaN", "true"]) {
+    field().onEdit(text);
+    assert.equal(field().invalid, true, text);
+    assert.equal(ui.render().props.state.invalid, true, text);
+    await ui.save();
+    assert.deepEqual(ui.writes, [], text);
+  }
+  for (const value of ["auto", "light", "standard", 0.75, 2]) {
+    field().onEdit(String(value));
+    assert.equal(field().invalid, false);
+    assert.equal(field().overridden, true);
+    await ui.save();
+    assert.deepEqual(ui.writes.at(-1).ops, [{ op: "set", path: ["foldConservatism"], value }]);
+    assert.equal(ui.snapshot().value.foldConservatism, value);
+    assert.equal(field().text, String(value));
+    assert.equal(field().overridden, true);
+  }
   field().onReset();
+  assert.equal(field().text, "");
+  assert.equal(field().overridden, false);
+  assert.equal(field().invalid, false);
   await ui.save();
-  assert.equal(ui.snapshot().value.localCut, true);
+  assert.deepEqual(ui.writes.at(-1).ops, [{ op: "unset", path: ["foldConservatism"] }]);
+  assert.equal(ui.snapshot().value.foldConservatism, undefined);
+  assert.equal(field().text, "");
+  ui.dispose();
+});
+
+test("ingressMinTokens validates numeric drafts, saves zero and positive values, and resets", async () => {
+  const ui = harness();
+  const field = () => ui.fields().find(entry => entry.id === "live-compact-ingressMinTokens");
+  assert.equal(field().text, "");
+  assert.equal(field().numeric, true);
+  for (const text of ["other", "Infinity"]) {
+    field().onEdit(text);
+    assert.equal(field().invalid, true, text);
+    assert.equal(ui.render().props.state.invalid, true, text);
+    await ui.save();
+    assert.deepEqual(ui.writes, [], text);
+  }
+  for (const value of [0, 1536]) {
+    field().onEdit(String(value));
+    assert.equal(field().invalid, false);
+    assert.equal(field().overridden, true);
+    await ui.save();
+    assert.deepEqual(ui.writes.at(-1).ops, [{ op: "set", path: ["ingressMinTokens"], value }]);
+    assert.equal(ui.snapshot().value.ingressMinTokens, value);
+    assert.equal(field().text, String(value));
+    assert.equal(field().overridden, true);
+  }
+  field().onReset();
+  assert.equal(field().text, "");
+  assert.equal(field().overridden, false);
+  assert.equal(field().invalid, false);
+  await ui.save();
+  assert.deepEqual(ui.writes.at(-1).ops, [{ op: "unset", path: ["ingressMinTokens"] }]);
+  assert.equal(ui.snapshot().value.ingressMinTokens, undefined);
+  assert.equal(field().text, "");
+  ui.dispose();
+});
+
+test("empty edits clear every hybrid override without converting blanks into values", async () => {
+  const user = { localCut: false, ingressOffload: false, ingressMinTokens: 0,
+    stageFold: false, foldConservatism: "auto", forceCurrentModel: true };
+  const ui = harness({ defaults: { forceCurrentModel: undefined }, user });
+  for (const name of Object.keys(user)) {
+    const field = () => ui.fields().find(entry => entry.id === `live-compact-${name}`);
+    assert.equal(field().overridden, true, name);
+    field().onEdit("");
+    assert.equal(field().text, "", name);
+    assert.equal(field().overridden, false, name);
+    assert.equal(field().invalid, false, name);
+  }
+  await ui.save();
+  assert.deepEqual(ui.writes[0], { revision: 7,
+    ops: Object.keys(user).map(name => ({ op: "unset", path: [name] })) });
+  for (const name of Object.keys(user)) {
+    assert.equal(ui.snapshot().value[name], undefined, name);
+    assert.equal(ui.fields().find(entry => entry.id === `live-compact-${name}`).text, "", name);
+  }
+  ui.dispose();
+});
+
+test("reset re-inherits composition values without retaining user overrides", async () => {
+  const base = { localCut: true, ingressOffload: false, ingressMinTokens: 512,
+    stageFold: true, foldConservatism: 2 };
+  const user = { localCut: false, ingressOffload: true, ingressMinTokens: 1024,
+    stageFold: false, foldConservatism: "light" };
+  const ui = harness({ base, user });
+  for (const name of HYBRID_FIELDS) {
+    const field = () => ui.fields().find(entry => entry.id === `live-compact-${name}`);
+    assert.equal(field().text, String(user[name]), name);
+    field().onReset();
+    assert.equal(field().text, String(base[name]), name);
+    assert.equal(field().overridden, false, name);
+    assert.equal(field().invalid, false, name);
+  }
+  await ui.save();
+  assert.deepEqual(ui.writes[0].ops, HYBRID_FIELDS.map(name => ({ op: "unset", path: [name] })));
+  for (const name of HYBRID_FIELDS) {
+    assert.equal(ui.snapshot().value[name], base[name], name);
+    assert.equal(ui.fields().find(entry => entry.id === `live-compact-${name}`).overridden, false, name);
+  }
   ui.dispose();
 });

@@ -21,7 +21,7 @@ window.__ModuleLoader__.load({
     const KEYS = GROUPS.flatMap((group) => group.keys);
     const PRESET_FIELD = {
       field: "takeoverPresets",
-      format: (value) => Array.isArray(value) ? JSON.stringify(value) : String(value),
+      format: (value) => value === undefined || value === null ? "" : Array.isArray(value) ? JSON.stringify(value) : String(value),
       parse: (text) => {
         const raw = String(text ?? "").trim();
         if (raw === "true" || raw === "false") return { kind: "set", value: raw === "true" };
@@ -38,7 +38,7 @@ window.__ModuleLoader__.load({
     };
     const FORCE_FIELD = {
       field: "forceCurrentModel",
-      format: (value) => String(value === true),
+      format: (value) => typeof value === "boolean" ? String(value) : "",
       parse: (text) => {
         const raw = text.trim();
         if (!raw) return { kind: "clear" };
@@ -51,7 +51,7 @@ window.__ModuleLoader__.load({
       stageFold: { ...FORCE_FIELD, field: "stageFold" },
       foldConservatism: {
         field: "foldConservatism",
-        format: String,
+        format: (value) => typeof value === "string" || typeof value === "number" ? String(value) : "",
         parse(text) {
           const value = text.trim();
           if (!value) return { kind: "clear" };
@@ -61,11 +61,11 @@ window.__ModuleLoader__.load({
       },
     };
     const LABELS = {
-      localCut: ["启用本地确定性小切", "true / false，默认 true；设 false 即原生 Penro Loop 模式"],
-      ingressOffload: ["大结果入站归档", "true / false，默认 true"],
+      localCut: ["启用本地确定性小切", "留空默认 true；可填 true / false"],
+      ingressOffload: ["大结果入站归档", "留空默认 true；可填 true / false"],
       ingressMinTokens: ["工具结果归档附加下限", "默认 0，由 Penro 动态计算"],
-      stageFold: ["阶段折叠", "true / false，默认 true"],
-      foldConservatism: ["折叠保守程度", "auto / light / standard 或正数倍率"],
+      stageFold: ["阶段折叠", "留空默认 true；可填 true / false"],
+      foldConservatism: ["折叠保守程度", "留空默认 auto；可填 auto / light / standard 或正数倍率"],
       minTokens: ["起切 token 数", "默认 20000"],
       pointerTokens: ["大结果只留指针", "0 = 跟随一刀上限"],
       keepRounds: ["保留原文轮数", "至少 1 轮，默认 3"],

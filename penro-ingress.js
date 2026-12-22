@@ -77,6 +77,7 @@ export function offload(engine, exec, result, controller, settings) {
   const { name, callId, agent } = exec;
   const read = reads.has(name);
   if (
+    controller.sealed(exec) ||
     !settings.ingressOffload ||
     !validId(callId) ||
     excluded.has(name) ||

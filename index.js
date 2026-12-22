@@ -62,7 +62,7 @@ import {
 } from "./shadow.js";
 import { buildSendLess, decideThunder } from "./thunder.js";
 import { inCooldown, skipLiveOfficialCompaction } from "./cooldown.js";
-import { activeCompactionPeers, warnCompactionStandDown } from "./gate.js";
+import { activeCompactionPeers, warnCompactionStandDown, ENGINE_GENERATION, ENGINE_GENERATION_KEY } from "./gate.js";
 
 const PI_AI_CATALOG = "@earendil-works/pi-ai/providers/all";
 const PI_AI_PACKAGE = "@earendil-works/pi-ai";
@@ -2122,6 +2122,8 @@ export { isCheckpoint, planMessages, spineCheckpointSource };
 // 只换「切哪一段、怎么换成卡片」。官方大门仍由宿主算。
 // Changes which span is cut and how it becomes a card. The host still owns the stock gate.
 export default class SpineCompactionEngine extends BasicCompactionEngine {
+  static [ENGINE_GENERATION_KEY] = ENGINE_GENERATION;
+  [ENGINE_GENERATION_KEY] = ENGINE_GENERATION;
   // Per-session state. One engine instance can serve several agents, so nothing
   // here may live on `this` directly or one agent's card/prefix leaks into another.
   sessionState = new Map();

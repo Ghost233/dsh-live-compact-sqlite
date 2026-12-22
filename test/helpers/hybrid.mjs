@@ -16,7 +16,7 @@ import assert from "node:assert/strict";
 import Engine from "../../index.js";
 import { validateV4 } from "../../repair-v4.js";
 
-export async function setup(t, config = {}, restored, shadow) {
+export async function setup(t, config = {}, restored, shadow, toolConfig) {
   const root = fs.mkdtempSync(join(tmpdir(), "hybrid-"));
   const ctx = new Context();
   t.after(async () => {
@@ -54,7 +54,7 @@ export async function setup(t, config = {}, restored, shadow) {
       return 1;
     },
   });
-  const tools = new ToolRuntime(ctx);
+  const tools = new ToolRuntime(ctx, toolConfig);
   let registered;
   const register = tools.register.bind(tools);
   tools.register = (tool) => {
@@ -103,8 +103,9 @@ export async function setup(t, config = {}, restored, shadow) {
   function end() {
     append("turn/end", { turn, reason: { kind: "completed" } });
   }
+  const nextStep = () => ({ turn, step: ++step });
   function round(callId, text = "INFO healthy response\n".repeat(800), name = "shell", args = { command: "pwd" }) {
-    const pair = { turn, step: ++step };
+    const pair = nextStep();
     const call = { name, arguments: JSON.stringify(args) };
     append("step/start", pair);
     visible("assistant/message", {
@@ -145,6 +146,7 @@ export async function setup(t, config = {}, restored, shadow) {
     agent,
     signal,
     begin,
+    nextStep,
     end,
     round,
     capture,
@@ -158,21 +160,35 @@ export async function setup(t, config = {}, restored, shadow) {
   };
 }
 
-export async function persist(x, events = x.session.snapshotEvents(), batch = Infinity) {
-  const { JsonlSessionPersistence } = await import("@deepseek-ai/dsh-session-persistence-jsonl");
+export function outerCall(x, { id = "compact-" + x.session.seq, name = "live_compact_context", siblings = [] } = {}) {
+  const pair = x.nextStep();
+  const tools = [{ id, name, arguments: "{}" }, ...siblings];
+  x.append("step/start", pair);
+  const event = x.append("assistant/message", {
+    ...pair, stream: [], message: createAssistantMessage({
+      source: x.agent.options, content: tools.map((call) => ({ type: "tool-call", ...call })),
+    }),
+  }, { surfaceOp: "append" });
+  for (const { id: callId, ...call } of tools) x.append("tool/call", { ...pair, callId, ...call });
+  return {
+    event,
+    exec: { callId: id, rootCallId: id },
+    finish() {
+      for (const { id: callId } of tools) x.append("tool/result", {
+        ...pair, message: createToolResultMessage({ callId, content: [{ type: "text", text: "complete" }], isError: false }),
+      }, { surfaceOp: "append" });
+      x.append("step/end", pair);
+    },
+  };
+}
+
+export async function sessionLog(x) {
+  const jsonl = await import("@deepseek-ai/dsh-session-persistence-jsonl");
+  const JsonlSessionPersistence = jsonl.JsonlSessionPersistence ?? jsonl.default;
   const root = join(x.root, "logs");
   const backend = () => new JsonlSessionPersistence(new Context(), { root, compression: "zstd" });
-  const handle = await backend().create(x.session.header);
-  try {
-    for (let i = 0; i < events.length; i += batch) {
-      await handle.append(events.slice(i, i + batch));
-      await handle.flush();
-    }
-  } finally {
-    await handle.close();
-  }
   const file = join(root, "_no-cwd", x.session.id, "session.v4.jsonl.zstd");
-  async function reopen() {
+  async function reopen(events = x.session.snapshotEvents()) {
     assert.equal((await validateV4(fs.readFileSync(file))).events.length, events.length);
     for (const access of ["read", "write"]) {
       const fresh = await backend().open(x.session.id, access);
@@ -189,4 +205,18 @@ export async function persist(x, events = x.session.snapshotEvents(), batch = In
     }
   }
   return { file, reopen, backend };
+}
+
+export async function persist(x, events = x.session.snapshotEvents(), batch = Infinity) {
+  const { backend, file, reopen } = await sessionLog(x);
+  const handle = await backend().create(x.session.header);
+  try {
+    for (let i = 0; i < events.length; i += batch) {
+      await handle.append(events.slice(i, i + batch));
+      await handle.flush();
+    }
+  } finally {
+    await handle.close();
+  }
+  return { file, backend, reopen: () => reopen(events) };
 }

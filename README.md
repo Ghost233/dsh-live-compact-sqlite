@@ -1,6 +1,6 @@
 > **个人分支 · dsh-live-compact-sqlite**
 >
-> 本仓库 Fork 自 [Tranquillitatis-Lab / dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)，基线为上游 **1.2.0**（提交 `95caa83`）。感谢 **MerkyorLynn** 与所有上游贡献者——Live Compact“边做边压、保留前缀、原文可回读”的设计非常契合我的使用习惯，本分支无意替代上游，只为解决我个人项目中的特定卡顿。
+> 本仓库 Fork 自 [Tranquillitatis-Lab / dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)，初始基线为上游 1.2.0（提交 `95caa83`），当前已合并同步上游 **1.2.1**（提交 `fe2bd66`）。感谢 **MerkyorLynn** 与所有上游贡献者——Live Compact“边做边压、保留前缀、原文可回读”的设计非常契合我的使用习惯，本分支无意替代上游，只为解决我个人项目中的特定卡顿。
 >
 > **为什么做这个分支（个人项目个案，非上游普遍缺陷）**
 >
@@ -18,11 +18,11 @@
 >
 > **个人版安装与版本**
 >
-> 个人版从 `10.0.0` 起采用纯数字版本号（基于上游 `1.2.0` SQLite 优化分支，当前为 **`10.0.0`**），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
+> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.2.1`** 已同步上游 `1.2.1`，含 PTC `solo fold` 与热升级修复），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
 >
-> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.0.0/dsh-live-compact-10.0.0.tgz
+> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.2.1/dsh-live-compact-10.2.1.tgz
 > - **Station 桌面端**：下载 `.tgz` 在插件设置中离线安装，或在插件管理中将 `dsh-live-compact` 依赖指定为上述 URL。
-> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.0.0/dsh-live-compact-10.0.0.tgz`
+> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.2.1/dsh-live-compact-10.2.1.tgz`
 >
 > 安装后无需任何配置，默认使用 SQLite。
 >
@@ -46,23 +46,29 @@ Live Compact 是 DSH 的上下文压缩插件。它先备份原文，再在本�
 
 ## 安装
 
+**方式一：DSH 应用内直接添加（桌面端 / Web 网页端推荐）**
+
+左侧边栏 → **插件** → 右上角 **添加插件** → 输入 `dsh-live-compact@1.2.1` → **安装** → **立即启用**（安装或升级后建议重启一次 DSH 以接管已有会话；请勿与 `billion-context`、`dsh-compaction-weave` 等其他压缩插件同时启用）。
+
+**方式二：命令行安装**
+
 `headless` 和 `web` 是独立的 profile，按需运行对应命令。两端都用就各装一次。
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.2.0
-dsh plugin --profile web add dsh-live-compact@1.2.0
+dsh plugin --profile headless add dsh-live-compact@1.2.1
+dsh plugin --profile web add dsh-live-compact@1.2.1
 ```
 
 支持 DSH `>=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-rc.2 <=0.3.0`。
 
-**Desktop** 请在桌面端的插件设置中安装，或下载 `.tgz` 离线安装。桌面端不支持 `dsh plugin --profile desktop`。
+桌面端也可下载 `.tgz` 离线安装。桌面端不支持 `dsh plugin --profile desktop`。
 
-[国内镜像与 .tgz 下载](https://download.merkyorlynn.com/live-compact.html) · [GitHub Release v1.2.0](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases/tag/v1.2.0)
+[国内镜像与 .tgz 下载](https://download.merkyorlynn.com/live-compact.html) · [GitHub Releases](https://github.com/Tranquillitatis-Lab/dsh-live-compact/releases)
 
 **全局 CLI（可选）** 用于查看版本、用 `stats` 查看压缩统计或用 `repair-v4` 修复旧会话。
 
 ```sh
-npm install -g dsh-live-compact@1.2.0
+npm install -g dsh-live-compact@1.2.1
 dsh-live-compact --version
 ```
 
@@ -173,7 +179,7 @@ dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 各自宿主实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| >=0.3.0-rc.2 <=0.3.0`，headless / 网页端 / 桌面端) | `v1.2.0` | 默认融合动态归档、本地小切和阶段折叠，支持 `repair-v4` 修复旧会话 | `dsh plugin --profile headless add dsh-live-compact@1.2.0` | 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
+| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| >=0.3.0-rc.2 <=0.3.0`，headless / 网页端 / 桌面端) | `v1.2.1` | 默认融合动态归档、本地小切和阶段折叠，支持 `repair-v4` 修复旧会话 | `dsh plugin --profile headless add dsh-live-compact@1.2.1` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
 | **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.1.8` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
 
 > DSH 每组含四模型的 80 场前端构建和 24 场后端排障。Pi 使用三模型 WebUniverse 固定 20 题，每组连续运行并持久化会话。任务集和会话方式不同，绝对通过率不宜跨宿主比较。
@@ -445,7 +451,7 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 
 插件小切参数在每次轮后维护开始时取得本引擎的一致快照，保存后下一次维护生效，多个引擎互不覆盖。官方大压缩参数沿用宿主的构造时快照，保存后需要重建引擎或会话。宿主支持的 `retainRatio`、`maxTokens`、摘要模型路由、`modelPolicies`、溢出重试等配置继续由宿主校验并保留；`retainRatio` 与 `retainTokens` 互斥。
 
-接管开关只影响未来加载的预设及 `compaction` 隔离组；直接注册预设和 Include 加载的组也按原位换包。新预设按 **预设引擎显式配置 > 根插件显式配置 > 有效环境变量 > 默认值** 取值；已有预设保留加载时的数值，根设置后续修改需要重新加载预设。原生客户端 slot、资源声明和安装方式沿用现有接口。
+接管开关适用于新加载的预设和已挂载的 `compaction` 隔离组。热更新时，符合条件的预设会原位替换旧引擎，已使用当前引擎的组保持不变。新预设按 **预设引擎显式配置 > 根插件显式配置 > 有效环境变量 > 默认值** 取值；已有预设保留加载时的数值，根设置后续修改需要重新加载预设。原生客户端 slot、资源声明和安装方式沿用现有接口。
 
 每个新的 `compact-checkpoint` 只让下一次小切跳过一次，`spine-checkpoint` 不触发这个跳过。
 

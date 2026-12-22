@@ -117,8 +117,49 @@ function groupsOf(engine, session, pairing) {
   return result;
 }
 
+function ptcOnly(engine, agent) {
+  try {
+    const tools = engine.hostService("tools");
+    if (!tools?.get?.("run_code", agent)) return false;
+    // 0.3 roots expose their callable entries; 0.2 distinguishes SDK schemas
+    // from the schemas actually sent to the model.
+    const entries = typeof tools.getAll === "function" ? tools.getAll(agent)
+      : tools.wireSchemas?.(agent)?.schemas ?? tools.schemas?.(agent);
+    return entries?.length === 1 && entries[0].name === "run_code";
+  } catch {
+    return false;
+  }
+}
+
+function soloCall(controller, groups, exec) {
+  const session = exec.agent.session;
+  const outerId = exec.rootCallId || exec.callId;
+  const nested = !!exec.parent || outerId !== exec.callId;
+  const active = groups.at(-1);
+  const outerCalls = calls(active?.messages[0]);
+  if (
+    !outerId || !active || session.eventAt(active.start).type !== "assistant/message" ||
+    outerCalls.length !== 1 || outerCalls[0].id !== outerId || active.messages.length !== 1 ||
+    session.surface.nodes.at(-1) !== active.start ||
+    groups.some((g) => !g.complete && g.tool && calls(g.messages[0]).length > 1 &&
+      g.messages.length <= calls(g.messages[0]).length)
+  ) throw Error("Fold must be called alone");
+  if (nested) {
+    if (outerCalls[0].name !== "run_code" || outerId === exec.callId) throw Error("Fold must be called alone");
+    for (const event of session.snapshotEvents()) {
+      if (
+        (event.type === "tool/ptc-dispatch-start" || event.type === "tool/ptc-dispatch") &&
+        event.data.rootCallId === outerId && (event.data.subCallId ?? event.data.callId) !== exec.callId
+      ) throw Error("Fold must be called alone");
+    }
+  }
+  if (controller.sealed(exec)) throw Error("Fold must be called alone");
+  return { outerId, seq: active.start, nested };
+}
+
 export class PenroSessionController {
   pending = new Map();
+  sealedOuterIds = new Set();
   steps = 0;
   lastRead = new Map();
   latest = 0;
@@ -193,6 +234,9 @@ export class PenroSessionController {
   }
   recordArchiveMiss() {
     this.policy.onReuseObserved(this.policy.getReuseTau(), true);
+  }
+  sealed(exec) {
+    return this.sealedOuterIds.has(exec.rootCallId || exec.callId);
   }
   invalidateGrant() {
     this.grant = null;
@@ -312,7 +356,9 @@ export class PenroSessionController {
       !decision.urgent && !decision.foldOnlyAuthorized &&
         "Aim to save ~" + target + "K net; skip if finishing soon or too little is obsolete.",
       "Protected tail: " + (decision.protectedTailStartId ?? "latest request and recent tools") + ".",
-      "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
+      ptcOnly(this.engine, agent)
+        ? "Call run_code alone with only await tools.live_compact_context({action:'fold',changes:[{start_id,end_id,text}]}). Use tools.live_compact_context({action:'find',queries:[...]}) to inspect groups."
+        : "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
       this.tier.fidelityContract ? fidelityContract : "Preserve constraints, decisions, evidence, failures and next actions.",
     ].filter(Boolean).join("\n");
     const render = (map) => "<live_compact_notice>Completed ranges: " + map + ".\n" + guidance + "</live_compact_notice>";
@@ -338,6 +384,7 @@ export class PenroSessionController {
   async execute(args, exec) {
     const session = exec.agent.session;
     exec.signal?.throwIfAborted();
+    if (this.sealed(exec)) throw Error("Fold must be called alone");
     if (args.action === "read") {
       const page = readArchive(session, args, this.estimate);
       const base = args.target.split("#")[0];
@@ -373,22 +420,7 @@ export class PenroSessionController {
       throw Error("Unsupported action");
     if (this.busy || this.state.opPin || this.state.maintenanceJob || this.engine.disposed)
       throw Error("Session busy");
-    if (exec.parent || (exec.rootCallId && exec.rootCallId !== exec.callId))
-      throw Error("Fold must be called alone");
-    if (
-      groups.some(
-        (g) =>
-          !g.complete &&
-          g.tool &&
-          calls(g.messages[0]).length > 1 &&
-          g.messages.length <= calls(g.messages[0]).length,
-      )
-    )
-      throw Error("Fold must be called alone");
-    const last = groups.findLast(
-      (g) => g.tool && g.messages.some((m) => calls(m).some((c) => c.id === exec.callId)),
-    );
-    if (last && calls(last.messages[0]).length !== 1) throw Error("Fold must be called alone");
+    const outer = soloCall(this, groups, exec);
     if (
       !this.grant ||
       this.grant.session.deref() !== session ||
@@ -397,7 +429,7 @@ export class PenroSessionController {
       throw Error("No current fold notice");
     this.busy = true;
     try {
-      return await commit(this, groups, args.changes, exec);
+      return await commit(this, groups, args.changes, exec, outer);
     } finally {
       this.busy = false;
     }
@@ -480,7 +512,7 @@ function directory(session, groups, target, estimate) {
   };
 }
 
-async function commit(controller, groups, changes, exec) {
+async function commit(controller, groups, changes, exec, outer) {
   const { engine, pairing, grant, estimate } = controller;
   const { agent } = exec,
     { session } = agent;
@@ -494,7 +526,7 @@ async function commit(controller, groups, changes, exec) {
       throw Error("Invalid fold range or summary");
     const span = groups.slice(i, j + 1);
     for (const g of span) {
-      if (used.has(g.id) || !g.complete || grant.spans.get(g.id) !== g.seqs.join(","))
+      if (used.has(g.id) || !g.complete || g.end >= outer.seq || grant.spans.get(g.id) !== g.seqs.join(","))
         throw Error("Protected or stale range");
       used.add(g.id);
     }
@@ -556,6 +588,8 @@ async function commit(controller, groups, changes, exec) {
   }
   exec.signal?.throwIfAborted();
   if (engine.standDown() || engine.disposed || grant !== controller.grant) throw Error("Inactive engine");
+  const currentOuter = soloCall(controller, groupsOf(engine, session, pairing), exec);
+  if (currentOuter.seq !== outer.seq) throw Error("Fold must be called alone");
   for (const plan of plans) plan.verify();
   const beforeMeasured = engine.ctx.tokenMeter.measure(session).totalTokens;
   const callOutputTokens = controller.lastOutputTokens;
@@ -566,6 +600,7 @@ async function commit(controller, groups, changes, exec) {
       observation.compactionOutputTokens = Math.max(1, Math.round(callOutputTokens * summaryTextTokens / totalTextTokens));
   }
   // No await between final validation and the adjacent price/replace pairs.
+  if (outer.nested) controller.sealedOuterIds.add(outer.outerId);
   for (const { message, price, observation } of plans) {
     const { start, end } = price.shadowedRange;
     const event = session.append("compaction/prune", price);
