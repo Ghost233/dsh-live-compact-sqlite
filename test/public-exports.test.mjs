@@ -37,6 +37,7 @@ test("every current public subpath imports, including the host client bundle", a
   try {
     for (const subpath of Object.keys(pkg.exports)) {
       const specifier = pkg.name + (subpath === "." ? "" : subpath.slice(1));
+      if (subpath.startsWith("./locale/")) continue; // Locale JSON resources are read via readPluginMeta, not code imports.
       if (subpath === "./package.json") await import(specifier, { with: { type: "json" } });
       else await import(specifier);
     }
