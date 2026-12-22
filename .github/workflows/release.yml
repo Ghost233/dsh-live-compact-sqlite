@@ -20,27 +20,7 @@ env:
   GIT_CONFIG_VALUE_0: 'false'
 
 jobs:
-  verify-node22:
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22.22.2'
-          registry-url: 'https://registry.npmjs.org'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - run: npm install --no-audit --no-fund --package-lock=false
-      - run: npm run test:sqlite
-      - run: python3 test/ci.py 0.2.0-rc.2
-      - run: python3 test/ci.py 0.2.2-rc.1
-
   release:
-    needs: verify-node22
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -73,10 +53,7 @@ jobs:
           npm install --no-audit --no-fund --package-lock=false
           npm run test:sqlite
 
-      - name: 运行上游官方 CI（DSH 0.2.0-rc.2 文件后端门禁）
-        run: python3 test/ci.py 0.2.0-rc.2
-
-      - name: 运行上游官方 CI（DSH 0.3.0-rc.4 持久化与兼容）
+      - name: 运行当前新版本 DSH 0.3.0-rc.4 兼容与持久化检查
         run: python3 test/ci.py 0.3.0-rc.4
 
       - name: 打包发布产物
