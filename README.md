@@ -10,7 +10,7 @@
 >
 > **我们的优化（只换存储，不改压缩策略）**
 >
-> - **工具原文、元数据、原文保护记录（pins）和补录游标改存 SQLite**：每个归档根目录只用一个数据库（`spine.sqlite`），复用数据库连接和索引查询，不再为每条工具结果写 `raw-*.txt` / `.meta.json`，也不再产生 `.spine-raw-pin-*.json` 增量日志文件。
+> - **工具原文、元数据、原文保护记录（pins）和补录游标改存 SQLite**：每个归档根目录只用一个数据库（`spine.sqlite`），复用数据库连接和索引查询，不再为每条工具结果写 `raw-*.txt` / `.meta.json`，也不再产生 `.spine-raw-pin-*.json` 增量日志文件。插件卸载或热重载（HMR）时会主动关闭数据库连接，避免热升级过程中空闲连接句柄累积。
 > - **保持上游原有机制**：压缩算法、localCut / ingressOffload / stageFold、Penro 策略、容量上限与清理保护规则、提示词、设置项、Worker 协调和补录调度全部沿用上游。我们不新增 Worker、不新增设置页面、不新增日常管理命令、不做新旧双写。
 > - **首次升级自动迁移**：检测到旧版原文文件时，通过上游统一的停机机制（`standDown`）自动暂停压缩（不影响 Host 其他功能），打包备份到 `<归档根>/backups/pre-sqlite-*/` 并校验可恢复后分批导入 SQLite；核验通过才清理已迁移的旧文件（备份始终保留），随后恢复压缩并由上游补录机制补齐暂停期间的记录。中断后下次启动自动续传；失败保留原数据并提示一次，绝不降级混写两套格式。
 > - **可离线退回官方版**：提供独立导出脚本，停写后可把 SQLite 中的全部记录（含最新数据）导出为上游兼容的文件格式，随时切回上游原版。
@@ -18,11 +18,11 @@
 >
 > **个人版安装与版本**
 >
-> 个人版版本号跟随上游加 `-sqlite.N` 后缀，当前为 **`1.2.0-sqlite.1`**（基于上游 `1.2.0` 的第 1 次个人修订）。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
+> 个人版版本号跟随上游加 `-sqlite.N` 后缀，当前为 **`1.2.0-sqlite.2`**（基于上游 `1.2.0` 的第 2 次个人修订）。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
 >
-> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v1.2.0-sqlite.1/dsh-live-compact-1.2.0-sqlite.1.tgz
+> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v1.2.0-sqlite.2/dsh-live-compact-1.2.0-sqlite.2.tgz
 > - **Station 桌面端**：下载 `.tgz` 在插件设置中离线安装，或在插件管理中将 `dsh-live-compact` 依赖指定为上述 URL。
-> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v1.2.0-sqlite.1/dsh-live-compact-1.2.0-sqlite.1.tgz`
+> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v1.2.0-sqlite.2/dsh-live-compact-1.2.0-sqlite.2.tgz`
 >
 > 安装后无需任何配置，默认使用 SQLite。
 >

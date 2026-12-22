@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { Context } from "@deepseek-ai/cordis";
+import Spine from "../index.js";
 import { captureToolResult, readRawToolResult } from "../raw.js";
+import { closeAllSqliteStores, openSqliteStore } from "../sqlite-store.js";
 import { recordSessionRawPin, rotateShadow, sessionDir } from "../shadow.js";
 import { searchShadow } from "../shadow-search.js";
 import { fixture, runtime } from "./helpers/runtime.mjs";
@@ -89,6 +93,47 @@ test("capacity rotation reclaims only unpinned SQLite raw entries and never touc
 
   const protectedAll = rotateShadow({ dir: h.root, sessionKey: key, cap: 1024, incomingBytes: 512, protectCurrentRawAfterSeq: 0 });
   assert.equal(protectedAll.ok, false, "refuses to delete remaining pinned raw just to fit cap");
+});
+
+test("plugin dispose closes cached SQLite connections so HMR reloads do not leak handles and reconnect keeps data", async (t) => {
+  const prevSqlite = process.env.SPINE_SQLITE;
+  const prevDir = process.env.SPINE_SHADOW_DIR;
+  const base = mkdtempSync(join(tmpdir(), "spine-lifecycle-dispose-"));
+  const root = join(base, "shadow");
+  mkdirSync(root, { recursive: true });
+  process.env.SPINE_SQLITE = "1";
+  process.env.SPINE_SHADOW_DIR = root;
+  t.after(() => {
+    closeAllSqliteStores();
+    if (prevSqlite === undefined) delete process.env.SPINE_SQLITE; else process.env.SPINE_SQLITE = prevSqlite;
+    if (prevDir === undefined) delete process.env.SPINE_SHADOW_DIR; else process.env.SPINE_SHADOW_DIR = prevDir;
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  const dir = sessionDir(root, "sess-hmr");
+  const text1 = "HMR 前的原文内容\n".repeat(30);
+  assert.equal(captureToolResult({ dir, toolCallId: "hmr-before", text: text1 }).ok, true);
+  const db1 = openSqliteStore(root);
+  assert.equal(openSqliteStore(root), db1, "repeated opens reuse the cached connection");
+
+  const ctx = new Context();
+  ctx.logger = { warn() {}, info() {}, error() {}, debug() {} };
+  new Spine(ctx.isolate("compaction"), { auto: false });
+  await ctx.fiber.dispose();
+
+  assert.throws(() => db1.prepare("SELECT 1"), /database is not open/, "dispose must close the cached SQLite connection");
+
+  // Reconnect after disposal works and previously written rows are intact.
+  const text2 = "HMR 重连后的原文内容\n".repeat(30);
+  assert.equal(captureToolResult({ dir, toolCallId: "hmr-after", text: text2 }).ok, true);
+  const db2 = openSqliteStore(root);
+  assert.notEqual(db2, db1, "a fresh connection is opened after dispose closed the old one");
+  const back1 = readRawToolResult({ dir, toolCallId: "hmr-before", includeText: true });
+  const back2 = readRawToolResult({ dir, toolCallId: "hmr-after", includeText: true });
+  assert.equal(back1.ok, true, JSON.stringify(back1));
+  assert.equal(back2.ok, true, JSON.stringify(back2));
+  assert.equal(back1.text, text1);
+  assert.equal(back2.text, text2);
 });
 
 function readSessionRawPinSeqHelper(dir, path) {

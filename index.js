@@ -25,7 +25,7 @@ import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, load
 import { DEFAULTS, engineConfig, forceCurrentModel, hybridSettings, readSettings } from "./settings.js";
 import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, PRUNE_MARKER, prunedTextContradictsOriginal, rawExcerptText, rawName, rawRecordExists, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
-import { isSqliteManagedDir, sqliteReadCursor, sqliteWriteCursor } from "./sqlite-store.js";
+import { closeAllSqliteStores, isSqliteManagedDir, sqliteReadCursor, sqliteWriteCursor } from "./sqlite-store.js";
 import { sqliteMigrationHold } from "./sqlite-migrate.js";
 import {
   ensureShadowDir,
@@ -2303,6 +2303,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         this.restorePruneGuard();
         await retireAllShadowWorkers();
         this.clearSessionTables();
+        closeAllSqliteStores();
       });
       const bindHybrid = () => {
         if (this.disposed) return;
