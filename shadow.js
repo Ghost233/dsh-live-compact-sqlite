@@ -4475,7 +4475,7 @@ function rotateShadowLocked({
       if (sharedOverlap || sessionDirLive(dirname(file.path), alive)) continue;
     }
     if (isSqliteRawPath(file.path)) {
-      sqliteDeleteRaw(file.path);
+      if (!sqliteDeleteRaw(file.path)) continue;
       releaseLockedFile(file.path);
       used -= file.size;
       freed += file.size;

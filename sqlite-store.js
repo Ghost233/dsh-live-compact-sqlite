@@ -10,6 +10,37 @@ const SCHEMA_VERSION = "1";
 export let sqliteUsageVersion = 0;
 const connections = new Map();
 const unavailableRoots = new Set();
+const lastWarning = new Map();
+
+export const SQLITE_BUSY = 5;
+export const BUSY_REASON = "sqlite-busy";
+
+export function sqliteBusy(error) {
+  return (error?.errcode & 255) === SQLITE_BUSY;
+}
+
+function warnSqliteSlowOrFailed(operation, stage, start, error, now = performance.now()) {
+  const ms = now - start;
+  if (!error && ms < 50) return;
+  const code = error ? error.errcode ?? "unknown" : "slow";
+  const primary = typeof code === "number" ? code & 255 : code;
+  const key = `${operation}/${stage} primary=${primary}`;
+  if (now - (lastWarning.get(key) ?? -Infinity) < 60000) return;
+  lastWarning.set(key, now);
+  process.emitWarning(`spine sqlite ${key} code=${code} elapsedMs=${ms.toFixed(1)}`);
+}
+
+function measured(operation, stage, fn) {
+  const start = performance.now();
+  try {
+    const result = fn();
+    warnSqliteSlowOrFailed(operation, stage, start);
+    return result;
+  } catch (error) {
+    warnSqliteSlowOrFailed(operation, stage, start, error);
+    throw error;
+  }
+}
 
 export function contentSha256(data) {
   return createHash("sha256").update(typeof data === "string" ? Buffer.from(data, "utf8") : data).digest("hex");
@@ -60,34 +91,52 @@ export function openSqliteStore(root, { create = true } = {}) {
   if (create) mkdirSync(canonical, { recursive: true, mode: 0o700 });
   // Lazy-load node:sqlite so file-backend mode never initializes it (Node 22 prints an ExperimentalWarning to stderr).
   const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
-  const db = new DatabaseSync(sqliteDbPath(canonical));
-  db.exec("PRAGMA busy_timeout = 2000");
+  const db = measured("open", "initialize", () => {
+    const connection = new DatabaseSync(sqliteDbPath(canonical));
+    try {
+      initializeStore(connection);
+      return connection;
+    } catch (error) {
+      try { connection.close(); } catch {}
+      throw error;
+    }
+  });
+  connections.set(canonical, { db });
+  return db;
+}
+
+function initializeStore(db) {
+  const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map(row => row.name));
+  if (tables.size) {
+    for (const name of ["meta_kv", "raws", "pins", "pin_state", "cursors"]) {
+      if (!tables.has(name)) throw new Error(`incomplete sqlite schema: missing ${name}`);
+    }
+    const version = db.prepare("SELECT value FROM meta_kv WHERE key = 'schema_version'").get();
+    if (version?.value !== SCHEMA_VERSION) throw new Error("unsupported sqlite schema version: " + version?.value);
+  }
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA synchronous = FULL");
   db.exec("PRAGMA cache_size = -16384");
+  if (!tables.size) withSqliteTx(db, () => {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS meta_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS raws (
+        dir TEXT NOT NULL, name TEXT NOT NULL, tool_call_id TEXT NOT NULL,
+        body BLOB NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL,
+        meta_json TEXT NOT NULL, mtime_ms INTEGER NOT NULL, pin_seq INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (dir, name)
+      );
+      CREATE TABLE IF NOT EXISTS pin_state (dir TEXT PRIMARY KEY, seq INTEGER NOT NULL, floor_seq INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS pins (dir TEXT NOT NULL, name TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (dir, name));
+      CREATE TABLE IF NOT EXISTS cursors (key TEXT PRIMARY KEY, cursor INTEGER NOT NULL, updated_ms INTEGER NOT NULL);
+    `);
+    db.prepare("INSERT OR IGNORE INTO meta_kv(key, value) VALUES ('schema_version', ?)").run(SCHEMA_VERSION);
+  }, "initialize");
   db.exec(`
-    CREATE TABLE IF NOT EXISTS meta_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS raws (
-      dir TEXT NOT NULL, name TEXT NOT NULL, tool_call_id TEXT NOT NULL,
-      body BLOB NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL,
-      meta_json TEXT NOT NULL, mtime_ms INTEGER NOT NULL, pin_seq INTEGER NOT NULL DEFAULT 0,
-      PRIMARY KEY (dir, name)
-    );
     CREATE INDEX IF NOT EXISTS idx_raws_tool ON raws(dir, tool_call_id);
     CREATE INDEX IF NOT EXISTS idx_raws_mtime ON raws(mtime_ms);
     CREATE INDEX IF NOT EXISTS idx_raws_usage ON raws(dir, bytes);
-    CREATE TABLE IF NOT EXISTS pin_state (dir TEXT PRIMARY KEY, seq INTEGER NOT NULL, floor_seq INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS pins (dir TEXT NOT NULL, name TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (dir, name));
-    CREATE TABLE IF NOT EXISTS cursors (key TEXT PRIMARY KEY, cursor INTEGER NOT NULL, updated_ms INTEGER NOT NULL);
   `);
-  const versionRow = db.prepare("SELECT value FROM meta_kv WHERE key = 'schema_version'").get();
-  if (versionRow && versionRow.value !== SCHEMA_VERSION) {
-    db.close();
-    throw new Error("unsupported sqlite schema version: " + versionRow.value);
-  }
-  db.prepare("INSERT OR IGNORE INTO meta_kv(key, value) VALUES ('schema_version', ?)").run(SCHEMA_VERSION);
-  connections.set(canonical, { db });
-  return db;
 }
 
 export function markSqliteStoreReady(root) {
@@ -169,14 +218,41 @@ export function isSqliteRawPath(path) {
   return isSqliteManagedDir(dirname(path));
 }
 
-export function withSqliteTx(db, fn) {
-  db.exec("BEGIN IMMEDIATE");
+export function withSqliteTx(db, fn, operation = "migration") {
+  const start = performance.now();
+  let stage = "begin";
+  let since = start;
   try {
+    db.exec("BEGIN IMMEDIATE");
+    stage = "statement";
+    since = performance.now();
+    const acquired = since;
     const out = fn();
+    stage = "commit";
+    since = performance.now();
     db.exec("COMMIT");
+    const end = performance.now();
+    if (end - start >= 50) {
+      warnSqliteSlowOrFailed(operation, "begin", start, null, acquired);
+      warnSqliteSlowOrFailed(operation, "statement", acquired, null, since);
+      warnSqliteSlowOrFailed(operation, "commit", since, null, end);
+      warnSqliteSlowOrFailed(operation, "transaction", start, null, end);
+    }
     return out;
   } catch (error) {
-    try { db.exec("ROLLBACK"); } catch {}
+    warnSqliteSlowOrFailed(operation, stage, since, error);
+    if (stage !== "begin" && db.isTransaction !== false) {
+      try { db.exec("ROLLBACK"); } catch (rollback) {
+        warnSqliteSlowOrFailed(operation, "rollback", start, rollback);
+        for (const [root, entry] of connections) {
+          if (entry.db === db) {
+            connections.delete(root);
+            markSqliteUnavailable(root);
+            try { db.close(); } catch {}
+          }
+        }
+      }
+    }
     throw error;
   }
 }
@@ -234,11 +310,11 @@ export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, 
         .run(dir, fileName, id, bytes, hash, bytes.length, metaJson, Date.now());
       bumpPinInTx(db, dir, fileName);
       return { ok: true, existed: false, path: logicalPath, bytes: bytes.length, sha256: hash, toolCallId: id, label: pathLabel || "" };
-    });
+    }, "capture");
     if (result.ok && !result.existed) sqliteUsageVersion++;
     return result;
-  } catch {
-    return { ok: false, reason: "unwritable", toolCallId: id, retryable: true };
+  } catch (error) {
+    return { ok: false, reason: "unwritable", toolCallId: id, retryable: true, sqliteCode: error?.errcode };
   }
 }
 
@@ -287,7 +363,7 @@ export function sqliteRecordPin(inputDir, name) {
   const dir = canonSessionDir(inputDir);
   const db = dbForDir(inputDir);
   if (!db || !RAW_NAME_RE.test(name)) return false;
-  withSqliteTx(db, () => bumpPinInTx(db, dir, name));
+  withSqliteTx(db, () => bumpPinInTx(db, dir, name), "pin");
   return true;
 }
 
@@ -348,17 +424,21 @@ export function sqliteDeleteRaw(filePath) {
   const name = basename(filePath);
   const db = dbForDir(dir);
   if (!db) return false;
-  withSqliteTx(db, () => {
-    db.prepare("DELETE FROM raws WHERE dir = ? AND name = ?").run(dir, name);
+  return withSqliteTx(db, () => {
+    const result = db.prepare("DELETE FROM raws WHERE dir = ? AND name = ?").run(dir, name);
+    if (!result.changes) return false;
     db.prepare("DELETE FROM pins WHERE dir = ? AND name = ?").run(dir, name);
-  });
-  return true;
+    return true;
+  }, "delete");
 }
 
 export function sqliteWriteCursor(root, key, cursor) {
   if (!isSqliteManagedDir(join(root, "_"))) return false;
   const db = openSqliteStore(root);
-  db.prepare("INSERT INTO cursors(key, cursor, updated_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET cursor = excluded.cursor, updated_ms = excluded.updated_ms")
-    .run(String(key), cursor, Date.now());
-  return true;
+  return measured("cursor", "statement", () => {
+    db.prepare(`INSERT INTO cursors(key, cursor, updated_ms) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET cursor = excluded.cursor, updated_ms = excluded.updated_ms
+      WHERE cursors.cursor <> excluded.cursor`).run(String(key), cursor, Date.now());
+    return true;
+  });
 }

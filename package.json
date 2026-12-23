@@ -1,6 +1,6 @@
 {
   "name": "dsh-live-compact",
-  "version": "10.2.6",
+  "version": "10.2.7",
   "description": "In-place newest-turn compaction for DeepSeek Harness. Compress while the task runs and keep the prefix.",
   "license": "MIT",
   "author": "MerkyorLynn <268568828+MerkyorLynn@users.noreply.github.com>",

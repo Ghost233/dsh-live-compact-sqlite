@@ -3,19 +3,35 @@ import { dirname, join, relative, resolve } from "node:path";
 import { setImmediate as nextTick } from "node:timers";
 import { isLiveOtherSessionOwner, sessionDir } from "./shadow.js";
 import {
-  canonicalSessionDir, contentSha256, hasLegacyData, legacySessionFiles,
-  markSqliteStoreReady, openSqliteStore, sqliteDisabledByEnv, sqliteStoreReady, withSqliteTx,
+  BUSY_REASON, sqliteRawName, canonicalSessionDir, contentSha256, hasLegacyData, legacySessionFiles,
+  markSqliteStoreReady, openSqliteStore, sqliteBusy, sqliteDisabledByEnv, sqliteStoreReady, withSqliteTx,
   RAW_NAME_RE as RAW_RE, JOURNAL_RE, CURSOR_RE,
 } from "./sqlite-store.js";
 
 const running = new Map();
 const warnedRoots = new Map();
-const failedRoots = new Set();
+// Permanent failures wait for restart. Busy migrations retry on a later hook.
+const retryAfter = new Map();
+const busyWarned = new Set();
+
+function deferBusy(root, logger) {
+  retryAfter.set(root, Date.now() + 1000);
+  if (logger?.warn && !busyWarned.has(root)) {
+    busyWarned.add(root);
+    logger.warn("Live Compact SQLite 写锁忙，已保留迁移进度，稍后重试。");
+  }
+}
+
+function clearBusy(root) {
+  retryAfter.delete(root);
+  busyWarned.delete(root);
+}
 let migrationOverrideForTests = null;
 
 export function setSqliteMigrationRunnerForTests(fn) {
   migrationOverrideForTests = fn;
-  failedRoots.clear();
+  retryAfter.clear();
+  busyWarned.clear();
   warnedRoots.clear();
 }
 
@@ -200,7 +216,7 @@ async function runMigration(root) {
     importCursors(db, root, initial.sessions, currentHashes);
   });
 
-  const insertedKeys = [];
+
   for (let i = 0; i < initial.raws.length; i += 32) {
     const batch = initial.raws.slice(i, i + 32);
     withSqliteTx(db, () => {
@@ -215,7 +231,7 @@ async function runMigration(root) {
         }
         const body = readFileSync(item.abs);
         const hash = contentSha256(body);
-        if (meta?.toolCallId !== undefined && meta.sha256 !== hash || Number(meta.bytes) !== body.length) {
+        if (typeof meta?.toolCallId !== "string" || !meta.toolCallId || sqliteRawName(meta.toolCallId) !== item.name || meta.sha256 !== hash || Number(meta.bytes) !== body.length) {
           throw Object.assign(new Error("body hash mismatch"), { reason: "corrupt-source", file: item.abs });
         }
         const dbDir = canonicalSessionDir(item.dir);
@@ -225,20 +241,24 @@ async function runMigration(root) {
         } else {
           db.prepare("INSERT INTO raws(dir, name, tool_call_id, body, sha256, bytes, meta_json, mtime_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
             .run(dbDir, item.name, meta.toolCallId, body, hash, body.length, metaJson, statSync(item.abs).mtimeMs);
-          insertedKeys.push({ dir: dbDir, name: item.name, sha256: hash, bytes: body.length });
         }
       }
     });
     await new Promise((r) => nextTick(r));
   }
 
-  for (const item of insertedKeys) {
-    const row = db.prepare("SELECT sha256, bytes FROM raws WHERE dir = ? AND name = ?").get(item.dir, item.name);
-    if (!row || row.sha256 !== item.sha256 || Number(row.bytes) !== item.bytes) {
+  // Verify the persisted bytes, including rows reused after an interrupted import.
+  const read = db.prepare("SELECT tool_call_id, body, sha256, bytes, meta_json FROM raws WHERE dir = ? AND name = ?");
+  for (const [index, item] of initial.raws.entries()) {
+    const row = read.get(canonicalSessionDir(item.dir), item.name);
+    if (!row || row.sha256 !== currentHashes.get(item.abs) || row.body?.length !== row.bytes ||
+        contentSha256(row.body) !== row.sha256 || sqliteRawName(row.tool_call_id) !== item.name ||
+        contentSha256(row.meta_json) !== currentHashes.get(item.abs + ".meta.json") ||
+        JSON.parse(row.meta_json).toolCallId !== row.tool_call_id) {
       return { ok: false, reason: "verify-failed" };
     }
+    if ((index + 1) % 32 === 0) await new Promise(r => nextTick(r));
   }
-
   if (hasActiveLegacyWriters(root)) return { ok: false, reason: "active-writer" };
   const latest = scanLegacyFiles(root);
   if (latest.all.length !== currentHashes.size || latest.all.some(src =>
@@ -258,8 +278,20 @@ export function migrateLegacyToSqlite(root, { logger } = {}) {
   const canonical = resolve(root);
   if (migrationOverrideForTests) return Promise.resolve(migrationOverrideForTests(canonical));
   if (running.has(canonical)) return running.get(canonical);
+  const deadline = retryAfter.get(canonical);
+  if (Number.isFinite(deadline) && Date.now() < deadline) {
+    return Promise.resolve({ ok: false, reason: BUSY_REASON });
+  }
   const p = runMigration(canonical)
-    .catch((error) => ({ ok: false, reason: error?.reason || "exception", message: error?.message || String(error) }))
+    .catch((error) => ({
+      ok: false, reason: sqliteBusy(error) ? BUSY_REASON : error?.reason || "exception",
+      message: error?.message || String(error),
+    }))
+    .then(result => {
+      if (result.reason === BUSY_REASON) deferBusy(canonical, logger);
+      else clearBusy(canonical);
+      return result;
+    })
     .finally(() => { running.delete(canonical); });
   running.set(canonical, p);
   return p;
@@ -269,23 +301,30 @@ export function sqliteMigrationHold(root, logger) {
   if (!root || sqliteDisabledByEnv()) return false;
   const canonical = resolve(root);
   try {
-    if (sqliteStoreReady(canonical)) return false;
-    if (failedRoots.has(canonical)) return true;
+    const deadline = retryAfter.get(canonical);
+    if (Number.isFinite(deadline) && Date.now() < deadline) return true;
+    if (sqliteStoreReady(canonical)) { clearBusy(canonical); return false; }
+    if (deadline === Infinity) return true;
     if (!hasLegacyData(canonical) && !running.has(canonical)) {
       markSqliteStoreReady(canonical);
+      clearBusy(canonical);
       return false;
     }
   } catch (error) {
+    if (sqliteBusy(error)) { deferBusy(canonical, logger); return true; }
     if (!warnedRoots.has(canonical)) {
       warnedRoots.set(canonical, true);
-      logger?.warn?.("Live Compact SQLite 不可用，已暂停压缩并保留上下文原文：" + (error?.message || String(error)));
+      const code = error?.errcode;
+      const detail = Number.isInteger(code) ? `primary=${code & 255} code=${code}` : "初始化检查失败";
+      logger?.warn?.(`Live Compact SQLite 不可用，已暂停压缩并保留上下文原文（${detail}）。`);
     }
     return true;
   }
   if (!running.has(canonical)) {
-    void migrateLegacyToSqlite(canonical).then((res) => {
+    void migrateLegacyToSqlite(canonical, { logger }).then((res) => {
       if (!res?.ok) {
-        failedRoots.add(canonical);
+        if (res.reason === BUSY_REASON) return;
+        retryAfter.set(canonical, Infinity);
         const msg = "Live Compact 旧归档迁移未完成，压缩保持暂停（原因：" + (res?.reason || "unknown") + "），原始数据与备份均已保留，下次启动自动重试。";
         if (!warnedRoots.has(canonical)) {
           warnedRoots.set(canonical, true);
