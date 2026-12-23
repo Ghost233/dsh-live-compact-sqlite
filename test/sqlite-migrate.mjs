@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { captureToolResult, rawName, readRawToolResult } from "../raw.js";
 import { readSessionRawPinSeq, recordSessionRawPin, sessionDir } from "../shadow.js";
-import { closeAllSqliteStores, sqliteDbPath } from "../sqlite-store.js";
+import { closeAllSqliteStores, sqliteDbPath, sqliteListRaws } from "../sqlite-store.js";
+import { exportSqliteToLegacyDir } from "../sqlite-export.js";
 import { migrateLegacyToSqlite, setSqliteMigrationRunnerForTests, sqliteMigrationHold, sqliteMigrationStatus } from "../sqlite-migrate.js";
 import { contentHash } from "../raw.js";
 
@@ -66,6 +67,80 @@ test("fresh root enables SQLite without migration hold", (t) => {
   const root = tempRoot(t);
   assert.equal(sqliteMigrationHold(root), false);
   assert.ok(existsSync(sqliteDbPath(root)));
+});
+
+test("a legacy cursor and pin watermark survive without raw bodies", async (t) => {
+  const root = tempRoot(t);
+  const dir = sessionDir(root, "old");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "spine-capture-" + contentHash("old") + ".json"), JSON.stringify({ v: 1, key: "old", cursor: 37 }));
+  writeFileSync(join(dir, ".spine-raw-pins.json"), JSON.stringify({ v: 1, seq: 9, floorSeq: 7, pins: {} }));
+  assert.equal(sqliteMigrationHold(root), true);
+  assert.ok((await migrateLegacyToSqlite(root)).ok);
+  assert.equal(sqliteMigrationStatus(root).cursorFor("old"), 37);
+  assert.equal(readSessionRawPinSeq(dir), 9);
+});
+
+test("migration prefers the exact session cursor, including resets and invalid overrides", async (t) => {
+  const root = tempRoot(t);
+  const sessions = { "a.b": 17, ab: 99, invalid: 17, wrong: 17, version: 17, zero: 17 };
+  writeFileSync(join(root, "spine-capture.json"), JSON.stringify({ sessions }));
+  for (const [key, fields] of Object.entries({
+    "a.b": { cursor: 3 }, zero: { cursor: 0 }, invalid: { cursor: -1 },
+    wrong: { key: "ab", cursor: 123 }, version: { v: 2, cursor: 45 },
+  })) {
+    const dir = sessionDir(root, key);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `spine-capture-${contentHash(key)}.json`), JSON.stringify({ v: 1, key, ...fields }));
+  }
+  assert.ok((await migrateLegacyToSqlite(root)).ok);
+  const { cursorFor } = sqliteMigrationStatus(root);
+  assert.equal(cursorFor("a.b"), 3);
+  assert.equal(cursorFor("ab"), 99);
+  assert.equal(cursorFor("zero"), 0);
+  for (const key of ["invalid", "wrong", "version"]) assert.equal(cursorFor(key), null);
+});
+
+test("retry does not retain a cursor shadowed by an invalid dedicated file", async (t) => {
+  const root = tempRoot(t);
+  const dir = sessionDir(root, "old");
+  mkdirSync(dir);
+  writeFileSync(join(root, "spine-capture.json"), JSON.stringify({ sessions: { old: 17 } }));
+  const raw = join(dir, rawName("retry"));
+  writeFileSync(raw, "body");
+  writeFileSync(raw + ".meta.json", "{}");
+  assert.equal((await migrateLegacyToSqlite(root)).ok, false);
+  writeFileSync(raw + ".meta.json", JSON.stringify({ toolCallId: "retry", bytes: 4, sha256: contentHash("body") }));
+  writeFileSync(join(dir, `spine-capture-${contentHash("old")}.json`), JSON.stringify({ v: 1, key: "old", cursor: -1 }));
+  assert.ok((await migrateLegacyToSqlite(root)).ok);
+  assert.equal(sqliteMigrationStatus(root).cursorFor("old"), null);
+});
+
+test("a broken state-only archive stays recoverable", async (t) => {
+  const root = tempRoot(t);
+  const file = join(root, "spine-capture.json");
+  writeFileSync(file, "{");
+  assert.equal((await migrateLegacyToSqlite(root)).ok, false);
+  assert.equal(readFileSync(file, "utf8"), "{");
+  writeFileSync(file, JSON.stringify({ sessions: { old: 37 } }));
+  assert.ok((await migrateLegacyToSqlite(root)).ok);
+  assert.equal(sqliteMigrationStatus(root).cursorFor("old"), 37);
+});
+
+test("migration and offline export preserve raw age for rotation", async (t) => {
+  const root = tempRoot(t);
+  const dir = sessionDir(root, "old");
+  mkdirSync(dir);
+  const name = rawName("age");
+  const file = join(dir, name);
+  writeFileSync(file, "abc");
+  writeFileSync(file + ".meta.json", JSON.stringify({ toolCallId: "age", sha256: contentHash("abc"), bytes: 3 }));
+  utimesSync(file, 1600000000, 1600000000);
+  assert.ok((await migrateLegacyToSqlite(root)).ok);
+  assert.equal(sqliteListRaws(dir)[0].mtimeMs, 1600000000000);
+  const outDir = join(root, "out");
+  assert.ok(exportSqliteToLegacyDir({ root, outDir }).ok);
+  assert.equal(statSync(join(outDir, "old", name)).mtimeMs, 1600000000000);
 });
 
 test("legacy archives are backed up, imported, verified and cleaned, then compression resumes", async (t) => {

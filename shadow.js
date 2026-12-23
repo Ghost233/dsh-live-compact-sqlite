@@ -8,7 +8,7 @@
  * Never delete the current card's file or another live session. ENOENT counts as already freed.
  */
 import { execFileSync } from "node:child_process";
-import { isSqliteManagedDir, isSqliteRawPath, sqliteDeleteRaw, sqliteListRaws, sqliteReadPins, sqliteRecordPin } from "./sqlite-store.js";
+import { isSqliteManagedDir, isSqliteUnavailableDir, isSqliteRawPath, sqliteDeleteRaw, sqliteUsageVersion, sqliteListRaws, sqliteRawBytes, sqliteReadPins, sqliteReadPinSeq, sqliteRecordPin } from "./sqlite-store.js";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { performance } from "node:perf_hooks";
@@ -1921,6 +1921,29 @@ export function claimSharedSessionOwner(dir, access = {}, root = shadowRootForDi
   writeShadowOwner(dir, access, root);
 }
 
+// Reuse a live owner without taking a root lock for each tool result.
+// On first capture, publish ownership only after the SQLite transaction commits.
+export function withSqliteSessionOwner(dir, access, root, capture) {
+  if (ownerPid(dir) === process.pid) return capture?.();
+  return withShadowRoot(root, () => {
+    if (isLiveOtherSessionOwner(dir)) throw coordinationError(new Error("session already owned"));
+    if (capture) ensureShadowDir(dir, access);
+    const result = capture?.();
+    if (capture && !result?.ok) return result;
+    if (isShadowRootOwned()) writeShadowOwner(dir, access, root);
+    else claimSharedSessionOwner(dir, access, root);
+    if (ownerPid(dir) !== process.pid) throw coordinationError(new Error("session owner not acquired"));
+    return result;
+  });
+}
+
+export function ensureRecoveryDirectory(dir, access, root) {
+  const identity = ensureShadowDirIdentity(dir, access);
+  if (isSqliteManagedDir(dir)) withSqliteSessionOwner(dir, access, root);
+  else if (isSqliteUnavailableDir(dir)) throw coordinationError(new Error("SQLite unavailable"));
+  return identity;
+}
+
 function sessionDirLive(dir, alive = processAlive) {
   const owner = ownerPid(dir);
   if (owner === null) return true;
@@ -2082,6 +2105,7 @@ function readRawPinsOnce(dir) {
 
 function readRawPins(dir) {
   if (isSqliteManagedDir(dir)) return sqliteReadPins(dir);
+  if (isSqliteUnavailableDir(dir)) return { ok: false, seq: -1 };
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const state = readRawPinsOnce(dir);
     if (state?.retry) continue;
@@ -2205,14 +2229,21 @@ function writeRawPinJournalLocked(dir, seq, name) {
 }
 
 export function readSessionRawPinSeq(dir) {
-  if (isSqliteManagedDir(dir)) return sqliteReadPins(dir).seq;
+  if (isSqliteManagedDir(dir)) return sqliteReadPinSeq(dir);
   const state = readRawPins(dir);
   if (!state.ok) return -1;
   return state.seq;
 }
 
 export function recordSessionRawPin(dir, rawFileName, root = shadowRootForDir(dir)) {
-  if (isSqliteManagedDir(dir)) return sqliteRecordPin(dir, basename(String(rawFileName || "")));
+  if (isSqliteManagedDir(dir)) {
+    try {
+      return sqliteRecordPin(dir, basename(String(rawFileName || "")));
+    } catch (error) {
+      throw coordinationError(error);
+    }
+  }
+  if (isSqliteUnavailableDir(dir)) return false;
   const name = basename(String(rawFileName || ""));
   if (!RAW_PIN_FILE_RE.test(name)) return false;
   return withShadowRoot(root, () => {
@@ -2765,6 +2796,7 @@ export function appendDecision(dir, record = {}, { protectPaths = [], rotationIO
       try { rootMtime = statSync(rotationKey).mtimeMs; } catch {}
       const knownMtime = decisionUsageMtime.get(rotationKey);
       const fastPath = rotationScope.exclusive && shadowUsage?.root === rotationKey &&
+        shadowUsage.sqliteUsageVersion === sqliteUsageVersion &&
         shadowUsage?.identity === rotationScope.identity &&
         now - lastRotation < DECISION_ROTATION_INTERVAL_MS &&
         Number.isSafeInteger(knownUsage) && rootMtime !== null && knownMtime === rootMtime;
@@ -3952,6 +3984,7 @@ function readSessionKey(file) {
 }
 
 export function listPluginShadows(dir, {
+  includeRaws = true,
   readdir = readdirSync,
   stat = statSync,
   onError,
@@ -3981,6 +4014,7 @@ export function listPluginShadows(dir, {
       });
     } catch { onError?.(); }
   }
+  if (!includeRaws) return files;
   for (const item of sqliteListRaws(dir)) {
     files.push({ ...item, sessionKey: includeSessionKey ? item.sessionKey : "" });
   }
@@ -3992,6 +4026,7 @@ function byAge(left, right) {
 }
 
 export function listShadowEntries(dir, alive = processAlive, {
+  rawDirs,
   readdir = readdirSync,
   stat = statSync,
   onError,
@@ -4029,7 +4064,8 @@ export function listShadowEntries(dir, alive = processAlive, {
     if (owner > 0) {
       try { live = alive(owner) !== false; } catch { live = true; }
     }
-    for (const file of listPluginShadows(path, { readdir, stat, onError, includeSessionKey })) {
+    rawDirs?.set(path, live);
+    for (const file of listPluginShadows(path, { readdir, stat, onError, includeSessionKey, includeRaws: !rawDirs })) {
       // The directory and its owner define deletion authority. Raw tool output
       // is untrusted data and may itself start with a spine-session marker.
       entries.push({ ...file, legacy: false, live, sessionKey: entry.name });
@@ -4125,6 +4161,9 @@ export function saveShadowTransaction({
         }
         pendingCreated = markCutPendingLocked(file);
         assertDestinationAbsent();
+      }
+      if (isSqliteManagedDir(dir) && isLiveOtherSessionOwner(dir)) {
+        throw coordinationError(new Error("session already owned"));
       }
       if (isShadowRootOwned()) {
         writeShadowOwner(dir, access, shadow);
@@ -4251,7 +4290,8 @@ function rotateShadowLocked({
   const cached = shadowUsage;
   const observed = exclusive ? rotationTime(now) : null;
   const validTime = observed !== null && (!cached || observed >= cached.lastObservedAt);
-  if (exclusive && cached?.cap === cap && validTime && observed >= cached.calibratedAt &&
+  if (exclusive && cached?.sqliteUsageVersion === sqliteUsageVersion && cached.cap === cap &&
+      validTime && observed >= cached.calibratedAt &&
       observed - cached.calibratedAt < USAGE_MAX_AGE_MS && Number.isSafeInteger(cached.bytes) &&
       Number.isSafeInteger(incomingBytes) && incomingBytes >= 0 && !oversize && cached.bytes + incomingBytes < low) {
     cached.lastObservedAt = observed;
@@ -4259,7 +4299,28 @@ function rotateShadowLocked({
   }
   shadowUsage = null;
   let complete = true;
-  const files = listShadowEntries(root, alive, { readdir, stat, onError() { complete = false; } });
+  const rawDirs = new Map();
+  const files = listShadowEntries(root, alive, { rawDirs, readdir, stat, onError() { complete = false; } });
+  const fileBytes = files.reduce((sum, file) => sum + file.size, 0);
+  let used = fileBytes;
+  try {
+    const rawBytes = sqliteRawBytes(root, [...rawDirs.keys()]);
+    if (rawBytes !== null) decisionUsageBytes.delete(root);
+    used += rawBytes ?? 0;
+    // Only evictions need individual raw paths. Recount from the actual candidates
+    // under the rotation guard without scanning the file backend a second time.
+    if (complete && rawBytes !== null && (oversize || used + incomingBytes > cap)) {
+      used = fileBytes;
+      for (const [dir, live] of rawDirs) {
+        for (const file of sqliteListRaws(dir)) {
+          files.push({ ...file, legacy: false, live });
+          used += file.size;
+        }
+      }
+    }
+  } catch {
+    return { ok: false, deleted: 0, freed: 0, used, cap, oversize, failed: true, reason: "scan-incomplete" };
+  }
   const protect = new Set([protectPath, ...protectPaths].filter(Boolean).map((path) => {
     try { return join(realDirectory(dirname(path)), basename(path)); } catch { return resolve(path); }
   }));
@@ -4273,7 +4334,6 @@ function rotateShadowLocked({
   if (!sharedOverlap && readdir === readdirSync && unlink === unlinkSync) {
     sweepOrphanPendingSidecarsLocked(root, sessionPath, current, alive, sharedOverlap, recoveredOwner, protect);
   }
-  let used = files.reduce((sum, file) => sum + file.size, 0);
   const validBytes = [used, incomingBytes, cap].every(Number.isSafeInteger) && used >= 0 && incomingBytes >= 0 && cap > 0;
   // Missing entries make used a lower bound, never evidence of free space.
   // Refuse before deletion as well: a partial scan cannot establish a safe
@@ -4288,7 +4348,7 @@ function rotateShadowLocked({
     if (!exclusive || !validTime) return;
     const completed = rotationTime(now);
     if (completed === null || completed < observed) return;
-    shadowUsage = { root, identity, cap, bytes: used, calibratedAt: completed, lastObservedAt: completed };
+    shadowUsage = { root, identity, sqliteUsageVersion, cap, bytes: used, calibratedAt: completed, lastObservedAt: completed };
   };
   if (!oversize && used + incomingBytes <= cap) {
     publishUsage();

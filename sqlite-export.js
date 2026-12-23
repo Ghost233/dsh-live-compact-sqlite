@@ -1,6 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { sqliteDbPath } from "./sqlite-store.js";
 
@@ -72,7 +72,7 @@ export function exportSqliteToLegacyDir({ root, outDir, force = false } = {}) {
       return target;
     };
 
-    const raws = db.prepare("SELECT dir, name, tool_call_id, body, sha256, bytes, meta_json FROM raws ORDER BY dir, name").all();
+    const raws = db.prepare("SELECT dir, name, tool_call_id, body, sha256, bytes, meta_json, mtime_ms FROM raws ORDER BY dir, name").all();
     const verifyList = [];
     for (const row of raws) {
       const targetDir = dirForRow(row.dir);
@@ -81,9 +81,11 @@ export function exportSqliteToLegacyDir({ root, outDir, force = false } = {}) {
       if (body.length !== Number(row.bytes) || sha256Hex(body) !== row.sha256) {
         throw new Error("database row failed hash verification: " + row.name);
       }
-      writeFileSync(join(targetDir, row.name), body, { mode: 0o600, flag: "wx" });
-      writeFileSync(join(targetDir, row.name + ".meta.json"), String(row.meta_json), { mode: 0o600, flag: "wx" });
-      verifyList.push({ file: join(targetDir, row.name), sha256: row.sha256, bytes: Number(row.bytes) });
+      const file = join(targetDir, row.name);
+      writeFileSync(file, body, { mode: 0o600, flag: "wx" });
+      utimesSync(file, row.mtime_ms / 1000, row.mtime_ms / 1000);
+      writeFileSync(file + ".meta.json", String(row.meta_json), { mode: 0o600, flag: "wx" });
+      verifyList.push({ file, sha256: row.sha256, bytes: Number(row.bytes) });
     }
 
     const pinStates = db.prepare("SELECT dir, seq, floor_seq FROM pin_state").all();

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -48,21 +48,29 @@ test("full round-trip: upstream files -> auto pause + migrate -> new SQLite writ
     setTimeout(check, 25);
   });
   assert.equal(engine.standDown(), false, "engine resumes compression after migration");
+  assert.ok(existsSync(join(rootA, "sess-old")), "migrated session stays discoverable for recovery");
 
-  const fresh = [];
-  for (let i = 0; i < 5; i++) {
-    const text = "迁移后 SQLite 新增原文 " + i + "\n" + "new-content\n".repeat(10);
-    const r = engine.captureOne({ id: "sess-old", surface: { nodes: [] }, eventAt: () => null, snapshotEvents: () => [] }, {
-      seq: i + 1, type: "tool/result", data: { turn: 1, message: { toolCallId: "new-" + i, content: [{ type: "text", text }] } },
-    });
-    // Direct capture path fallback if captureOne requires full session structure:
-    if (!r?.ok) {
-      const c = captureToolResult({ dir: join(rootA, "sess-old"), toolCallId: "new-" + i, text });
-      assert.equal(c.ok, true);
-    }
-    fresh.push({ id: "new-" + i, text });
-  }
   closeAllSqliteStores();
+  const fresh = Array.from({ length: 5 }, (_, i) => ({
+    id: "new-" + i, text: "迁移后 SQLite 新增原文 " + i + "\n" + "new-content\n".repeat(10),
+  }));
+  // Offline export must observe an exited owner, not just a closed connection.
+  const writer = `
+    import assert from "node:assert/strict";
+    import { Context } from "@deepseek-ai/cordis";
+    import Spine from "./index.js";
+    const ctx = new Context(); ctx.logger = { warn() {} };
+    const engine = new Spine(ctx.isolate("compaction"), { auto: false });
+    const session = { id: "sess-old", surface: { nodes: [] }, eventAt: () => null, snapshotEvents: () => [] };
+    for (const [i, { id, text }] of ${JSON.stringify(fresh)}.entries()) {
+      const row = engine.captureOne(session, {
+        seq: i + 1, type: "tool/result", data: { turn: 1, message: { toolCallId: id, content: [{ type: "text", text }] } },
+      });
+      assert.ok(row?.ok, JSON.stringify(row));
+    }
+    await ctx.fiber.dispose();
+  `;
+  execFileSync(process.execPath, ["--input-type=module", "-e", writer]);
 
   const outDir = join(base, "for-upstream");
   execFileSync(process.execPath, ["bin/export-sqlite-to-files.mjs", rootA, outDir], { cwd: process.cwd() });

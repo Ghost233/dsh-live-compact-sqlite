@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { PRUNE_MARKER, prunedTextContradictsOriginal } from "./raw-prune.js";
 
 const SQLITE_FILE = "spine.sqlite";
 const RAW_NAME_RE = /^raw-[0-9a-f]{16}\.txt$/;
-const PRUNE_MARKER = "[... tool result middle pruned ...]";
 const SCHEMA_VERSION = "1";
+// Both exclusive-root fast paths need a fresh scan after inserts or loss of access.
+export let sqliteUsageVersion = 0;
 const connections = new Map();
 const unavailableRoots = new Set();
 
@@ -30,35 +32,38 @@ export function sqliteDbPath(root) {
   return join(canonDir(root), SQLITE_FILE);
 }
 
-function hasLegacyRawFiles(root) {
-  let names;
-  try { names = readdirSync(root); } catch { return false; }
-  for (const name of names) {
-    if (RAW_NAME_RE.test(name) && existsSync(join(root, name))) return true;
+export const JOURNAL_RE = /^\.spine-raw-pin-(\d+)-[0-9a-f]{16}\.json$/;
+export const CURSOR_RE = /^spine-capture-[0-9a-f]{64}\.json$/;
+
+// Probe and import the same legacy files. Stop after the first match on startup.
+export function* legacySessionFiles(root) {
+  const dirs = readdirSync(root, { withFileTypes: true })
+    .filter(e => e.isDirectory() && e.name !== "backups" && !e.name.startsWith("."))
+    .map(e => join(root, e.name));
+  for (const dir of [root, ...dirs]) {
+    const names = readdirSync(dir).filter(name => RAW_NAME_RE.test(name) || JOURNAL_RE.test(name) ||
+      CURSOR_RE.test(name) || name === ".spine-raw-pins.json" || (dir === root && name === "spine-capture.json"));
+    if (names.length) yield { dir, names };
   }
-  for (const name of names) {
-    try {
-      for (const child of readdirSync(join(root, name))) {
-        if (RAW_NAME_RE.test(child)) return true;
-      }
-    } catch {}
-  }
-  return false;
+}
+
+export function hasLegacyData(root) {
+  return !legacySessionFiles(root).next().done;
 }
 
 export function openSqliteStore(root, { create = true } = {}) {
   if (!root) return null;
   const canonical = canonDir(root);
   const cached = connections.get(canonical);
-  if (cached && !cached.closed) return cached.db;
+  if (cached) return cached.db;
   if (!create && !existsSync(sqliteDbPath(canonical))) return null;
   if (create) mkdirSync(canonical, { recursive: true, mode: 0o700 });
   // Lazy-load node:sqlite so file-backend mode never initializes it (Node 22 prints an ExperimentalWarning to stderr).
   const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
   const db = new DatabaseSync(sqliteDbPath(canonical));
+  db.exec("PRAGMA busy_timeout = 2000");
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA synchronous = FULL");
-  db.exec("PRAGMA busy_timeout = 2000");
   db.exec("PRAGMA cache_size = -16384");
   db.exec(`
     CREATE TABLE IF NOT EXISTS meta_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -70,6 +75,7 @@ export function openSqliteStore(root, { create = true } = {}) {
     );
     CREATE INDEX IF NOT EXISTS idx_raws_tool ON raws(dir, tool_call_id);
     CREATE INDEX IF NOT EXISTS idx_raws_mtime ON raws(mtime_ms);
+    CREATE INDEX IF NOT EXISTS idx_raws_usage ON raws(dir, bytes);
     CREATE TABLE IF NOT EXISTS pin_state (dir TEXT PRIMARY KEY, seq INTEGER NOT NULL, floor_seq INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS pins (dir TEXT NOT NULL, name TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (dir, name));
     CREATE TABLE IF NOT EXISTS cursors (key TEXT PRIMARY KEY, cursor INTEGER NOT NULL, updated_ms INTEGER NOT NULL);
@@ -80,7 +86,7 @@ export function openSqliteStore(root, { create = true } = {}) {
     throw new Error("unsupported sqlite schema version: " + versionRow.value);
   }
   db.prepare("INSERT OR IGNORE INTO meta_kv(key, value) VALUES ('schema_version', ?)").run(SCHEMA_VERSION);
-  connections.set(canonical, { db, root: canonical, closed: false });
+  connections.set(canonical, { db });
   return db;
 }
 
@@ -88,6 +94,11 @@ export function markSqliteStoreReady(root) {
   const canonical = canonDir(root);
   const db = openSqliteStore(canonical);
   db.prepare("INSERT OR REPLACE INTO meta_kv(key, value) VALUES ('ready', '1')").run();
+  confirmSqliteReady(canonical);
+}
+
+function confirmSqliteReady(canonical) {
+  if (unavailableRoots.delete(canonical)) sqliteUsageVersion++;
   const entry = connections.get(canonical);
   if (entry) entry.ready = true;
 }
@@ -95,7 +106,6 @@ export function markSqliteStoreReady(root) {
 export function closeAllSqliteStores() {
   for (const entry of connections.values()) {
     try { entry.db.close(); } catch {}
-    entry.closed = true;
   }
   connections.clear();
 }
@@ -110,11 +120,29 @@ function canonSessionDir(dir) {
 }
 
 export const canonicalSessionDir = canonSessionDir;
-export { hasLegacyRawFiles };
+export { RAW_NAME_RE };
 
 export function isSqliteUnavailableDir(dir) {
   if (!dir || sqliteDisabledByEnv()) return false;
   try { return unavailableRoots.has(canonDir(dirname(resolve(dir)))); } catch { return false; }
+}
+
+export function sqliteStoreReady(root) {
+  const canonical = canonDir(root);
+  try {
+    const db = openSqliteStore(canonical);
+    const ready = db.prepare("SELECT value FROM meta_kv WHERE key = 'ready'").get()?.value === "1";
+    if (ready) confirmSqliteReady(canonical);
+    return ready;
+  } catch (error) {
+    markSqliteUnavailable(canonical);
+    throw error;
+  }
+}
+
+function markSqliteUnavailable(root) {
+  if (!unavailableRoots.has(root)) sqliteUsageVersion++;
+  unavailableRoots.add(root);
 }
 
 export function isSqliteManagedDir(dir) {
@@ -124,17 +152,12 @@ export function isSqliteManagedDir(dir) {
   const root = resolve(dirname(resolved));
   if (root === resolved) return false;
   try {
-    const db = openSqliteStore(root);
-    const entry = connections.get(canonDir(root));
-    if (entry?.ready === true) return true;
-    const row = db.prepare("SELECT value FROM meta_kv WHERE key = 'ready'").get();
-    if (row?.value === "1") { if (entry) entry.ready = true; return true; }
-    if (hasLegacyRawFiles(root)) return false;
-    db.prepare("INSERT OR REPLACE INTO meta_kv(key, value) VALUES ('ready', '1')").run();
-    if (entry) entry.ready = true;
+    if (connections.get(canonDir(root))?.ready || sqliteStoreReady(root)) return true;
+    if (hasLegacyData(root)) return false;
+    markSqliteStoreReady(root);
     return true;
   } catch {
-    unavailableRoots.add(root);
+    markSqliteUnavailable(canonDir(root));
     return false;
   }
 }
@@ -168,7 +191,7 @@ function bumpPinInTx(db, dir, name) {
   return nextSeq;
 }
 
-export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, pathLabel }) {
+export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, pathLabel, allowPruned }) {
   const id = String(toolCallId || "");
   const dir = canonSessionDir(inputDir);
   const db = dbForDir(inputDir);
@@ -178,17 +201,23 @@ export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, 
   try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch {}
   const hash = contentSha256(bytes);
   const fileName = sqliteRawName(id);
+  const pruned = bodyText.includes(PRUNE_MARKER);
   const logicalPath = join(inputDir, fileName);
   const metaJson = JSON.stringify({ toolCallId: id, bytes: bytes.length, sha256: hash, turn: turn ?? null, name: name || "", label: pathLabel || "" });
   try {
-    return withSqliteTx(db, () => {
-      const existing = db.prepare("SELECT sha256, bytes, body, meta_json FROM raws WHERE dir = ? AND name = ?").get(dir, fileName);
+    const result = withSqliteTx(db, () => {
+      const existing = db.prepare(`SELECT sha256, bytes, meta_json${pruned ? ", body" : ""} FROM raws WHERE dir = ? AND name = ?`).get(dir, fileName);
       if (existing) {
-        if (bodyText.includes(PRUNE_MARKER)) {
-          const storedText = Buffer.isBuffer(existing.body) ? existing.body.toString("utf8") : String(existing.body);
-          if (storedText.includes(PRUNE_MARKER) || existing.sha256 !== hash) {
-            const head = bodyText.slice(0, bodyText.indexOf(PRUNE_MARKER)).replace(/\r?\n+$/, "");
-            if (!head || !storedText.startsWith(head)) return { ok: false, reason: "duplicate-tool-call-id", toolCallId: id, retryable: false };
+        const record = { ok: true, existed: true, path: logicalPath, bytes: existing.bytes, sha256: existing.sha256, toolCallId: id };
+        if (pruned) {
+          const stored = Buffer.from(existing.body);
+          const original = stored.toString("utf8");
+          if (stored.length !== existing.bytes || contentSha256(stored) !== existing.sha256 || original.includes(PRUNE_MARKER)) {
+            return { ok: false, reason: "hash-mismatch", toolCallId: id, retryable: false };
+          }
+          const provenance = typeof allowPruned === "function" ? allowPruned(record) : "unknown";
+          if (provenance === "contradicted" || (provenance !== true && provenance !== "matched" && prunedTextContradictsOriginal(bodyText, original))) {
+            return { ok: false, reason: "duplicate-tool-call-id", toolCallId: id, retryable: false };
           }
         } else if (existing.sha256 !== hash || Number(existing.bytes) !== bytes.length) {
           return { ok: false, reason: "duplicate-tool-call-id", toolCallId: id, retryable: false };
@@ -196,9 +225,9 @@ export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, 
         bumpPinInTx(db, dir, fileName);
         let prevLabel = pathLabel || "";
         try { prevLabel = JSON.parse(existing.meta_json || "{}").label || ""; } catch {}
-        return { ok: true, existed: true, path: logicalPath, bytes: Number(existing.bytes), sha256: existing.sha256, toolCallId: id, label: prevLabel };
+        return { ...record, label: prevLabel };
       }
-      if (bodyText.includes(PRUNE_MARKER)) {
+      if (pruned) {
         return { ok: false, reason: "already-pruned", toolCallId: id, unrecoverable: true };
       }
       db.prepare("INSERT INTO raws(dir, name, tool_call_id, body, sha256, bytes, meta_json, mtime_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
@@ -206,6 +235,8 @@ export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, 
       bumpPinInTx(db, dir, fileName);
       return { ok: true, existed: false, path: logicalPath, bytes: bytes.length, sha256: hash, toolCallId: id, label: pathLabel || "" };
     });
+    if (result.ok && !result.existed) sqliteUsageVersion++;
+    return result;
   } catch {
     return { ok: false, reason: "unwritable", toolCallId: id, retryable: true };
   }
@@ -256,12 +287,14 @@ export function sqliteRecordPin(inputDir, name) {
   const dir = canonSessionDir(inputDir);
   const db = dbForDir(inputDir);
   if (!db || !RAW_NAME_RE.test(name)) return false;
-  try {
-    withSqliteTx(db, () => bumpPinInTx(db, dir, name));
-    return true;
-  } catch {
-    return false;
-  }
+  withSqliteTx(db, () => bumpPinInTx(db, dir, name));
+  return true;
+}
+
+export function sqliteReadPinSeq(inputDir) {
+  const db = dbForDir(inputDir);
+  const state = db.prepare("SELECT seq FROM pin_state WHERE dir = ?").get(canonSessionDir(inputDir));
+  return Number(state?.seq || 0);
 }
 
 export function sqliteReadPins(inputDir) {
@@ -279,6 +312,20 @@ export function sqliteReadCursor(root, key) {
   const db = openSqliteStore(root);
   const row = db.prepare("SELECT cursor FROM cursors WHERE key = ?").get(String(key));
   return row && Number.isSafeInteger(Number(row.cursor)) ? Number(row.cursor) : null;
+}
+
+// Rotation supplies canonical child paths from one locked root. Restrict the
+// covering-index scan to those directories, even when stale rows remain.
+export function sqliteRawBytes(root, dirs) {
+  const dir = dirs[0] ?? join(root, "_");
+  if (!isSqliteManagedDir(dir)) {
+    if (isSqliteUnavailableDir(dir)) throw new Error("spine: SQLite capacity unavailable");
+    return null;
+  }
+  if (!dirs.length) return 0;
+  return openSqliteStore(root).prepare(`
+    SELECT SUM(bytes) AS total FROM raws WHERE dir IN (SELECT value FROM json_each(?))
+  `).get(JSON.stringify(dirs)).total;
 }
 
 export function sqliteListRaws(inputDir) {

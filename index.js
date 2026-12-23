@@ -25,11 +25,13 @@ import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, load
 import { DEFAULTS, engineConfig, forceCurrentModel, hybridSettings, readSettings } from "./settings.js";
 import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, PRUNE_MARKER, prunedTextContradictsOriginal, rawExcerptText, rawName, rawRecordExists, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
-import { closeAllSqliteStores, isSqliteManagedDir, sqliteReadCursor, sqliteWriteCursor } from "./sqlite-store.js";
+import { closeAllSqliteStores, isSqliteManagedDir, isSqliteUnavailableDir, sqliteReadCursor, sqliteWriteCursor } from "./sqlite-store.js";
 import { sqliteMigrationHold } from "./sqlite-migrate.js";
 import {
   ensureShadowDir,
   ensureShadowDirIdentity,
+  ensureRecoveryDirectory,
+  withSqliteSessionOwner,
   appendDecision,
   appendMaintenanceStatus,
   clearSessionCutPending,
@@ -4889,7 +4891,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       return fail("missing-file", true);
     }
     try {
-      recordSessionRawPin(dir, basename(record.path), configuredRoot);
+      if (isSqliteManagedDir(dir)) withSqliteSessionOwner(dir, {}, configuredRoot);
+      if (!recordSessionRawPin(dir, basename(record.path), configuredRoot)) return fail("unwritable", true);
       return record;
     } catch (error) {
       return fail("unwritable", captureErrorRetryable(error));
@@ -5264,6 +5267,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (isSqliteManagedDir(sessionDir(shadowDirectory(), key))) {
       try { return sqliteReadCursor(shadowDirectory(), key); } catch { return null; }
     }
+    if (isSqliteUnavailableDir(sessionDir(shadowDirectory(), key))) return null;
     try {
       const current = this.captureCursorFile(key);
       const legacy = !existsSync(current);
@@ -5287,6 +5291,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       try { sqliteWriteCursor(shadowDirectory(), key, cursor); } catch (error) { noteShadowWarning(this.ctx?.logger, error); }
       return;
     }
+    if (isSqliteUnavailableDir(sessionDir(shadowDirectory(), key))) return;
     let tmp;
     let fd;
     let tmpIdentity = "";
@@ -5420,13 +5425,20 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     let dirVerifiedId = "";
     if (ids.length && existsSync(dir)) {
       try {
-        dirVerifiedId = ensureShadowDirIdentity(dir, access);
+        dirVerifiedId = ensureRecoveryDirectory(dir, access, shadowDirectory());
         dirVerified = Boolean(dirVerifiedId);
       } catch (error) {
         const bucket = this.sessionBucket(session);
         bucket.lastRecoverVerifiedDir = "";
         bucket.lastRecoverVerifiedDirId = "";
-        throw error;
+        if (error?.code !== "ESHADOWBUSY") throw error;
+        // A warm record must not authorize pruning while another writer owns the session.
+        for (const id of ids) {
+          const key = this.rawKey(session, id);
+          if (this.rawSeen.get(key)?.ok) this.rawSeen.delete(key);
+        }
+        noteShadowWarning(this.ctx?.logger, error);
+        return;
       }
     }
     if (ids.length) {
@@ -5477,7 +5489,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         } else {
           const currentDirId = safeDirectoryIdentity(dir);
           if (!dirVerified || !currentDirId || currentDirId !== dirVerifiedId) {
-            dirVerifiedId = ensureShadowDirIdentity(dir, access);
+            dirVerifiedId = ensureRecoveryDirectory(dir, access, shadowDirectory());
             dirVerified = Boolean(dirVerifiedId);
             const bucket = this.sessionBucket(session);
             bucket.lastRecoverVerifiedDir = dirVerified ? dir : "";
@@ -5569,7 +5581,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (ids.length && needsInitialDirVerify) {
       if (initialDirPresent) {
         try {
-          const verifiedId = ensureShadowDirIdentity(dir, access);
+          const verifiedId = ensureRecoveryDirectory(dir, access, shadowDirectory());
           bucket.lastRecoverVerifiedDir = verifiedId ? dir : "";
           bucket.lastRecoverVerifiedDirId = verifiedId || "";
         } catch (error) {
@@ -5645,7 +5657,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           const currentDirId = safeDirectoryIdentity(dir);
           if (bucket.lastRecoverVerifiedDir !== dir || !currentDirId || bucket.lastRecoverVerifiedDirId !== currentDirId) {
             try {
-              const verifiedId = ensureShadowDirIdentity(dir, access);
+              const verifiedId = ensureRecoveryDirectory(dir, access, shadowDirectory());
               bucket.lastRecoverVerifiedDir = verifiedId ? dir : "";
               bucket.lastRecoverVerifiedDirId = verifiedId || "";
             } catch (dirError) {
@@ -5835,7 +5847,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               if (!verified.has(id)) continue;
               const cached = engine.rawSeen.get(engine.rawKey(session, id));
               if (cached?.ok && cached.path) {
-                recordSessionRawPin(dirname(cached.path), basename(cached.path), shadow);
+                if (!recordSessionRawPin(dirname(cached.path), basename(cached.path), shadow)) {
+                  throw new Error("spine: raw protection unavailable");
+                }
               }
             }
             return runPruneAfterCapture(visibleIds, verified, () => original(session));

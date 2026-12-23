@@ -1,12 +1,13 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { setImmediate as nextTick } from "node:timers";
-import { isLiveOtherSessionOwner } from "./shadow.js";
-import { canonicalSessionDir, contentSha256, hasLegacyRawFiles, markSqliteStoreReady, openSqliteStore, sqliteDisabledByEnv, withSqliteTx } from "./sqlite-store.js";
+import { isLiveOtherSessionOwner, sessionDir } from "./shadow.js";
+import {
+  canonicalSessionDir, contentSha256, hasLegacyData, legacySessionFiles,
+  markSqliteStoreReady, openSqliteStore, sqliteDisabledByEnv, sqliteStoreReady, withSqliteTx,
+  RAW_NAME_RE as RAW_RE, JOURNAL_RE, CURSOR_RE,
+} from "./sqlite-store.js";
 
-const RAW_RE = /^raw-[0-9a-f]{16}\.txt$/;
-const JOURNAL_RE = /^\.spine-raw-pin-(\d+)-[0-9a-f]{16}\.json$/;
-const CURSOR_RE = /^spine-capture-[0-9a-f]{64}\.json$/;
 const running = new Map();
 const warnedRoots = new Map();
 const failedRoots = new Set();
@@ -40,35 +41,21 @@ function hasActiveLegacyWriters(root) {
   return false;
 }
 
-function listSessionDirs(root) {
-  const dirs = [root];
-  let entries = [];
-  try { entries = readdirSync(root, { withFileTypes: true }); } catch {}
-  for (const entry of entries) {
-    if (entry.isDirectory() && entry.name !== "backups" && !entry.name.startsWith(".")) dirs.push(join(root, entry.name));
-  }
-  return dirs;
-}
-
 function scanLegacyFiles(root) {
   const all = [];
   const raws = [];
-  for (const dir of listSessionDirs(root)) {
-    let names = [];
-    try { names = readdirSync(dir); } catch { continue; }
+  const sessions = [...legacySessionFiles(root)];
+  for (const { dir, names } of sessions) {
     for (const name of names) {
       const abs = join(dir, name);
+      all.push(abs);
       if (RAW_RE.test(name)) {
-        all.push(abs);
         raws.push({ abs, dir, name });
-      } else if (name === RAW_RE.exec(name)?.[0] || name.endsWith(".txt.meta.json") && RAW_RE.test(name.slice(0, -10))) {
-        all.push(abs);
-      } else if (name === ".spine-raw-pins.json" || JOURNAL_RE.test(name) || CURSOR_RE.test(name) || (dir === root && name === "spine-capture.json")) {
-        all.push(abs);
+        all.push(abs + ".meta.json");
       }
     }
   }
-  return { all, raws };
+  return { all, raws, sessions };
 }
 
 function writeViaTemp(target, data) {
@@ -85,7 +72,7 @@ function copyVerifiedSource(src, dst) {
   return { bytes: buf.length, sha256: contentSha256(buf) };
 }
 
-function importPinsForDir(db, readDir) {
+function importPinsForDir(db, { dir: readDir, names }) {
   const dir = canonicalSessionDir(readDir);
   let seq = 0;
   let floorSeq = 0;
@@ -96,20 +83,16 @@ function importPinsForDir(db, readDir) {
     if (Number.isSafeInteger(floor) && floor > floorSeq) floorSeq = floor;
     if (s > (pins.get(name) || 0)) pins.set(name, s);
   };
-  try {
+  if (names.includes(".spine-raw-pins.json")) {
     const parsed = JSON.parse(readFileSync(join(readDir, ".spine-raw-pins.json"), "utf8"));
     if (Number.isSafeInteger(parsed.seq)) seq = Math.max(seq, parsed.seq);
     if (Number.isSafeInteger(parsed.floorSeq)) floorSeq = Math.max(floorSeq, parsed.floorSeq);
     for (const [name, s] of Object.entries(parsed.pins || {})) addPin(name, s, parsed.floorSeq || 0);
-  } catch {}
-  let names = [];
-  try { names = readdirSync(readDir); } catch {}
+  }
   for (const name of names) {
     if (!JOURNAL_RE.test(name)) continue;
-    try {
-      const parsed = JSON.parse(readFileSync(join(readDir, name), "utf8"));
-      addPin(parsed.name, parsed.seq, parsed.floorSeq ?? parsed.seq);
-    } catch {}
+    const parsed = JSON.parse(readFileSync(join(readDir, name), "utf8"));
+    addPin(parsed.name, parsed.seq, parsed.floorSeq ?? parsed.seq);
   }
   if (seq > 0) floorSeq = Math.min(floorSeq, seq);
   if (seq > 0 || pins.size > 0) {
@@ -121,27 +104,31 @@ function importPinsForDir(db, readDir) {
   }
 }
 
-function importCursors(db, root) {
-  const mergeCursor = (key, cursor) => {
-    if (typeof key !== "string" || !key || !Number.isSafeInteger(cursor) || cursor < 0) return;
-    db.prepare("INSERT INTO cursors(key, cursor, updated_ms) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET cursor = MAX(cursor, excluded.cursor)")
-      .run(key, cursor, Date.now());
-  };
-  for (const dir of listSessionDirs(root)) {
-    let names = [];
-    try { names = readdirSync(dir); } catch { continue; }
+function importCursors(db, root, sessions, files) {
+  const pathFor = key => join(sessionDir(root, key), `spine-capture-${contentSha256(key)}.json`);
+  // An interrupted attempt can already have imported the legacy value.
+  const remove = db.prepare("DELETE FROM cursors WHERE key = ?");
+  for (const { key } of db.prepare("SELECT key FROM cursors").all()) {
+    if (files.has(pathFor(key))) remove.run(key);
+  }
+  const save = db.prepare("INSERT OR REPLACE INTO cursors(key, cursor, updated_ms) VALUES (?, ?, ?)");
+  const valid = cursor => Number.isSafeInteger(cursor) && cursor >= 0;
+  for (const { dir, names } of sessions) {
     for (const name of names) {
-      if (!CURSOR_RE.test(name)) continue;
-      try {
-        const parsed = JSON.parse(readFileSync(join(dir, name), "utf8"));
-        mergeCursor(parsed.key, parsed.cursor);
-      } catch {}
+      if (name !== "spine-capture.json" && !CURSOR_RE.test(name)) continue;
+      const file = join(dir, name);
+      const parsed = JSON.parse(readFileSync(file, "utf8"));
+      if (name === "spine-capture.json") {
+        // A dedicated cursor shadows the legacy value even after a reset or invalid write.
+        for (const [key, cursor] of Object.entries(parsed?.sessions ?? {})) {
+          if (key && valid(cursor) && !files.has(pathFor(key))) save.run(key, cursor, Date.now());
+        }
+      } else if (parsed?.v === 1 && typeof parsed.key === "string" && parsed.key &&
+          file === pathFor(parsed.key) && valid(parsed.cursor)) {
+        save.run(parsed.key, parsed.cursor, Date.now());
+      }
     }
   }
-  try {
-    const legacy = JSON.parse(readFileSync(join(root, "spine-capture.json"), "utf8"));
-    for (const [key, cursor] of Object.entries(legacy?.sessions || {})) mergeCursor(key, cursor);
-  } catch {}
 }
 
 async function runMigration(root) {
@@ -152,8 +139,7 @@ async function runMigration(root) {
   if (hasActiveLegacyWriters(root)) return { ok: false, reason: "active-writer" };
 
   const initial = scanLegacyFiles(root);
-  if (initial.raws.length === 0) {
-    withSqliteTx(db, () => { importCursors(db, root); });
+  if (!initial.all.length) {
     markSqliteStoreReady(root);
     return { ok: true, migrated: 0 };
   }
@@ -210,8 +196,8 @@ async function runMigration(root) {
   }
 
   withSqliteTx(db, () => {
-    for (const dir of listSessionDirs(root)) importPinsForDir(db, dir);
-    importCursors(db, root);
+    for (const session of initial.sessions) importPinsForDir(db, session);
+    importCursors(db, root, initial.sessions, currentHashes);
   });
 
   const insertedKeys = [];
@@ -220,8 +206,11 @@ async function runMigration(root) {
     withSqliteTx(db, () => {
       for (const item of batch) {
         const metaPath = item.abs + ".meta.json";
-        let meta;
-        try { meta = JSON.parse(readFileSync(metaPath, "utf8")); } catch {
+        let meta, metaJson;
+        try {
+          metaJson = readFileSync(metaPath, "utf8");
+          meta = JSON.parse(metaJson);
+        } catch {
           throw Object.assign(new Error("missing or unreadable meta"), { reason: "corrupt-source", file: item.abs });
         }
         const body = readFileSync(item.abs);
@@ -235,7 +224,7 @@ async function runMigration(root) {
           if (existing.sha256 !== hash) throw Object.assign(new Error("sqlite raw conflict"), { reason: "conflict", file: item.abs });
         } else {
           db.prepare("INSERT INTO raws(dir, name, tool_call_id, body, sha256, bytes, meta_json, mtime_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-            .run(dbDir, item.name, meta.toolCallId, body, hash, body.length, readFileSync(metaPath, "utf8"), Date.now());
+            .run(dbDir, item.name, meta.toolCallId, body, hash, body.length, metaJson, statSync(item.abs).mtimeMs);
           insertedKeys.push({ dir: dbDir, name: item.name, sha256: hash, bytes: body.length });
         }
       }
@@ -252,11 +241,8 @@ async function runMigration(root) {
 
   if (hasActiveLegacyWriters(root)) return { ok: false, reason: "active-writer" };
   const latest = scanLegacyFiles(root);
-  if (latest.raws.length !== initial.raws.length) return { ok: false, reason: "source-changed" };
-  for (const item of latest.raws) {
-    const entry = manifest.find((m) => m.src === item.abs);
-    if (!entry || contentSha256(readFileSync(item.abs)) !== entry.sha256) return { ok: false, reason: "source-changed" };
-  }
+  if (latest.all.length !== currentHashes.size || latest.all.some(src =>
+    currentHashes.get(src) !== contentSha256(readFileSync(src)))) return { ok: false, reason: "source-changed" };
 
   markSqliteStoreReady(root);
 
@@ -265,11 +251,6 @@ async function runMigration(root) {
       if (contentSha256(readFileSync(item.src)) === item.sha256) unlinkSync(item.src);
     } catch {}
   }
-  for (const dir of listSessionDirs(root)) {
-    if (dir === root) continue;
-    try { rmdirSync(dir); } catch {}
-  }
-
   return { ok: true, migrated: initial.raws.length, backupDir };
 }
 
@@ -288,7 +269,12 @@ export function sqliteMigrationHold(root, logger) {
   if (!root || sqliteDisabledByEnv()) return false;
   const canonical = resolve(root);
   try {
-    openSqliteStore(canonical);
+    if (sqliteStoreReady(canonical)) return false;
+    if (failedRoots.has(canonical)) return true;
+    if (!hasLegacyData(canonical) && !running.has(canonical)) {
+      markSqliteStoreReady(canonical);
+      return false;
+    }
   } catch (error) {
     if (!warnedRoots.has(canonical)) {
       warnedRoots.set(canonical, true);
@@ -296,13 +282,6 @@ export function sqliteMigrationHold(root, logger) {
     }
     return true;
   }
-  const row = openSqliteStore(canonical).prepare("SELECT value FROM meta_kv WHERE key = 'ready'").get();
-  if (row?.value === "1") return false;
-  if (!hasLegacyRawFiles(canonical) && !running.has(canonical)) {
-    markSqliteStoreReady(canonical);
-    return false;
-  }
-  if (failedRoots.has(canonical)) return true;
   if (!running.has(canonical)) {
     void migrateLegacyToSqlite(canonical).then((res) => {
       if (!res?.ok) {

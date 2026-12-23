@@ -11,6 +11,7 @@ import { basename, dirname, join, parse, resolve } from "node:path";
 import {
   acquireExclusiveClaimChain,
   claimSharedSessionOwner,
+  withSqliteSessionOwner,
   clearLinklessMarker,
   clearStrandedWxi,
   directoryIdentity,
@@ -43,6 +44,7 @@ import {
   sqliteReadRawByPath,
   sqliteRawExists,
 } from "./sqlite-store.js";
+import { PRUNE_MARKER, prunedTextContradictsOriginal } from "./raw-prune.js";
 
 export function hasInjectedAccess(access = {}) {
   return Object.values(access || {}).some((value) => typeof value === "function");
@@ -53,21 +55,7 @@ export function rawRecordExists(filePath) {
   return existsSync(filePath) && existsSync(`${filePath}.meta.json`);
 }
 
-export const PRUNE_MARKER = "[... tool result middle pruned ...]";
-
-export function prunedTextContradictsOriginal(prunedText, originalText) {
-  if (typeof prunedText !== "string" || typeof originalText !== "string") return false;
-  const firstIdx = prunedText.indexOf(PRUNE_MARKER);
-  if (firstIdx < 0) return false;
-  const lastIdx = prunedText.lastIndexOf(PRUNE_MARKER);
-  const head = prunedText.slice(0, firstIdx).replace(/\r?\n+$/, "");
-  const tail = prunedText.slice(lastIdx + PRUNE_MARKER.length).replace(/^\r?\n+/, "");
-  if (originalText.length === 0) return true;
-  if (head.length + tail.length > originalText.length) return true;
-  if (head && !originalText.startsWith(head)) return true;
-  if (tail && !originalText.endsWith(tail)) return true;
-  return false;
-}
+export { PRUNE_MARKER, prunedTextContradictsOriginal };
 
 function pathDefinitelyAbsent(path) {
   try {
@@ -1116,10 +1104,16 @@ function captureToolResultLocked({
 
 export function captureOwnedToolResult(options) {
   const { dir, access = {}, root = shadowRootForDir(dir) } = options;
-  if (isSqliteManagedDir(dir) && !hasInjectedAccess(access)) {
-    return sqliteCaptureRaw(options);
-  }
+  const sqlite = !hasInjectedAccess(access) && isSqliteManagedDir(dir);
   if (isSqliteUnavailableDir(dir)) return { ok: false, reason: "unwritable", toolCallId: options.toolCallId, retryable: true };
+  if (sqlite) {
+    try {
+      return withSqliteSessionOwner(dir, access, root, () => sqliteCaptureRaw(options));
+    } catch (error) {
+      if (error?.code !== "ESHADOWBUSY") throw error;
+      return { ok: false, reason: "unwritable", toolCallId: options.toolCallId, retryable: true };
+    }
+  }
   ensureShadowDir(dir, access);
   return withShadowRoot(root, () => captureOwnedToolResultLocked({ ...options, root }));
 }
