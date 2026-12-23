@@ -1,7 +1,7 @@
 // Derived from Penro Loop v1.1.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 import { hybridSettings } from "./settings.js";
-import { PenroSessionController } from "./penro-fold.js";
+import { MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { offload } from "./penro-ingress.js";
 
 const registries = new WeakMap(),
@@ -23,6 +23,8 @@ const parameters = {
     queries: { type: "array", items: string },
     changes: {
       type: "array",
+      minItems: 1,
+      maxItems: MAX_FOLD_CHANGES,
       items: {
         type: "object",
         required: ["start_id", "text"],
@@ -33,7 +35,7 @@ const parameters = {
   },
 };
 
-function owns(engine, agent) {
+export function owns(engine, agent) {
   if (!agent?.session?.id || engine.disposed || engine.standDown()) return false;
   // In 0.3 the Agent's scope can see the global provider while its preset
   // owns a separate service. Follow the Agent's bound revision across HMR.
@@ -52,7 +54,7 @@ function register(tools, engines, pairing) {
     name: "live_compact_context",
     host: "independent",
     description:
-      "Read exact archived lines from Live Compact shadow items (action='read', target='ingress:<id>'|'cut:<id>'|'fold:<id>'|'<toolCallId>', optional offset/limit/query), search completed context groups (action='find', queries=[...]), or fold completed multi-stage history ranges (action='fold', changes=[{start_id, end_id?, text}]) ONLY when a <live_compact_notice> is present.",
+      `Read exact archived lines from Live Compact shadow items (action='read', target='ingress:<id>'|'cut:<id>'|'fold:<id>'|'<toolCallId>', optional offset/limit/query), search completed context groups (action='find', queries=[...]), or fold completed multi-stage history ranges (action='fold', changes=[{start_id, end_id?, text}], 1–${MAX_FOLD_CHANGES} changes) ONLY when a <live_compact_notice> is present.`,
     parameters,
     isConcurrencySafe: () => false,
     output: { schema: { type: "string" }, render: (_args, text) => [{ type: "text", text }] },

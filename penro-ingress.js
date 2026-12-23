@@ -2,8 +2,10 @@
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 import { resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
-import { archive, validId } from "./penro-vault.js";
+import { archive } from "./penro-vault.js";
+import { validArchiveId } from "./penro-ids.js";
 import { shadowDirectory } from "./shadow.js";
+import { backgroundJobReceipt, exitCodeOf } from "./plan.js";
 import { POLICY_PRIORS, computeBashIngressThreshold, shouldOffloadMeasuredIngress } from "./penro-policy.js";
 
 const excluded = new Set([
@@ -73,13 +75,26 @@ function excerpt(lines) {
   return parts.join("\n");
 }
 
+// The host retains isError when content is replaced, but successful tool dispatch
+// can still carry a non-zero shell exit code. Its value is not in the session log.
+function shellExitMarker(name, result, text) {
+  if (result.isError || !["bash", "pwsh", "shell"].includes(name)) return "";
+  const value = result.value;
+  if (value?.kind && value.kind !== "foreground") return "";
+  const code = value?.kind === "foreground" ? value.exitCode : exitCodeOf(text);
+  if (!Number.isSafeInteger(code)) return "";
+  if (code === 0 && (value?.timedOut || value?.stopped != null || value?.aborted || value?.signal || value?.sandbox?.denied))
+    return "";
+  return `\n[exit code: ${code}]`;
+}
+
 export function offload(engine, exec, result, controller, settings) {
   const { name, callId, agent } = exec;
   const read = reads.has(name);
   if (
     controller.sealed(exec) ||
     !settings.ingressOffload ||
-    !validId(callId) ||
+    !validArchiveId("ingress", callId) ||
     excluded.has(name) ||
     (name === "str_replace_editor" && exec.arguments?.command !== "view") ||
     touchesVault(exec.arguments) ||
@@ -105,13 +120,21 @@ export function offload(engine, exec, result, controller, settings) {
   const total = controller.estimate(text);
   if (!large && total <= threshold) return;
   const lines = text.split("\n");
-  const body = (!result.isError && structured(text, lines)) || excerpt(lines);
+  const receipt = !result.isError && (!result.value?.kind || result.value.kind === "promoted")
+    ? backgroundJobReceipt(text, name) : undefined;
+  const marker = receipt ? "\n" + receipt.marker : shellExitMarker(name, result, text);
+  let body = (!result.isError && structured(text, lines)) || excerpt(lines);
+  // Keep the terminal status last, even when the tail was clipped or summarized.
+  if (marker) {
+    const trimmed = body.trimEnd();
+    if (trimmed.endsWith(marker)) body = trimmed.slice(0, -marker.length).replace(/\r$/, "");
+  }
   const target = "ingress:" + callId;
   const frame = (saved) =>
-    `${body}\n[shadow:${target}]\n[Live Compact ingress preview: ${lines.length} lines / ~${total} tokens (${saved} saved). Verbatim output archived as ${target} — call live_compact_context {"action":"read","target":"${target}","offset":1,"limit":120} or {"action":"read","target":"${target}","query":"..."} for omitted lines.]`;
+    `${body}\n[shadow:${target}]\n[Live Compact ingress preview: ${lines.length} lines / ~${total} tokens (${saved} saved). Verbatim output archived as ${target} — call live_compact_context {"action":"read","target":"${target}","offset":1,"limit":120} or {"action":"read","target":"${target}","query":"..."} for omitted lines.]${marker}`;
   const preview = frame(total - controller.estimate(frame(total)));
   const cost = controller.estimate(preview);
-  const bodyTokens = controller.estimate(body);
+  const bodyTokens = controller.estimate(body + marker);
   if (cost >= total) return;
   if (
     !large && !read &&

@@ -12,6 +12,7 @@ import {
   resolvePricingCliff,
   resolveModelConservatism,
   POLICY_PRIORS,
+  deletionBoundaryError,
   validateDeletionBoundary,
 } from "dsh-live-compact/penro";
 import { hybridSettings, engineConfig } from "../settings.js";
@@ -127,6 +128,16 @@ test("ski rental accumulates exactly until done, active and summary decisions fi
     assert.equal(validateDeletionBoundary(d, ["u"]), false);
     if (mode === "active") assert.equal(validateDeletionBoundary(d, ["r0", "r2"]), false);
   }
+});
+
+test("boundary diagnostics distinguish skipped summaries from protected work (#116)", () => {
+  const d = { authorizedSummaryIds: ["x9", "x3", "x6"], authorizedWorkIds: ["r5", "r7"],
+    authorizedIds: ["x9", "x3", "x6", "r5", "r7"] };
+  assert.match(deletionBoundaryError(d, ["x9", "r5", "x6"]), /summary skips x3 after x9/);
+  assert.match(deletionBoundaryError(d, ["r6"]), /Protected/);
+  assert.equal(validateDeletionBoundary(d, ["x9", "x9"]), false);
+  assert.equal(validateDeletionBoundary(d, ["x3", "r7", "x9", "r5"]), true);
+  assert.equal(validateDeletionBoundary({ ...d, foldOnlyAuthorized: true }, ["r5"]), false);
 });
 
 test("a surface delta moves the step baseline without observing a synthetic step", () => {

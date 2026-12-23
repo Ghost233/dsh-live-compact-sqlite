@@ -1,6 +1,6 @@
 > **个人分支 · dsh-live-compact-sqlite**
 >
-> 本仓库 Fork 自 [Tranquillitatis-Lab / dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)，初始基线为上游 1.2.0（提交 `95caa83`），当前已合并同步上游 **1.2.1**（提交 `fe2bd66`）。感谢 **MerkyorLynn** 与所有上游贡献者——Live Compact“边做边压、保留前缀、原文可回读”的设计非常契合我的使用习惯，本分支无意替代上游，只为解决我个人项目中的特定卡顿。
+> 本仓库 Fork 自 [Tranquillitatis-Lab / dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)，初始基线为上游 1.2.0（提交 `95caa83`），当前已合并同步上游 **1.2.2**（提交 `eac36de`）。感谢 **MerkyorLynn** 与所有上游贡献者——Live Compact“边做边压、保留前缀、原文可回读”的设计非常契合我的使用习惯，本分支无意替代上游，只为解决我个人项目中的特定卡顿。
 >
 > **为什么做这个分支（个人项目个案，非上游普遍缺陷）**
 >
@@ -15,11 +15,11 @@
 > - **首次升级自动迁移**：检测到旧版原文文件时，通过上游统一的停机机制（`standDown`）自动暂停压缩（不影响 Host 其他功能），打包备份到 `<归档根>/backups/pre-sqlite-*/` 并校验可恢复后分批导入 SQLite；核验通过才清理已迁移的旧文件（备份始终保留），随后恢复压缩并由上游补录机制补齐暂停期间的记录。中断后下次启动自动续传；失败保留原数据并提示一次，绝不降级混写两套格式。
 > - **可离线退回官方版**：提供独立导出脚本，停写后可把 SQLite 中的全部记录（含最新数据）导出为上游兼容的文件格式，随时切回上游原版。
 > - **列表显示名区分**：在「插件」列表中的主标题显示为 **`dsh-live-compact-sqlite`**（通过官方 `locale` 元数据指定显示标题；内部包名 `name` 仍为上游 `dsh-live-compact`，`gate.js` 与上游测试零改动，方便跟随上游合并）。
-> - **方便跟随上游**：SQLite 实现集中在独立的 `sqlite-store.js`、`sqlite-migrate.js`、`sqlite-export.js` 三个模块，上游源码只保留极少量调用入口；CI 与发版只针对当前 Station 使用的 DSH `0.3.0-rc.4` 做定点兼容检查并运行 SQLite 专项测试（`npm run test:sqlite`），不再维护旧版本宿主兼容性测试矩阵；原上游文件后端仍可通过 `npm run test:gate:files` 手动验证。
+> - **方便跟随上游**：SQLite 实现集中在独立的 `sqlite-store.js`、`sqlite-migrate.js`、`sqlite-export.js` 三个模块，上游源码只保留极少量调用入口；CI 与发版只针对当前 Station 使用的 DSH `0.3.0-rc.4` 做定点兼容检查并运行 SQLite 专项测试（`npm run test:sqlite`），不再维护旧版本宿主兼容性测试矩阵。
 >
 > **个人版安装与版本**
 >
-> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.2.4`** 已同步上游 `1.2.1`，含 PTC `solo fold` 与热升级修复；非 SQLite 的额外改动已还原，尽量贴近上游便于后续同步），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
+> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.2.5`** 已同步上游 `1.2.2`，包含阶段折叠连续性、有界重试与 Shadow 预检改进），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
 >
 > - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.2.4/dsh-live-compact-10.2.4.tgz
 > - **Station 桌面端**：下载 `.tgz` 在插件设置中离线安装，或在插件管理中将 `dsh-live-compact` 依赖指定为上述 URL。
@@ -36,7 +36,7 @@
 >    ```
 >    （若使用默认位置，macOS/Linux 归档根目录通常为 `~/.dsh/compaction-spine/shadow`，安装了插件依赖后也可直接从安装包目录运行该脚本。）
 > 3. 备份原 `shadow` 目录（连同其中的 `backups/` 个人备份包），将导出目录的内容放回原 `shadow` 位置（或通过 `SPINE_SHADOW_DIR` 指定导出目录）。
-> 4. 卸载个人版，按下方上游官方说明安装 `dsh-live-compact@1.2.0`。导出文件已经过上游原版读取验证，旧卡片回读、补录游标与容量轮转均可继续使用。
+> 4. 卸载个人版，按下方上游官方说明安装 `dsh-live-compact@1.2.2`。导出文件已经过上游原版读取验证，旧卡片回读、补录游标与容量轮转均可继续使用。
 >
 > ---
 >
@@ -49,15 +49,15 @@ Live Compact 是 DSH 的上下文压缩插件。它先备份原文，再在本�
 
 **方式一：DSH 应用内直接添加（桌面端 / Web 网页端推荐）**
 
-左侧边栏 → **插件** → 右上角 **添加插件** → 输入 `dsh-live-compact@1.2.1` → **安装** → **立即启用**（安装或升级后建议重启一次 DSH 以接管已有会话；请勿与 `billion-context`、`dsh-compaction-weave` 等其他压缩插件同时启用）。
+左侧边栏 → **插件** → 右上角 **添加插件** → 输入 `dsh-live-compact@1.2.2` → **安装** → **立即启用**（安装或升级后建议重启一次 DSH 以接管已有会话；请勿与 `billion-context`、`dsh-compaction-weave` 等其他压缩插件同时启用）。
 
 **方式二：命令行安装**
 
 `headless` 和 `web` 是独立的 profile，按需运行对应命令。两端都用就各装一次。
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.2.1
-dsh plugin --profile web add dsh-live-compact@1.2.1
+dsh plugin --profile headless add dsh-live-compact@1.2.2
+dsh plugin --profile web add dsh-live-compact@1.2.2
 ```
 
 支持 DSH `>=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-rc.2 <=0.3.0`。
@@ -69,7 +69,7 @@ dsh plugin --profile web add dsh-live-compact@1.2.1
 **全局 CLI（可选）** 用于查看版本、用 `stats` 查看压缩统计或用 `repair-v4` 修复旧会话。
 
 ```sh
-npm install -g dsh-live-compact@1.2.1
+npm install -g dsh-live-compact@1.2.2
 dsh-live-compact --version
 ```
 
@@ -143,6 +143,14 @@ Billion Context 关闭了宿主兜底，仍会调用自己的 `compress`。两�
 | 原生 Penro Loop 模式（Pure Penro Loop） | false | true | true |
 | 经典模式（Classic） | true | false | false |
 
+### 新会话和独立子代理的首轮前缀（可选）
+
+同一工作区里，子代理的任务常常各不相同，但工作区指令和技能目录相同。在「高级设置」将「首轮前缀优化」填为 `true`，或在 `compaction-spine` 配置中设置 `firstStepPrefix: true`。默认关闭，独立于本地小切。已加载的预设需重新加载才能取得新的根设置。
+
+开启后，插件只在空白会话的第一步将已获准的工作区指令和完整技能目录移到任务前，任务、运行环境和时间保持原有相对顺序。**这个顺序也会写入新会话历史**。继承历史的分叉、多条输入、未知注入、指令增量、目录更新或缺少必要来源信息时保留原顺序。关闭后不重写已有记录。
+
+排序不会跨会话读取消息、添加模型请求或直接共享 KV。只有连续相同的请求前缀才有机会命中，实际用量以推理服务回执为准。
+
 <a id="localcut"></a>
 
 ### 模式选择建议：何时保持开启小切 vs 何时关闭小切（原生 Penro Loop）
@@ -180,7 +188,7 @@ dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 各自宿主实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| >=0.3.0-rc.2 <=0.3.0`，headless / 网页端 / 桌面端) | `v1.2.1` | 默认融合动态归档、本地小切和阶段折叠，支持 `repair-v4` 修复旧会话 | `dsh plugin --profile headless add dsh-live-compact@1.2.1` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
+| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| >=0.3.0-rc.2 <=0.3.0`，headless / 网页端 / 桌面端) | `v1.2.2` | 默认融合动态归档、本地小切和阶段折叠，支持 `repair-v4` 修复旧会话 | `dsh plugin --profile headless add dsh-live-compact@1.2.2` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
 | **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.1.8` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
 
 > DSH 每组含四模型的 80 场前端构建和 24 场后端排障。Pi 使用三模型 WebUniverse 固定 20 题，每组连续运行并持久化会话。任务集和会话方式不同，绝对通过率不宜跨宿主比较。
@@ -424,6 +432,7 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 | `SPINE_POINTER_TOKENS` | `SPINE_CHUNK_MAX`（默认 32000） | 单个工具结果超过此 token 数才只留指针。 |
 | `SPINE_MIN_TOKENS` | 20000 | 小切的最低上下文 token 数，轮中另有 48,000 的起点。 |
 | `SPINE_MID_TURN` | 开启 | 同轮内在完整工具步骤与下一次模型请求之间小切。设为 `0` 仅保留轮末小切。 |
+| `SPINE_FIRST_STEP_PREFIX` | 关闭 | 设为 `1` 在新会话首轮将工作区指令和技能目录排到任务前。 |
 | `SPINE_KEEP_ROUNDS` | 3 | 原处保留的最近已结束工具轮数，至少 1 轮；旧非法值回退。 |
 | `SPINE_KEEP_ROUND_TOKENS` | 32000 | 云端收尾的停止线；最近 3 个已结束工具轮始终留在原文。 |
 | `SPINE_CHUNK_MIN` | 1000 | 一刀至少包含的 token 数。 |

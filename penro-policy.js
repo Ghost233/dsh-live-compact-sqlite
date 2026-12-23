@@ -704,37 +704,36 @@ export function renderDecisionNotice(decision) {
   return `[Penro Loop] ${decision.mode}: ${decision.candidateIds.length} nodes (${k}K) eligible up to ${decision.allowedUpToId}${extra}.`;
 }
 
-function isContiguousSubsequence(allowed, requested) {
-  if (requested.length === 0) return true;
-  const indexOf = new Map(allowed.map((id, i) => [id, i]));
-  const indices = [];
-  for (const id of requested) {
-    const idx = indexOf.get(id);
-    if (idx === undefined) return false;
-    indices.push(idx);
-  }
-  indices.sort((a, b) => a - b);
+function sequenceError(allowed, requested, kind) {
+  if (requested.length < 2) return null;
+  const order = new Map(allowed.map((id, i) => [id, i]));
+  const indices = requested.map((id) => order.get(id)).sort((a, b) => a - b);
   for (let i = 1; i < indices.length; i++) {
-    if (indices[i] !== indices[i - 1] + 1) return false;
+    const prev = indices[i - 1];
+    if (indices[i] === prev) return `Duplicate ${kind} group: ${allowed[prev]}`;
+    if (indices[i] !== prev + 1)
+      return `Invalid non-contiguous fold boundary: ${kind} skips ${allowed[prev + 1]} after ${allowed[prev]}`;
   }
-  return true;
+  return null;
 }
 
-/** Validates contiguous work slice, contiguous summary slice, or valid piggyback (summary slice + work slice). */
-export function validateDeletionBoundary(decision, requestedIds) {
-  if (requestedIds.length === 0 || decision.authorizedIds.length === 0) return false;
-  const allowedSummary = decision.authorizedSummaryIds;
-  const allowedWork = decision.mode === "fold" || decision.foldOnlyAuthorized ? [] : decision.authorizedWorkIds;
-  const sumSet = new Set(allowedSummary);
-  const workSet = new Set(allowedWork);
-  const reqSum = [];
-  const reqWork = [];
+/** Work and summary IDs each follow surface order, not their numeric suffixes. */
+export function deletionBoundaryError(decision, requestedIds) {
+  if (!requestedIds.length || !decision.authorizedIds.length) return "No authorized fold range";
+  const summaries = decision.authorizedSummaryIds;
+  const work = decision.mode === "fold" || decision.foldOnlyAuthorized ? [] : decision.authorizedWorkIds;
+  const summarySet = new Set(summaries), workSet = new Set(work);
+  const reqSum = [], reqWork = [];
   for (const id of requestedIds) {
-    if (sumSet.has(id)) reqSum.push(id);
+    if (summarySet.has(id)) reqSum.push(id);
     else if (workSet.has(id)) reqWork.push(id);
-    else return false;
+    else return "Protected fold range";
   }
-  return isContiguousSubsequence(allowedSummary, reqSum) && isContiguousSubsequence(allowedWork, reqWork);
+  return sequenceError(summaries, reqSum, "summary") ?? sequenceError(work, reqWork, "work");
+}
+
+export function validateDeletionBoundary(decision, requestedIds) {
+  return deletionBoundaryError(decision, requestedIds) === null;
 }
 export * from "./penro-rates.js";
 export * from "./penro-presets.js";
