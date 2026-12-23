@@ -10,7 +10,10 @@ export async function mountPtc(ctx, root, session) {
   ctx.provide("sandboxPolicy", { defaultMode: mode, resolve: () => ({ mode, workspaceRoot: root, sessionId: session.id }) });
   new LocalSubprocessRuntime(ctx);
   const runtime = new NodePtcRuntime(ctx, NodePtcRuntime.Config({ timeoutMs: 10000 }));
-  if (!sessions.Session) {
+  if (typeof ctx.tools.setExecutor === "function") {
+    const { PtcExecutor } = await import("@deepseek-ai/dsh-tool-executor-ptc");
+    ctx.tools.setExecutor(new PtcExecutor(ctx));
+  } else if (!sessions.Session) {
     const { PtcToolRegistry } = await import("@deepseek-ai/dsh-tool-registry-ptc");
     ctx.tools.setRoot(new PtcToolRegistry(ctx, { name: "run_code", runtime }));
   }

@@ -285,6 +285,12 @@ export function registerSwitch101(host) {
     session.append("request/header", { header: { config: previous }, reason: "initial" });
     session.append("turn/start", { turn: 18 });
     user("Earlier context");
+    // The 0.4 range selector requires an answered prefix.
+    if (engine.config.maxPressureFailures != null) add("assistant/message", {
+      turn: 18, step: 0, stream: [], message: createAssistantMessage({
+        content: [{ type: "text", text: "Prior context received." }], source: old,
+      }),
+    });
     const [system, ...prefix] = session.surface.nodes;
     assert.equal(session.eventAt(system).type, "system/message");
     const prices = new Map(prefix.map(seq => [seq, 10]));
@@ -315,7 +321,7 @@ export function registerSwitch101(host) {
       });
       const totalTokens = nodes.reduce((sum, node) => sum + node.tokens, 20_000); // tool schemas
       if (header?.config?.model === next.model) costs.push(totalTokens);
-      return { nodes, totalTokens, totalHeuristicTokens: totalTokens };
+      return { nodes, surfaceTokens: totalTokens - 20_000, totalTokens, totalHeuristicTokens: totalTokens };
     };
     ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 200_000 },
       defaultMaxTokens: explicit ? 40_000 : 100_000 });
@@ -526,7 +532,8 @@ export function registerSwitch101(host) {
     const estimate = x.ctx.tokenMeter.estimateMessage;
     x.ctx.tokenMeter.estimateMessage = message =>
       x.calls.length === 2 && message.source?.kind === "compact-checkpoint" ? 60_000 : estimate(message);
-    await rejected(x, error => assert.match(error.message, /^compaction still above threshold after 1 /));
+    await rejected(x, error => assert.match(error.message, x.engine.config.maxPressureFailures == null
+      ? /^compaction still above threshold after 1 / : /^compaction still above threshold \(/));
     x.counts(2, 1);
     assert.match(JSON.stringify(x.events("compaction/end").at(-1).data.error), /summary is not smaller/);
   });
@@ -541,7 +548,11 @@ export function registerSwitch101(host) {
   nodeTest("#101 normal pressure stops quietly on a lone checkpoint without switch acceptance", async t => {
     const x = await scenario(t);
     const pressure = () => x.engine.compactIfNeeded(x.agent, "pressure", x.signal);
-    assert.deepEqual((await pressure()).shadowedSeqs, x.prefix);
+    if (x.engine.config.maxPressureFailures != null) {
+      // 0.4 commits once and reports remaining pressure to its failure counter.
+      await assert.rejects(pressure(), /^Error: compaction still above threshold \(61800 /);
+      assert.deepEqual(x.events("compaction/summary")[0].data.shadowedSeqs, x.prefix);
+    } else assert.deepEqual((await pressure()).shadowedSeqs, x.prefix);
     assert.equal(await pressure(), null);
     await x.ctx.waterfall("agent/pre-step",
       { agent: x.agent, signal: x.signal, modelSelection: x.previous, turn: 18, step: 2 }, async () => ({ kind: "enter" }));
@@ -560,6 +571,12 @@ export function registerSwitch101(host) {
       sourceEventSeqs: x.prefix,
     });
     x.ctx.tokenMeter.estimateMessage = () => 100;
+    if (x.engine.config.maxPressureFailures != null) {
+      // 0.4 leaves an unanswered user card alone.
+      assert.equal(await x.run(), null);
+      assert.ok(x.session.surface.nodes.includes(card.seq));
+      return x.counts(0, 0);
+    }
     assert.deepEqual((await x.run()).shadowedSeqs, [card.seq]);
     x.counts(1, 1);
   });
@@ -579,6 +596,11 @@ export function registerSwitch101(host) {
         result = await x.engine.compactRegion(checkpoint, checkpoint, x.agent, x.calls[0].signal);
       } else {
         result = await x.engine.compactIfNeeded(x.agent, trigger, x.signal);
+      }
+      if (trigger !== "compactRegion" && x.engine.config.maxPressureFailures != null) {
+        assert.equal(result, null);
+        assert.ok(x.session.surface.nodes.includes(checkpoint));
+        return x.counts(1, 1);
       }
       assert.deepEqual(result.shadowedSeqs, [checkpoint]);
       assert.deepEqual([x.calls[1].provider, x.calls[1].model], [x.previous.provider, x.previous.model]);

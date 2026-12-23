@@ -140,15 +140,25 @@ function groupsOf(engine, session, pairing) {
       messages,
       tool: calls(message).length > 0,
     };
+    if (kind === "user") group.genuineUser = pairing.genuineUser ? pairing.genuineUser(session, start) : true;
     if (i - 1 <= systemBoundary || seqs.includes(lastTodo)) group.complete = false;
     result.push(group);
   }
   return result;
 }
 
-function ptcOnly(engine, agent) {
+// Host notices still separate ranges, but do not replace the user who received the grant.
+function activeUserSeq(groups) {
+  return groups.findLast((g) => g.kind === "user" && g.genuineUser !== false)?.start ??
+    groups.findLast((g) => g.kind === "user")?.start;
+}
+
+function ptcOnly(engine, agent, schemas) {
   try {
     const tools = engine.hostService("tools");
+    // 0.2.2 keeps the executor's transport outside the capability registry.
+    if (typeof tools?.setExecutor === "function")
+      return schemas?.length === 1 && schemas[0].name === "run_code";
     if (!tools?.get?.("run_code", agent)) return false;
     // 0.3 roots expose their callable entries; 0.2 distinguishes SDK schemas
     // from the schemas actually sent to the model.
@@ -212,6 +222,7 @@ export class PenroSessionController {
   latest = 0;
   latestFromUsage = false;
   constructor(engine, state, pairing) {
+    this.resetFoldRejections();
     this.engine = engine;
     this.state = state;
     this.pairing = pairing;
@@ -289,6 +300,39 @@ export class PenroSessionController {
     this.grant = null;
     this.requestSeq = -1;
   }
+  resetFoldRejections() {
+    this.turnFoldRejections = 0;
+    this.consecutiveFoldRejections = 0;
+    this.foldPausedForTurn = false;
+    this.foldCooldownUntilStep = 0;
+  }
+  foldPaused() {
+    return this.foldPausedForTurn || this.steps < this.foldCooldownUntilStep;
+  }
+  recordFoldRejection(reason, alreadyPaused = false) {
+    this.turnFoldRejections++;
+    this.consecutiveFoldRejections++;
+    if (!alreadyPaused) {
+      if (/shadow backup is full|unavailable session archive/i.test(reason)) {
+        this.foldPausedForTurn = true;
+        this.foldCooldownUntilStep = this.steps + 12;
+      } else if (this.turnFoldRejections >= 2 || this.consecutiveFoldRejections >= 3) {
+        this.foldPausedForTurn = true;
+        if (this.consecutiveFoldRejections >= 3)
+          this.foldCooldownUntilStep = this.steps + Math.min(32, 8 * (this.consecutiveFoldRejections - 1));
+      }
+      if (this.foldPausedForTurn) this.invalidateGrant();
+    }
+    try {
+      this.engine.recordDecision(this.state, {
+        phase: "stage-fold", result: "rejected",
+        reason: String(reason || "rejected").slice(0, 160),
+        turnFoldRejections: this.turnFoldRejections,
+        consecutiveFoldRejections: this.consecutiveFoldRejections,
+        paused: this.foldPaused(),
+      });
+    } catch {}
+  }
   onSurfaceChanged() {
     this.invalidateGrant();
     this.latest = 0;
@@ -297,6 +341,7 @@ export class PenroSessionController {
     this.policy?.resetStepBaseline();
   }
   onNativeCompacted() {
+    this.resetFoldRejections();
     this.onSurfaceChanged();
     this.lastOutputTokens = undefined;
     this.policy?.onCompacted({ kind: "native", removedTokens: 0, summaryTokens: 0, removedSummaryCount: 0 });
@@ -309,6 +354,7 @@ export class PenroSessionController {
     this.policy.onSurfaceDelta(delta);
   }
   onLocalPrune(info, session) {
+    this.foldCooldownUntilStep = 0;
     const delta = Number.isFinite(info.afterTokens) && Number.isFinite(info.beforeTokens)
       ? info.afterTokens - info.beforeTokens
       : info.summaryTokens - info.removedTokens;
@@ -332,6 +378,8 @@ export class PenroSessionController {
   }
   observe(event, session) {
     if (event.type === "turn/start") {
+      this.turnFoldRejections = 0;
+      this.foldPausedForTurn = false;
       this.invalidateGrant();
       this.lastRead.clear();
       this.lastOutputTokens = undefined;
@@ -367,6 +415,10 @@ export class PenroSessionController {
     const session = agent.session;
     this.configure(agent, options);
     if (this.latest > 0 && this.latestSurfaceGen !== session.surface.contentGeneration) this.onSurfaceChanged();
+    if (this.foldPaused()) {
+      this.invalidateGrant();
+      return;
+    }
     if (this.requestSeq === session.seq && this.requestGeneration === session.surface.contentGeneration)
       return this.grant?.notice;
     const groups = groupsOf(this.engine, session, this.pairing);
@@ -375,7 +427,7 @@ export class PenroSessionController {
     this.requestSeq = session.seq;
     this.requestGeneration = session.surface.contentGeneration;
     if (!groups.some((g) => g.complete && (g.kind === "work" || g.kind === "summary"))) return;
-    const user = groups.findLast((g) => g.kind === "user")?.start;
+    const user = activeUserSeq(groups);
     const measured = this.engine.ctx.tokenMeter.measure(session).totalTokens;
     // Appends can raise pressure without changing contentGeneration. The meter
     // already includes the anchor; do not add it twice or feed it back as usage.
@@ -417,9 +469,6 @@ export class PenroSessionController {
     const minCheckpointTokens = this.engine.ctx.tokenMeter.estimateMessage(foldCheckpoint(this.pairing, id, "a", directory));
     const foldable = ranges.filter(({ tokens }) => tokens - minCheckpointTokens >= minimumSaving(tokens));
     if (!foldable.length) return;
-    const spans = new Map();
-    for (const range of foldable)
-      for (const g of range.groups) spans.set(g.id, g.seqs.join(","));
     const headroom = Math.max(0, Math.round((this.policy.cfg.usableWindow - pressure) / 1000));
     const removable = retry ? prior.decision.removableTokens : decision.removableTokens;
     const render = (shown) => {
@@ -434,7 +483,7 @@ export class PenroSessionController {
           "Aim to save ~" + target + "K net; skip if finishing soon or too little is obsolete.",
         "Protected tail: " + (decision.protectedTailStartId ?? "latest request and recent tools") + ".",
         `Submit 1–${MAX_FOLD_CHANGES} changes in one call.`,
-        ptcOnly(this.engine, agent)
+        ptcOnly(this.engine, agent, options?.tools)
           ? "Call run_code alone with only await tools.live_compact_context({action:'fold',changes:[{start_id,end_id,text}]}). Use tools.live_compact_context({action:'find',queries:[...]}) to inspect groups."
           : "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
         "r=work; x=summary. Each listed entry (id or a..b) is a separate surface block. Never span start_id..end_id across entries or user/protected turns. Select multiple entries in listed order without skipping an intervening listed entry of the same kind.",
@@ -454,6 +503,9 @@ export class PenroSessionController {
       notice = render(shown);
     }
     // A filtered-out block must neither be deletable nor count as a skipped entry.
+    const spans = new Map();
+    for (const range of shown)
+      for (const g of range.groups) spans.set(g.id, g.seqs.join(","));
     const inRange = (id) => spans.has(id);
     this.grant = {
       decision: {
@@ -501,8 +553,8 @@ export class PenroSessionController {
       return page;
     }
     if (this.grant && this.requestGeneration !== session.surface.contentGeneration) this.onSurfaceChanged();
-    const groups = groupsOf(this.engine, session, this.pairing);
     if (args.action === "find") {
+      const groups = groupsOf(this.engine, session, this.pairing);
       if (
         !Array.isArray(args.queries) ||
         !args.queries.length ||
@@ -528,20 +580,38 @@ export class PenroSessionController {
     }
     if (!["fold", "replace"].includes(args.action) || !hybridSettings(this.engine.liveConfig).stageFold)
       throw Error("Unsupported action");
-    if (this.busy || this.state.opPin || this.state.maintenanceJob || this.engine.disposed)
-      throw Error("Session busy");
-    const outer = soloCall(this, groups, exec);
-    if (
-      !this.grant ||
-      this.grant.session.deref() !== session ||
-      this.grant.user !== groups.findLast((g) => g.kind === "user")?.start
-    )
-      throw Error("No current fold notice");
-    this.busy = true;
+    if (this.engine.appendOnlyGuard(exec.agent)) throw Error("Append-only reasoning guard");
+    if (this.foldPaused()) {
+      this.recordFoldRejection("fold-paused", true);
+      throw Error("Stage fold paused after repeated rejections; do not retry fold—continue the task normally (automatic compaction remains active)");
+    }
+    const groups = groupsOf(this.engine, session, this.pairing);
     try {
-      return await commit(this, groups, args.changes, exec, outer);
-    } finally {
-      this.busy = false;
+      if (this.busy || this.state.opPin || this.state.maintenanceJob || this.engine.disposed)
+        throw Error("Session busy");
+      const outer = soloCall(this, groups, exec);
+      if (!this.grant || this.grant.session.deref() !== session || this.grant.user !== activeUserSeq(groups))
+        throw Error("No current fold notice");
+      this.busy = true;
+      try {
+        const result = await commit(this, groups, args.changes, exec, outer);
+        this.resetFoldRejections();
+        return result;
+      } finally {
+        this.busy = false;
+      }
+    } catch (error) {
+      if (!exec.signal?.aborted) {
+        // A bundled call consumes its own grant without earning a validation retry.
+        const active = groups.at(-1);
+        if (error?.message === "Fold must be called alone" && active && this.grant?.session.deref() === session &&
+            this.grant.user === activeUserSeq(groups) && active.start === session.surface.nodes.at(-1) &&
+            session.eventAt(active.start).type === "assistant/message" &&
+            calls(active.messages[0]).some((call) => call.id === (exec.rootCallId || exec.callId)))
+          this.invalidateGrant();
+        this.recordFoldRejection(error?.message);
+      }
+      throw error;
     }
   }
 }
@@ -751,7 +821,7 @@ async function commit(controller, groups, changes, exec, outer) {
   const items = plans.map(({ target, dir }) => ({ target, text: dir.transcript, extra: dir.metadata }));
   archiveBatch(engine, agent, items, () => {
     exec.signal?.throwIfAborted();
-    if (engine.standDown() || engine.disposed || grant !== controller.grant) throw Error("Inactive engine");
+    if (engine.appendOnlyGuard(agent) || engine.standDown() || engine.disposed || grant !== controller.grant) throw Error("Inactive engine");
     const currentOuter = soloCall(controller, groupsOf(engine, session, pairing), exec);
     if (currentOuter.seq !== outer.seq) throw Error("Fold must be called alone");
     for (const plan of plans) plan.verify();

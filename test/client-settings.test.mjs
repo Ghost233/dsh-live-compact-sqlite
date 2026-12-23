@@ -130,7 +130,7 @@ function harness({ writable = true, accept = true, defaults: defaultOverrides = 
   // Hybrid fields have no schema default: a fresh Host snapshot leaves them undefined.
   const defaults = { takeoverPresets: true, forceCurrentModel: false, minTokens: 20000, pointerTokens: 40000, keepRounds: 3,
     chunkMin: 1000, chunkMax: 32000, keepRoundTokens: 32000, bigGate: 650000,
-    cooldownMs: 0, thresholdRatio: 0.8, headroomTokens: 65536, retainTokens: 8192, compactionRetries: 0,
+    cooldownMs: 0, thresholdRatio: 0.8, headroomTokens: 65536, retainTokens: 8192, compactionRetries: 0, maxOverflowRetries: 1,
     ...defaultOverrides };
   let snapshot = { status: "ready", writable, revision: 7, base, user, value: { ...defaults, ...base, ...user } };
   const listeners = new Set();
@@ -188,14 +188,25 @@ function harness({ writable = true, accept = true, defaults: defaultOverrides = 
   const render = (view = "page", locale = "zh") => Page({ ...face, view,
     t: (key) => dictionaries.liveCompact[locale][key] ?? key,
     useLiveCompact: (select) => select(face.hooks.liveCompact.getSnapshot()) });
-  const fields = () => {
+  const fields = (locale = "zh") => {
     const result = [];
     function walk(node) {
       if (!node || typeof node !== "object") return;
-      if (node.type === SettingsValueField) result.push(node.props);
+      if (node.type === SettingsValueField || node.type?.name === "SettingsSelectField") result.push(node.props);
       for (const child of node.children ?? []) walk(child);
     }
-    walk(render());
+    walk(render("page", locale));
+    return result;
+  };
+  const nodes = (type, locale = "zh") => {
+    const result = [];
+    function walk(node) {
+      if (!node || typeof node !== "object") return;
+      if (node.type?.name === "SettingsSelectField") return walk(node.type(node.props));
+      if (node.type === type) result.push(node);
+      for (const child of node.children ?? []) walk(child);
+    }
+    walk(render("page", locale));
     return result;
   };
   const save = () => new Promise((resolve) => {
@@ -206,18 +217,18 @@ function harness({ writable = true, accept = true, defaults: defaultOverrides = 
     render().props.onSave();
     if (!store.getSnapshot().saving) { unsubscribe(); resolve(); }
   });
-  return { entry, render, fields, face, writes, save, snapshot: () => snapshot,
+  return { entry, render, fields, nodes, face, writes, save, snapshot: () => snapshot,
     dispose: () => { for (const dispose of effects.reverse()) dispose(); }, listeners };
 }
 
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 21);
+  assert.equal(ui.fields().length, 24);
   const floor = ui.fields().find(field => field.id === "live-compact-turnEndMinGain");
   assert.equal(floor.numeric, true);
   assert.equal(floor.text, "");
-  for (const name of ["firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism"]) {
+  for (const name of ["firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "maxOverflowRetries"]) {
     assert.ok(ui.fields().some(field => field.id === "live-compact-" + name), name);
   }
   assert.equal(ui.fields().find(field => field.id === "live-compact-firstStepPrefix").label, "首轮前缀优化");
@@ -240,12 +251,10 @@ test("unconfigured hybrid fields stay empty without overrides or validation erro
     assert.equal(field.numeric, name === "ingressMinTokens", name);
   }
   for (const name of ["localCut", "ingressOffload", "stageFold"]) {
-    assert.equal(ui.fields().find(entry => entry.id === `live-compact-${name}`).hint, "留空默认 true；可填 true / false");
+    assert.match(ui.fields().find(entry => entry.id === `live-compact-${name}`).options[0].label, /实际默认：true/);
   }
-  assert.equal(ui.fields().find(entry => entry.id === "live-compact-firstStepPrefix").hint,
-    "留空默认 false；可填 true / false");
-  assert.equal(ui.fields().find(entry => entry.id === "live-compact-foldConservatism").hint,
-    "留空默认 auto；可填 auto / light / standard 或正数倍率");
+  assert.match(ui.fields().find(entry => entry.id === "live-compact-firstStepPrefix").options[0].label, /实际默认：false/);
+  assert.match(ui.fields().find(entry => entry.id === "live-compact-foldConservatism").options[0].label, /实际默认：auto/);
   assert.equal(ui.render().props.state.dirty, false);
   assert.equal(ui.render().props.state.invalid, false);
   await ui.save();
@@ -344,7 +353,7 @@ test("read-only host disables fields and disposing releases its subscription", (
 test("forceCurrentModel is a boolean opt-in with validation and reset", async () => {
   const ui = harness();
   const field = () => ui.fields().find(entry => entry.id === "live-compact-forceCurrentModel");
-  assert.equal(field().text, "false");
+  assert.equal(field().text, "");
   assert.equal(field().numeric, false);
   field().onEdit("other");
   assert.equal(field().invalid, true);
@@ -522,5 +531,265 @@ test("reset re-inherits composition values without retaining user overrides", as
     assert.equal(ui.snapshot().value[name], base[name], name);
     assert.equal(ui.fields().find(entry => entry.id === `live-compact-${name}`).overridden, false, name);
   }
+  ui.dispose();
+});
+
+function fieldOf(ui, name, locale = "zh") {
+  return ui.fields(locale).find(field => field.id === `live-compact-${name}`);
+}
+function selectOf(ui, name, locale = "zh") {
+  return ui.nodes("select", locale).find(node => node.props.id === `live-compact-${name}`);
+}
+function change(node, value) {
+  node.props.onChange({ target: { value } });
+}
+function textContent(node) {
+  if (node === null || node === undefined || typeof node === "boolean") return "";
+  if (typeof node !== "object") return String(node);
+  return (node.children ?? []).map(textContent).join(" ");
+}
+
+test("the leading status banner and every field are localized", () => {
+  const ui = harness();
+  for (const [locale, loaded, mode, ready, slim] of [
+    ["zh", /🟢 Live Compact v1\.2\.4 已加载/, /当前模式预览: 三层融合/, /GPT-6\.2\+ append-only 已就绪/, /自动 pre-slim 已开启/],
+    ["en", /🟢 Live Compact v1\.2\.4 loaded/, /Current mode preview: 3-layer fusion/, /GPT-6\.2\+ append-only ready/, /auto pre-slim enabled/],
+  ]) {
+    const page = ui.render("page", locale);
+    assert.equal(page.children[0].props.id, "live-compact-status");
+    assert.equal(page.children[0].props.role, "status");
+    const banner = textContent(page.children[0]);
+    for (const expected of [loaded, mode, ready, slim, /npx dsh-live-compact stats --review/]) assert.match(banner, expected);
+    assert.match(ui.render("summary", locale), mode);
+  }
+  for (const field of ui.fields("en")) {
+    assert.ok(field.label.length > 0);
+    assert.doesNotMatch(field.label + field.hint + field.invalidLabel, /[\u3400-\u9fff]/, field.id);
+  }
+  ui.dispose();
+});
+
+test("native select edits update all mode previews before saving and discard restores them", () => {
+  const ui = harness();
+  const preview = () => ui.face.hooks.liveCompact.getSnapshot().preview;
+  let notifications = 0;
+  const unsubscribe = ui.face.hooks.liveCompact.subscribe(() => notifications++);
+  assert.equal(preview().mode, "modeHybrid");
+  change(selectOf(ui, "localCut"), "false");
+  assert.equal(preview().mode, "modePenro");
+  assert.match(ui.render("summary", "en"), /Pure Penro Loop/);
+  change(selectOf(ui, "stageFold"), "false");
+  assert.equal(preview().mode, "modeIngress");
+  change(selectOf(ui, "ingressOffload"), "false");
+  assert.equal(preview().mode, "modeCustom");
+  change(selectOf(ui, "engineMode"), "cloud");
+  change(selectOf(ui, "appendOnlyReasoningGuard"), "on");
+  assert.equal(preview().engineMode, "cloud");
+  assert.equal(preview().appendOnlyReasoningGuard, "on");
+  assert.match(textContent(ui.render("page", "en").children[0]), /Engine mode: Cloud/);
+  assert.deepEqual(ui.writes, []);
+  assert.equal(notifications, 5);
+  ui.face.discard();
+  assert.equal(preview().mode, "modeHybrid");
+  assert.equal(preview().engineMode, "auto");
+  assert.equal(preview().appendOnlyReasoningGuard, "auto");
+  change(selectOf(ui, "engineMode"), "local");
+  assert.equal(preview().mode, "modeHybrid", "engine routing must not rewrite the three switches");
+  unsubscribe();
+  ui.dispose();
+});
+
+test("each boolean has three native choices and can force its inherited value explicitly", async () => {
+  for (const [name, inherited] of Object.entries({ localCut: true, firstStepPrefix: false, ingressOffload: true, stageFold: true, forceCurrentModel: false })) {
+    const ui = harness({ base: { [name]: inherited } });
+    assert.deepEqual(Array.from(selectOf(ui, name).children, option => option.props.value), ["", "true", "false"], name);
+    assert.equal(selectOf(ui, name).props.value, "", name);
+    assert.match(textContent(selectOf(ui, name).children[0]), new RegExp(`实际默认：${inherited}`), name);
+    change(selectOf(ui, name), String(inherited));
+    assert.equal(fieldOf(ui, name).overridden, true, name);
+    assert.equal(ui.render().props.state.dirty, true, name);
+    assert.equal(ui.nodes("span").filter(node => node.props["data-overridden"]).length, 1, name);
+    await ui.save();
+    assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: [name], value: inherited }], name);
+    assert.equal(ui.snapshot().user[name], inherited, name);
+    change(selectOf(ui, name), "");
+    assert.equal(fieldOf(ui, name).overridden, false, name);
+    assert.equal(selectOf(ui, name).props.value, "", name);
+    await ui.save();
+    assert.deepEqual(ui.writes.at(-1).ops, [{ op: "unset", path: [name] }], name);
+    assert.equal(Object.hasOwn(ui.snapshot().user, name), false, name);
+    assert.equal(ui.snapshot().value[name], inherited, name);
+    ui.dispose();
+  }
+});
+
+test("inheritance labels and previews follow composition values rather than hardcoded defaults", () => {
+  const ui = harness({ base: { localCut: false, firstStepPrefix: true, ingressOffload: true, stageFold: false,
+    engineMode: "cloud", appendOnlyReasoningGuard: "off", foldConservatism: 2 } });
+  const preview = ui.face.hooks.liveCompact.getSnapshot().preview;
+  assert.equal(preview.mode, "modeIngress");
+  assert.equal(preview.engineMode, "cloud");
+  assert.equal(preview.appendOnlyReasoningGuard, "off");
+  for (const [name, value] of Object.entries(ui.snapshot().base)) {
+    assert.equal(selectOf(ui, name).props.value, "", name);
+    assert.match(textContent(selectOf(ui, name, "en").children[0]), new RegExp(`effective default: ${value}`), name);
+  }
+  assert.equal(ui.render().props.state.dirty, false);
+  ui.dispose();
+});
+
+for (const [name, choices] of Object.entries({ engineMode: ["auto", "cloud", "local"], appendOnlyReasoningGuard: ["auto", "on", "off"] })) {
+  test(`${name} uses a native enum select and preserves explicit auto and reset`, async () => {
+    const ui = harness();
+    assert.deepEqual(Array.from(selectOf(ui, name).children, option => option.props.value), ["", ...choices]);
+    fieldOf(ui, name).onEdit("unknown");
+    assert.equal(fieldOf(ui, name).invalid, true);
+    assert.equal(selectOf(ui, name).props["aria-invalid"], true);
+    await ui.save();
+    assert.deepEqual(ui.writes, []);
+    for (const value of choices) {
+      change(selectOf(ui, name), value);
+      await ui.save();
+      assert.deepEqual(ui.writes.at(-1).ops, [{ op: "set", path: [name], value }]);
+      assert.equal(ui.snapshot().user[name], value);
+      assert.equal(selectOf(ui, name).props.value, value);
+    }
+    change(selectOf(ui, name), "");
+    await ui.save();
+    assert.deepEqual(ui.writes.at(-1).ops, [{ op: "unset", path: [name] }]);
+    assert.equal(selectOf(ui, name).props.value, "");
+    ui.dispose();
+  });
+}
+
+test("custom fold selection exposes a positive numeric input and writes a number", async () => {
+  const ui = harness();
+  const customInput = () => ui.nodes("input").find(node => node.props.id === "live-compact-foldConservatism-custom");
+  assert.deepEqual(Array.from(selectOf(ui, "foldConservatism").children, option => option.props.value), ["", "auto", "light", "standard", "custom"]);
+  assert.equal(customInput(), undefined);
+  change(selectOf(ui, "foldConservatism"), "custom");
+  assert.equal(customInput().props.type, "number");
+  assert.equal(customInput().props["aria-invalid"], true);
+  for (const text of ["", "0", "-1", "Infinity", "NaN"]) {
+    change(customInput(), text);
+    assert.equal(fieldOf(ui, "foldConservatism").invalid, true, text);
+    await ui.save();
+    assert.deepEqual(ui.writes, [], text);
+  }
+  change(customInput(), "0.75");
+  assert.equal(customInput().props["aria-invalid"], false);
+  await ui.save();
+  assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: ["foldConservatism"], value: 0.75 }]);
+  assert.equal(customInput().props.value, "0.75");
+  change(selectOf(ui, "foldConservatism"), "");
+  assert.equal(customInput(), undefined);
+  await ui.save();
+  assert.equal(Object.hasOwn(ui.snapshot().user, "foldConservatism"), false);
+  ui.dispose();
+});
+
+test("all count fields validate safe integers and their individual lower bounds inline", async () => {
+  const bounds = { minTokens: 1, pointerTokens: 0, keepRounds: 1, ingressMinTokens: 0, chunkMin: 0, chunkMax: 1,
+    turnEndMinGain: 0, keepRoundTokens: 0, bigGate: 1, cooldownMs: 0, headroomTokens: 0,
+    retainTokens: 0, compactionRetries: 0, maxOverflowRetries: 0 };
+  for (const [name, min] of Object.entries(bounds)) {
+    const ui = harness();
+    for (const text of ["other", "Infinity", "NaN", "-1", "1.5", "9007199254740992", ...(min === 1 ? ["0"] : [])]) {
+      fieldOf(ui, name).onEdit(text);
+      assert.equal(fieldOf(ui, name).invalid, true, `${name}: ${text}`);
+      assert.match(fieldOf(ui, name).invalidLabel, new RegExp(String(min)));
+      await ui.save();
+      assert.deepEqual(ui.writes, [], `${name}: ${text}`);
+    }
+    fieldOf(ui, name).onEdit(String(min));
+    assert.equal(fieldOf(ui, name).invalid, false, name);
+    fieldOf(ui, name).onEdit(String(Number.MAX_SAFE_INTEGER));
+    await ui.save();
+    assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: [name], value: Number.MAX_SAFE_INTEGER }], name);
+    fieldOf(ui, name).onEdit(" \t ");
+    assert.equal(fieldOf(ui, name).invalid, false, name);
+    await ui.save();
+    assert.deepEqual(ui.writes.at(-1).ops, [{ op: "unset", path: [name] }], name);
+    ui.dispose();
+  }
+});
+
+test("the compaction ratio accepts only the open interval between zero and one", async () => {
+  const ui = harness();
+  for (const text of ["0", "1", "-0.1", "1.1", "Infinity", "NaN", "other"]) {
+    fieldOf(ui, "thresholdRatio").onEdit(text);
+    assert.equal(fieldOf(ui, "thresholdRatio").invalid, true, text);
+    await ui.save();
+    assert.deepEqual(ui.writes, [], text);
+  }
+  for (const value of [0.0001, 0.5, 0.9999]) {
+    fieldOf(ui, "thresholdRatio").onEdit(String(value));
+    await ui.save();
+    assert.equal(ui.snapshot().user.thresholdRatio, value);
+  }
+  ui.dispose();
+});
+
+test("preset takeover rejects garbage and empty IDs while whitespace clears the override", async () => {
+  const ui = harness();
+  for (const text of ["garbage", "yes", "null", "1", "{}", "[]", '[""]', '["   "]', "[true]", '["standard", 1]', '["standard"']) {
+    fieldOf(ui, "takeoverPresets").onEdit(text);
+    assert.equal(fieldOf(ui, "takeoverPresets").invalid, true, text);
+    await ui.save();
+    assert.deepEqual(ui.writes, [], text);
+  }
+  for (const [text, value] of [[" false ", false], ["true", true], [' ["standard", "planner"] ', ["standard", "planner"]]]) {
+    fieldOf(ui, "takeoverPresets").onEdit(text);
+    await ui.save();
+    assert.deepEqual(ui.writes.at(-1).ops, [{ op: "set", path: ["takeoverPresets"], value }]);
+  }
+  fieldOf(ui, "takeoverPresets").onEdit(" \t ");
+  assert.equal(fieldOf(ui, "takeoverPresets").overridden, false);
+  assert.equal(fieldOf(ui, "takeoverPresets").invalid, false);
+  await ui.save();
+  assert.deepEqual(ui.writes.at(-1).ops, [{ op: "unset", path: ["takeoverPresets"] }]);
+  assert.equal(ui.snapshot().value.takeoverPresets, true);
+  ui.dispose();
+});
+
+test("native selects, custom numeric input and reset buttons honor read-only state", async () => {
+  const ui = harness({ writable: false, user: { localCut: false, foldConservatism: 2 } });
+  for (const type of ["select", "input", "button"]) {
+    assert.ok(ui.nodes(type).length > 0, type);
+    assert.equal(ui.nodes(type).every(node => node.props.disabled), true, type);
+  }
+  change(selectOf(ui, "localCut"), "true");
+  await ui.save();
+  assert.deepEqual(ui.writes, []);
+  ui.dispose();
+});
+
+test("summary validation and overflow retry fields remain independent with accurate compatibility hints", async () => {
+  const ui = harness();
+  for (const locale of ["zh", "en"]) {
+    assert.match(fieldOf(ui, "compactionRetries", locale).hint, /0\.2 \/ 0\.3.*0\.4.*maxOverflowRetries/);
+    assert.match(fieldOf(ui, "maxOverflowRetries", locale).hint, /0\.2 \/ 0\.3.*0\.4/);
+  }
+  fieldOf(ui, "compactionRetries").onEdit("2");
+  fieldOf(ui, "maxOverflowRetries").onEdit("5");
+  await ui.save();
+  assert.deepEqual(ui.writes[0].ops, [
+    { op: "set", path: ["compactionRetries"], value: 2 },
+    { op: "set", path: ["maxOverflowRetries"], value: 5 },
+  ]);
+  ui.dispose();
+});
+
+test("explicitly disabled append-only protection is labeled disabled in both locales", () => {
+  const ui = harness({ user: { appendOnlyReasoningGuard: "off" } });
+  for (const [locale, expected] of [["zh", /append-only 已关闭/], ["en", /append-only disabled/]]) {
+    const banner = textContent(ui.render("page", locale).children[0]);
+    assert.match(banner, expected);
+    assert.doesNotMatch(banner, /append-only (?:ready|已就绪)/);
+  }
+  change(selectOf(ui, "appendOnlyReasoningGuard"), "on");
+  assert.match(textContent(ui.render("page", "en").children[0]), /append-only forced on/);
+  change(selectOf(ui, "appendOnlyReasoningGuard"), "auto");
+  assert.match(textContent(ui.render("page", "en").children[0]), /GPT-6\.2\+ \/ Responses \/ signed thinking/);
   ui.dispose();
 });

@@ -546,3 +546,51 @@ test("localCut volatile save, disable and reset gate real cuts on one engine", a
     assert.equal(await h.finish(engine), false);
   } finally { delete process.env.SPINE_LOCAL_CUT; }
 });
+
+test("native UI enum settings preserve absence, validate values and stay outside stock config", () => {
+  const choices = { engineMode: ["auto", "cloud", "local"], appendOnlyReasoningGuard: ["auto", "on", "off"] };
+  for (const [name, values] of Object.entries(choices)) {
+    assert.equal(Entry.Config({})[name].get(), undefined, name);
+    assert.equal(Entry.Config.dict[name].meta.volatile, true, name);
+    for (const value of values) {
+      const config = Entry.Config({ [name]: value });
+      assert.equal(config[name].get(), value, `${name}: ${value}`);
+      assert.equal(Object.hasOwn(engineConfig(config, {}), name), false, name);
+    }
+    for (const value of ["", "unknown", true, 0]) assert.throws(() => Entry.Config({ [name]: value }), new RegExp(name));
+  }
+});
+
+test("native UI mode selections survive live updates and new preset forwarding", async (t) => {
+  const h = host(t);
+  const root = h.engine({ engineMode: "cloud", appendOnlyReasoningGuard: "on" });
+  for (const name of ["engineMode", "appendOnlyReasoningGuard"]) assert.equal(Object.hasOwn(root.engine.config, name), false, name);
+  const original = h.preset();
+  assert.equal(original.config.engineMode, "cloud");
+  assert.equal(original.config.appendOnlyReasoningGuard, "on");
+  await updateFiberConfig(root, { engineMode: "local" });
+  await updateFiberConfig(root, { appendOnlyReasoningGuard: "off" });
+  const next = h.preset();
+  assert.equal(next.config.engineMode, "local");
+  assert.equal(next.config.appendOnlyReasoningGuard, "off");
+  assert.equal(original.config.engineMode, "cloud");
+  assert.equal(original.config.appendOnlyReasoningGuard, "on");
+});
+
+test("UI retry values preserve both native controls and prefer a single native field over its alias", () => {
+  const native = ["compactionRetries", "maxOverflowRetries"].filter(name => Object.hasOwn(BasicCompactionEngine.Config.dict, name));
+  assert.ok(native.length > 0);
+  const expected = { compactionRetries: 2, maxOverflowRetries: 5 };
+  const resolved = engineConfig(Entry.Config(expected), {}, BasicCompactionEngine.Config);
+  for (const name of native) assert.equal(resolved[name], expected[name], name);
+  if (native.length === 1) {
+    const alias = native[0] === "compactionRetries" ? "maxOverflowRetries" : "compactionRetries";
+    assert.equal(Object.hasOwn(resolved, alias), false);
+    assert.equal(engineConfig(Entry.Config({ [alias]: 3 }), {}, BasicCompactionEngine.Config)[native[0]], 3);
+  }
+});
+
+test("the actual UI schema accepts minimum cut threshold one and rejects zero or fractions", () => {
+  for (const minTokens of [0, -1, 1.5]) assert.throws(() => Entry.Config({ minTokens }), /minTokens/);
+  assert.equal(readSettings(Entry.Config({ minTokens: 1 }), {}).minTokens, 1);
+});

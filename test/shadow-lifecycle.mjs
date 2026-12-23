@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs, { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { setImmediate } from "node:timers/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { Session } from "@deepseek-ai/dsh-session";
@@ -460,7 +460,7 @@ test("cursor publication persists while another process holds the payload rotati
   const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
     cwd: new URL("..", import.meta.url), env: { SPINE_SHADOW_DIR: h.root }, stdio: ["ignore", "ignore", "pipe", "ipc"],
   });
-  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  t.after(() => stopWorker(child));
   let stderr = "";
   child.stderr.on("data", (chunk) => { stderr += chunk; });
   const exited = new Promise((resolve, reject) => {
@@ -504,13 +504,48 @@ test("cursor publication persists while another process holds the payload rotati
     assert.deepEqual(readdirSync(dir).sort(), cursorNames);
     assert.deepEqual(h.warnings, []);
   } finally {
-    writeFileSync(release, "go");
-    await exited;
+    try {
+      writeFileSync(release, "go");
+      await exited;
+    } finally {
+      await stopWorker(child);
+    }
   }
   assert.equal(existsSync(lock), false, "the holder still releases its own lock");
 });
 
-test("two Node processes publish parseable cursors without losing distinct sessions", { timeout: 15000 }, async (t) => {
+function readRacingCursor(file, platform = process.platform, read = readFileSync) {
+  let body;
+  try {
+    body = read(file, "utf8");
+  } catch (error) {
+    if (platform === "win32" && ["EPERM", "EBUSY", "ENOENT"].includes(error.code)) return undefined;
+    throw error;
+  }
+  return JSON.parse(body);
+}
+
+test("only transient Windows open failures are tolerated during cursor replacement", () => {
+  for (const code of ["EPERM", "EBUSY", "ENOENT", "EIO"]) {
+    const failure = Object.assign(Error(code), { code });
+    const read = () => { throw failure; };
+    if (code === "EIO") assert.throws(() => readRacingCursor("cursor", "win32", read), failure);
+    else assert.equal(readRacingCursor("cursor", "win32", read), undefined);
+    assert.throws(() => readRacingCursor("cursor", "linux", read), failure);
+  }
+  assert.throws(() => readRacingCursor("cursor", "win32", () => "{"), SyntaxError);
+});
+
+async function stopWorker(child) {
+  if (child.connected) child.disconnect();
+  if (child.pid && child.exitCode === null && child.signalCode === null) {
+    const exited = new Promise(resolve => child.once("exit", resolve));
+    child.kill("SIGKILL");
+    await exited;
+  }
+}
+
+test("two Node processes publish parseable cursors without losing distinct sessions", { timeout: 45000 }, async (t) => {
   const h = runtime(t);
   const { engine } = h.engine();
   const keys = ["cursor.a", "cursora"]; // Same sanitized directory, distinct cursor files.
@@ -524,47 +559,76 @@ test("two Node processes publish parseable cursors without losing distinct sessi
     process.once('message', async () => {
       for (let i = 1; i < 300; i++) {
         engine.writeCaptureCursor(process.argv[1], i);
+        if (i % 25 === 0) process.send(i);
         await new Promise(resolve => setImmediate(resolve));
       }
       await new Promise(resolve => { process.once("message", resolve); process.send("drain"); });
       engine.writeCaptureCursor(process.argv[1], 300);
       await ctx.fiber.dispose(); process.disconnect();
     });`;
-  const children = keys.map((key) => spawn(process.execPath, ["--input-type=module", "-e", script, key], {
-    cwd: new URL("..", import.meta.url), env: { SPINE_SHADOW_DIR: h.root }, stdio: ["ignore", "ignore", "pipe", "ipc"],
-  }));
-  t.after(() => { for (const child of children) if (child.exitCode === null) child.kill(); });
-  const exits = children.map((child) => new Promise((resolve, reject) => {
-    let stderr = "";
-    child.stderr.on("data", (chunk) => { stderr += chunk; });
-    child.once("error", reject);
-    child.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`cursor worker exit ${code}: ${stderr}`)));
-  }));
-  await Promise.all(children.map((child) => new Promise((resolve) => child.once("message", resolve))));
-  // Readers can temporarily prevent MoveFileEx from replacing an open
-  // destination on NTFS. Keep racing the first 299 best-effort writes, then
-  // drain readers before both processes publish their final cursors together.
-  const drained = new Set();
-  for (const child of children) {
-    child.once("message", () => drained.add(child));
-    child.send("go");
-  }
-  const completion = Promise.all(exits);
-  let observations = 0;
-  while (drained.size < children.length) {
-    if (children.some(child => child.exitCode !== null)) throw new Error("cursor worker exited before drain");
-    for (const key of keys) {
-      const file = engine.captureCursorFile(key);
-      if (!existsSync(file)) continue;
-      const parsed = JSON.parse(readFileSync(file, "utf8"));
-      assert.equal(parsed.key, key);
-      assert.equal(Number.isSafeInteger(parsed.cursor), true);
-      observations++;
+  const children = [];
+  const stopAll = () => Promise.all(children.map(stopWorker));
+  t.after(stopAll);
+  // Bound stalled workers without charging startup and all 598 writes to
+  // the same inactivity budget on a loaded runner.
+  let deadline = Date.now() + 12000;
+  const checkDeadline = () => {
+    if (Date.now() > deadline) throw Error("cursor worker timeout");
+  };
+  try {
+    const ready = new Set(), drained = new Set();
+    const exits = keys.map((key) => {
+      const child = spawn(process.execPath, ["--input-type=module", "-e", script, key], {
+        cwd: new URL("..", import.meta.url), env: { SPINE_SHADOW_DIR: h.root }, stdio: ["ignore", "ignore", "pipe", "ipc"],
+      });
+      children.push(child);
+      child.on("message", message => {
+        deadline = Date.now() + 12000;
+        if (message === "ready") ready.add(child);
+        if (message === "drain") drained.add(child);
+      });
+      return new Promise((resolve, reject) => {
+        let stderr = "";
+        child.stderr.on("data", (chunk) => { stderr += chunk; });
+        child.once("error", reject);
+        child.once("exit", (code) => code === 0 && drained.has(child)
+          ? resolve() : reject(new Error(`cursor worker exit ${code}: ${stderr}`)));
+      });
+    });
+    const completion = Promise.all(exits);
+    let failure;
+    completion.catch(error => { failure = error; });
+    let observations = 0;
+    async function raceReaders() {
+      while (ready.size < children.length) {
+        if (failure) throw failure;
+        checkDeadline();
+        await delay(2);
+      }
+      for (const child of children) child.send("go");
+      // MoveFileEx can temporarily deny access on NTFS. Stop reading before
+      // the final writes, which must succeed for both sessions.
+      while (drained.size < children.length) {
+        if (failure) throw failure;
+        checkDeadline();
+        for (const key of keys) {
+          const file = engine.captureCursorFile(key);
+          if (!existsSync(file)) continue;
+          const parsed = readRacingCursor(file);
+          if (parsed === undefined) continue;
+          assert.equal(parsed.key, key);
+          assert.equal(Number.isSafeInteger(parsed.cursor), true);
+          observations++;
+        }
+        await delay(1);
+      }
+      for (const child of children) child.send("finish");
     }
-    await setImmediate();
+    await raceReaders();
+    await completion;
+    assert.ok(observations > 0);
+    for (const key of keys) assert.equal(engine.readCaptureCursor(key), 300);
+  } finally {
+    await stopAll();
   }
-  for (const child of children) child.send("finish");
-  await completion;
-  assert.ok(observations > 0);
-  for (const key of keys) assert.equal(engine.readCaptureCursor(key), 300);
 });

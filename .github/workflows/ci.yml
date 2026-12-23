@@ -73,7 +73,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        dsh03: ['0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4']
+        dsh03: ['0.3.0-rc.2', '0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -88,3 +88,23 @@ jobs:
         with:
           python-version: '3.12'
       - run: python test/ci.py ${{ matrix.dsh03 }}
+
+  dsh04-compatibility:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.2'
+          registry-url: 'https://registry.npmjs.org'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python test/ci.py 0.4.0-alpha.1

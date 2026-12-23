@@ -16,6 +16,8 @@ HOST = {
     "0.3.0-rc.2": ("4.2.0", "1.2.0", "1.2.0", "1.2.0", "3.20.1"),
     "0.3.0-rc.3": ("4.2.1", "1.2.1", "1.2.1", "1.2.1", "3.20.1"),
     "0.3.0-rc.4": ("4.2.1", "1.2.1", "1.2.1", "1.2.1", "3.20.1"),
+    "0.3.0-rc.5": ("4.2.1", "1.2.1", "1.2.1", "1.2.1", "3.20.1"),
+    "0.4.0-alpha.1": ("4.2.2-alpha.3", "1.2.2-alpha.3", "1.2.2-alpha.3", "1.2.2-alpha.3", "3.20.2-alpha.3"),
 }
 
 
@@ -25,17 +27,18 @@ def peers(version):
     modules = """agent agent-preset-registry brand commands command-compact compaction
         compaction-tool-result-pruner compaction-basic llm session session-projection
         scope system-prompt tools token-meter""".split()
-    if version != "0.2.2-rc.1":
-        modules += """ptc-runtime ptc-runtime-node sandbox sandbox-policy fs subprocess
-            subprocess-local http-proxy session-persistence session-persistence-jsonl
-            session-format-catalog""".split()
+    modules += """ptc-runtime ptc-runtime-node sandbox sandbox-policy fs subprocess
+        subprocess-local http-proxy session-persistence session-persistence-jsonl
+        session-format-catalog""".split()
+    if version == "0.2.2-rc.1":
+        modules += ["tool-executor-ptc", "working-directory"]
     if version == "0.2.0-rc.2":
         modules += """invariants typert-protocol util-values
             user-approval settings attachment compaction-image-offload llm-retry timeout""".split()
     else:
         modules += """attachment app-boot compaction-image-offload config-editor home-paths
             launch-environment llm-retry settings timeout typert-protocol user-approval""".split()
-    if version.startswith("0.3."):
+    if version.startswith(("0.3.", "0.4.")):
         modules += """session-store session-data tool-todo tool-registry-ptc working-directory""".split()
     versions.update({"dsh-" + name: version for name in modules})
     return ["@deepseek-ai/" + name + "@" + v for name, v in versions.items()] + ["js-yaml@4", "react@19"]
@@ -53,9 +56,8 @@ def check(root, version):
     args = ["install", "--no-audit", "--no-fund", "--no-save", "--no-package-lock",
             "--legacy-peer-deps", "--registry=https://registry.npmjs.org", *peers(version)]
     compat = version == "0.2.2-rc.1"
-    if not compat:
-        pack, = json.loads(run(REPO, NPM, "pack", "--json", "--pack-destination", str(root), capture=True))
-        args.append(str(root / pack["filename"]))
+    pack, = json.loads(run(REPO, NPM, "pack", "--json", "--pack-destination", str(root), capture=True))
+    args.append(str(root / pack["filename"]))
     run(root, NPM, *args)
     if version.startswith("0.2."):
         # Keep the checkout, including docs and fixtures, intact for source gates.
@@ -63,15 +65,15 @@ def check(root, version):
         shutil.copytree(REPO, source, ignore=shutil.ignore_patterns(".git", "node_modules", "__pycache__"))
         if compat:
             run(source, NPM, "run", "test:compat41")
-            return
-        if os.name == "nt":
+        if os.name == "nt" and not compat:
             run(source, "node", "test/native-acl.mjs")
             # Exercise NTFS publication and open-handle races before the full suite.
             run(source, "node", "--test",
                 "--test-name-pattern=^Round (17|18|19|20|23|26) invariants|^two Node processes publish parseable cursors",
                 "test/issue-80.mjs", "test/shadow-lifecycle.mjs")
-        run(source, NPM, "run", "test:gate")
-        run(source, NPM, "run", "test:penro")
+        if not compat:
+            run(source, NPM, "run", "test:gate")
+            run(source, NPM, "run", "test:penro")
     package = root / "node_modules/dsh-live-compact"
     for item in pack["files"]:
         path = item["path"]
@@ -87,7 +89,8 @@ def check(root, version):
     run(root, str(cli), "stats", "--json")
     run(package, "node", "--test", "test/public-exports.test.mjs")
     run(package, NPM, "run", "test:penro")
-    if version.startswith("0.3."):
+    run(package, NPM, "run", "test:release124")
+    if version.startswith(("0.3.", "0.4.")):
         run(package, NPM, "run", "test:compat03")
         run(package, NPM, "run", "test:issue104")
         run(package, "node", "test/ci-v4.mjs", str(root / "logs"))

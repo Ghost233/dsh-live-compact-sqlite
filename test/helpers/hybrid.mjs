@@ -47,8 +47,9 @@ export async function setup(t, config = {}, restored, shadow, toolConfig) {
   ctx.sessions.flush = async () => {};
   const meter = new TokenMeter(ctx);
   await meter[Service.init]?.();
+  let describeTools;
   ctx.provide("systemPrompt", {
-    tools() {},
+    tools(describe) { describeTools = describe; },
     section() {},
     getSectionOrder() {
       return 1;
@@ -155,6 +156,7 @@ export async function setup(t, config = {}, restored, shadow, toolConfig) {
     append,
     context,
     notice,
+    modelTools: () => describeTools({ scope: agent }).schemas,
     tools,
     llm,
     tool: () => registered,
@@ -188,7 +190,17 @@ export async function sessionLog(x) {
   const jsonl = await import("@deepseek-ai/dsh-session-persistence-jsonl");
   const JsonlSessionPersistence = jsonl.JsonlSessionPersistence ?? jsonl.default;
   const root = join(x.root, "logs");
-  const backend = () => new JsonlSessionPersistence(new Context(), { root, compression: "zstd" });
+  function backend() {
+    const config = { root, compression: "zstd" };
+    if (JsonlSessionPersistence) return new JsonlSessionPersistence(new Context(), config);
+    // 0.2.2 exports an async plugin instead of the persistence constructor.
+    const scope = x.ctx.isolate("sessionPersistence");
+    const ready = jsonl.apply(scope, config);
+    return {
+      async create(...args) { await ready; return scope.sessionPersistence.create(...args); },
+      async open(...args) { await ready; return scope.sessionPersistence.open(...args); },
+    };
+  }
   const file = join(root, "_no-cwd", x.session.id, "session.v4.jsonl.zstd");
   async function reopen(events = x.session.snapshotEvents()) {
     assert.equal((await validateV4(fs.readFileSync(file))).events.length, events.length);

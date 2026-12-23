@@ -65,7 +65,7 @@ function reasonText(error) {
 }
 
 export function preflightConfig(config = {}) {
-  return engineConfig(config);
+  return engineConfig(config, process.env, Stock?.Config);
 }
 
 function compactionRecord(ctx) {
@@ -352,7 +352,7 @@ export default class LiveCompactEntry {
     if (!skipStock && process.env.SPINE_STOCK_FAIL !== "1" && Stock) {
       try {
         visibleTakeover(ctx, `这一轮用原版压缩。${reasonText(cause)}`);
-        return new Stock(ctx, engineConfig(config));
+        return new Stock(ctx, engineConfig(config, process.env, Stock.Config));
       } catch (error) {
         cause = error instanceof Error ? error : new Error(String(error));
         releaseCompaction(ctx, previousCompaction);

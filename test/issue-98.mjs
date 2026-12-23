@@ -38,12 +38,12 @@ async function setup(t, config = {}, Engine = Spine) {
   const data = new SessionDataService(ctx);
   new SessionStore(ctx);
   new SessionProjectionRegistry(ctx);
-  const prompt = new SystemPrompt(ctx, {
+  const prompt = new SystemPrompt(ctx, SystemPrompt.Config({
     includeRuntimeContext: false,
     includeHarnessIdentity: true,
-    personaPrefix: { get: () => "" },
-    personaSuffix: { get: () => "" },
-  });
+    personaPrefix: "",
+    personaSuffix: "",
+  }));
   await prompt[Service.init]();
   await new Promise((r) => setImmediate(r));
   const session = Session.fromData(
@@ -65,7 +65,7 @@ async function setup(t, config = {}, Engine = Spine) {
       heuristicTokens: price.get(seq) ?? 200,
     }));
     const totalTokens = nodes.reduce((s, n) => s + n.tokens, 0);
-    return { nodes, totalTokens, totalHeuristicTokens: totalTokens };
+    return { nodes, surfaceTokens: totalTokens, totalTokens, totalHeuristicTokens: totalTokens };
   };
   ctx.provide("tokenMeter", { measure, estimateMessage: (m) => meter.estimateMessage(m) });
   ctx.sessions.flush = async () => {};
@@ -82,6 +82,7 @@ async function setup(t, config = {}, Engine = Spine) {
   if (Engine) ctx.llm = llm;
   else ctx.provide("llm", llm);
   if (Engine) ctx.provide("toolResultPruner", {
+    pruneContent() { return null; },
     pruneSession() {
       guards.push(Boolean(ctx.get("toolResultPruner").pruneSession.__spineGuarded));
     },
@@ -91,7 +92,7 @@ async function setup(t, config = {}, Engine = Spine) {
     await engine.answeredRoute;
     engine.engineFor = () => ({ engine: "cloud", source: "fixture" });
   }
-  const agent = { session, options: old, runMaintenance: (fn) => fn(new AbortController().signal) };
+  const agent = { session, options: old, model: { current: () => undefined }, runMaintenance: (fn) => fn(new AbortController().signal) };
   const signal = new AbortController().signal;
   function add(type, body, cost = 30, opts = { surfaceOp: "append" }) {
     const e = session.append(type, body, opts);
@@ -159,17 +160,18 @@ async function setup(t, config = {}, Engine = Spine) {
 
 test("version gate accepts validated hosts and rejects untested lines", () => {
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url)));
-  assert.equal(pkg.engines.dsh, ">=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-rc.2 <=0.3.0");
-  for (const v of ["0.2.0-rc.2", "0.2.2-rc.1", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.4", "0.3.0"])
+  assert.equal(pkg.engines.dsh, ">=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-rc.2 <=0.3.0 || >=0.4.0-alpha.1 <=0.4.0");
+  for (const v of ["0.2.0-rc.2", "0.2.2-rc.1", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.4", "0.3.0-rc.5", "0.3.0", "0.4.0-alpha.1", "0.4.0"])
     assert.equal(evaluatePluginCompatibility(pkg, {}, v), undefined, v);
-  for (const v of ["0.1.9", "0.3.0-alpha.1", "0.3.0-rc.1", "0.3.1-rc.1", "0.3.1", "0.4.0"])
+  for (const v of ["0.1.9", "0.3.0-alpha.1", "0.3.0-rc.1", "0.3.1-rc.1", "0.3.1", "0.4.0-alpha.0", "0.4.1"])
     assert.ok(evaluatePluginCompatibility(pkg, {}, v), v);
   for (const name of ["compaction", "compaction-basic", "llm"])
     assert.equal(pkg.peerDependencies["@deepseek-ai/dsh-" + name], pkg.engines.dsh);
 });
 
 registerSwitch101(async (t, config) => {
-  const x = await setup(t, config);
+  const retain = BasicCompactionEngine.Config.dict.retainTail ? { retainTail: true } : {};
+  const x = await setup(t, { ...retain, ...config });
   x.add("turn/end", { turn: 1 }, 0, {});
   const request = async (target, signal, turn) => {
     const decision = await x.ctx.waterfall("agent/pre-step",
@@ -180,7 +182,8 @@ registerSwitch101(async (t, config) => {
 });
 
 function history(x) {
-  x.round("large", 210000);
+  // 0.4 also validates this synthetic price against the 200k summary window.
+  x.round("large", BasicCompactionEngine.Config.dict.minSummaryTokens ? 145000 : 210000);
   for (let n = 0; n < 4; n++) x.round("r" + n, 200);
   x.add("turn/end", { turn: 1 }, 0, {});
 }
@@ -194,7 +197,9 @@ function capture(x) {
 const pin = { summarizationProvider: "summaryroute", summarizationModel: "dedicated" };
 const dedicated = { provider: "summaryroute", model: "dedicated" };
 async function pressureFixture(t, config) {
-  const x = await setup(t, { auto: true, ...config });
+  // Keep the five-failure plugin backoff scenario below the 0.4 host pause.
+  const pause = BasicCompactionEngine.Config.dict.maxPressureFailures ? { maxPressureFailures: 6 } : {};
+  const x = await setup(t, { auto: true, ...pause, ...config });
   history(x);
   x.add("turn/start", { turn: 2 }, 0, {});
   const warnings = [];
@@ -213,6 +218,21 @@ async function pressureFixture(t, config) {
   engine.providerLayers = engine.configurableProviders = engine.catalogProviders = () => [];
   engine.profilePatchText = () => "";
   return { ...x, warnings, failure };
+}
+
+if (BasicCompactionEngine.Config.dict.maxPressureFailures) {
+  test("0.4 pauses the summary after three failures even when plugin backoff expires", async t => {
+    const x = await pressureFixture(t, { maxPressureFailures: 3 });
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const pressure = () => x.engine.compactIfNeeded(x.agent, "pressure", x.signal);
+    for (let n = 0; n < 3; n++) {
+      await assert.rejects(pressure(), error => error === x.failure);
+      now += 30_001;
+    }
+    assert.equal(await pressure(), null);
+    assert.equal(x.calls.length, 3);
+  });
 }
 
 for (const [name, config, want, change] of [
@@ -478,6 +498,7 @@ for (const kind of ["tool-cost", "invalid-price", "cancelled"]) {
     };
     if (kind === "invalid-price") x.ctx.tokenMeter.estimateMessage = () => -1;
     const input = {
+      inputTokens: 100,
       messages: [
         createUserMessage({ content: [{ type: "text", text: "summary request" }], source: { kind: "user" } }),
       ],
@@ -700,7 +721,7 @@ test("mounted121: real loader upgrades a cached 1.1.23-shaped preset-ptc provide
   const config = { auto: false, takeoverPresets: ["preset-ptc"], minTokens: 9000, ingressOffload: false };
   const root = scope.plugin(Entry, config);
   await root.await();
-  const tool = tools.registered("live_compact_context", p.agent);
+  const tool = (tools.getRegistration ?? tools.registered).call(tools, "live_compact_context", p.agent);
   assert.ok(tool);
   const args = { action: "find", queries: ["test request"] };
   await assert.rejects(tool.execute(args, { agent: p.agent, signal: x.signal }), /No active Live Compact session/);
@@ -753,7 +774,7 @@ test("mounted121: disposing a waiting engine cancels deferred tool registration"
   await root.dispose();
   release();
   await settle102();
-  assert.equal(tools.registered("live_compact_context"), undefined);
+  assert.equal((tools.getRegistration ?? tools.registered).call(tools, "live_compact_context"), undefined);
   assert.deepEqual(x.warnings, []);
 });
 
@@ -768,7 +789,7 @@ test("mounted121: root and earlier upgrades join after the last 1.2.0 preset rel
   const root = scope.plugin(Entry, { auto: false });
   await root.await();
   await settle102();
-  const tool = tools.registered("live_compact_context");
+  const tool = (tools.getRegistration ?? tools.registered).call(tools, "live_compact_context");
   for (const agent of [ptc.agent, standard.agent, { ...x.agent, ctx: scope }]) {
     const reply = await tool.execute({ action: "find", queries: ["absent"] }, { agent, signal: x.signal });
     assert.deepEqual(JSON.parse(reply), { matches: [] });
