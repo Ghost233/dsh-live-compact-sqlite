@@ -2,6 +2,10 @@
 
 Live Compact 是 DSH 的上下文压缩插件。它先备份原文，再在本地归档过长的工具结果、缩短旧输出，保留切点之前的缓存前缀。备份失败时保留原文。只有在阶段折叠更划算或上下文窗口紧张时，插件才提示模型整理摘要。
 
+> 使用官方 **OpenAI Codex CLI 或 Desktop GUI**？推荐安装 [codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact)，可在原生压缩后按行找回日志。
+>
+> `npx codex-live-compact@0.1.0 install`
+
 ## 安装
 
 **方式一：DSH 应用内直接添加（桌面端 / Web 网页端推荐）**
