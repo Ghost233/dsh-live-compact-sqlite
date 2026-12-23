@@ -97,7 +97,9 @@ export async function setup(t, config = {}, restored, shadow, toolConfig) {
   function begin(text = "Analyze the service") {
     step = 0;
     append("turn/start", { turn: ++turn });
-    visible("user/message", createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } }));
+    const messages = Array.isArray(text) ? text
+      : [createUserMessage({ content: [{ type: "text", text }], source: { kind: "user" } })];
+    for (const message of messages) visible("user/message", message);
     append("request/header", { header: { config: options }, reason: "initial" });
   }
   function end() {

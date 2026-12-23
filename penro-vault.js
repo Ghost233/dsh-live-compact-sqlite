@@ -15,9 +15,10 @@ import {
   ensureShadowDir,
 } from "./shadow.js";
 import { readRawToolResult } from "./raw.js";
+import { validArchiveId, validId } from "./penro-ids.js";
 
 const digest = (value) => createHash("sha256").update(value).digest("hex");
-export const validId = (id) => typeof id === "string" && /^[A-Za-z0-9_@.-]{1,240}$/.test(id) && !id.includes("..");
+export { validId };
 const denied = () => {
   throw Error("Unknown or unavailable session archive");
 };
@@ -28,7 +29,7 @@ function location(session, target) {
   const root = shadowDirectory();
   const dir = sessionDir(root, sid);
   const [kind, id] = target.split(":");
-  if (!validId(id)) denied();
+  if (!validArchiveId(kind, id)) denied();
   const name =
     kind === "ingress"
       ? "ingress-" + digest(JSON.stringify([sid, id]))
@@ -79,19 +80,22 @@ export function archive(engine, agent, target, text, extra = {}) {
   ensureShadowDir(root);
   ensureShadowDir(dir);
   return withShadowRoot(root, () => {
-    const save = (path, body) => {
+    const save = (path, body, reserveBytes = 0) => {
       const result = saveShadowTransaction({
         ...protection,
         shadow: root,
         sessionKey: sid,
         file: path,
         body,
+        reserveBytes,
         required: true,
         cap,
       });
       if (!result.ok) denied();
     };
-    save(file, text);
+    // Admit both files under the same root lock before the first eviction.
+    if (fs.existsSync(file) || fs.existsSync(meta)) denied();
+    save(file, text, Buffer.byteLength(record));
     const identity = shadowFileIdentity(file);
     try {
       save(meta, record);
@@ -99,6 +103,7 @@ export function archive(engine, agent, target, text, extra = {}) {
       if (identity && shadowFileIdentity(file) === identity) fs.unlinkSync(file);
       throw error;
     }
+    return { file, meta };
   });
 }
 
@@ -112,9 +117,10 @@ export function loadArchive(session, target) {
 }
 
 function lookup(session, target) {
-  const match = /^(?:(ingress|cut|fold):)?([A-Za-z0-9_@.-]+)(:catalog)?$/.exec(target);
-  if (!match || !validId(match[2]) || !validId(session.id)) denied();
+  const match = /^(?:(ingress|cut|fold):)?([^:]+)(:catalog)?$/.exec(target);
+  if (!match || !validId(session.id)) denied();
   const [, kind, id, catalog] = match;
+  if (!validArchiveId(kind ?? "ingress", id)) denied();
   if (catalog && kind !== "fold") denied();
   if (kind === "ingress" || kind === "fold") {
     const data = loadArchive(session, kind + ":" + id);
@@ -147,10 +153,16 @@ function lookup(session, target) {
     .map((b) => b.text)
     .join("\n");
   if (!fs.lstatSync(root).isDirectory() || !fs.lstatSync(dir).isDirectory()) denied();
+  const expectedDirIdentity = directoryIdentity(dir);
+  if (!expectedDirIdentity) denied();
+  // On a cold Windows reader our first directory ACL setup changes ctime.
+  // Do that before the guarded read takes its snapshot, keeping the original
+  // directory identity and all normal file and change checks.
+  if (process.platform === "win32") tightenShadow(dir, "dir");
   const raw = readRawToolResult({
     dir,
     toolCallId: id,
-    expectedDirIdentity: directoryIdentity(dir),
+    expectedDirIdentity,
     includeText: true,
   });
   if (!raw.ok || raw.text !== original) denied();

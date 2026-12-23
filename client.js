@@ -12,6 +12,7 @@ window.__ModuleLoader__.load({
       {
         id: "advanced",
         keys: [
+          "firstStepPrefix",
           "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism",
           "chunkMin", "chunkMax", "keepRoundTokens", "bigGate", "cooldownMs",
           "thresholdRatio", "headroomTokens", "retainTokens", "compactionRetries",
@@ -46,6 +47,7 @@ window.__ModuleLoader__.load({
       },
     };
     const hybridFields = {
+      firstStepPrefix: { ...FORCE_FIELD, field: "firstStepPrefix" },
       localCut: { ...FORCE_FIELD, field: "localCut" },
       ingressOffload: { ...FORCE_FIELD, field: "ingressOffload" },
       stageFold: { ...FORCE_FIELD, field: "stageFold" },
@@ -61,6 +63,7 @@ window.__ModuleLoader__.load({
       },
     };
     const LABELS = {
+      firstStepPrefix: ["首轮前缀优化", "留空默认 false；可填 true / false"],
       localCut: ["启用本地确定性小切", "留空默认 true；可填 true / false"],
       ingressOffload: ["大结果入站归档", "留空默认 true；可填 true / false"],
       ingressMinTokens: ["工具结果归档附加下限", "默认 0，由 Penro 动态计算"],

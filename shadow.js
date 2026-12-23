@@ -4046,6 +4046,7 @@ export function saveShadowTransaction({
   shadow,
   file,
   body,
+  reserveBytes = 0,
   required = false,
   protectPaths = [],
   sessionKey = "default",
@@ -4124,7 +4125,9 @@ export function saveShadowTransaction({
       } else {
         claimSharedSessionOwner(dir, access, shadow);
       }
-      const incoming = Buffer.byteLength(body);
+      const incoming = Buffer.byteLength(body) + reserveBytes;
+      if (!Number.isSafeInteger(reserveBytes) || reserveBytes < 0 || (reserveBytes && incoming > cap))
+        throw new Error("spine: invalid shadow reservation");
       const rotation = rotateShadow({
         access,
         ...rotationIO,
@@ -4201,6 +4204,30 @@ function rotationTime(now) {
   } catch {
     return null;
   }
+}
+
+// The body and the JSON commit record expire together. Keep the age order
+// of the first eligible member; never pull a protected partner into the list.
+function archiveCandidates(files, candidates) {
+  const byPath = new Map(files.filter((f) => HYBRID_NAME.test(f.name)).map((f) => [f.path, f]));
+  const pending = new Set(candidates);
+  const ordered = [];
+  const follows = new Map();
+  for (const f of candidates) {
+    if (!pending.delete(f)) continue;
+    if (byPath.has(f.path)) {
+      const suffix = f.name.endsWith(".json") ? (f.name.startsWith("fold-") ? ".txt" : ".raw") : ".json";
+      const other = byPath.get(f.path.slice(0, f.path.lastIndexOf(".")) + suffix);
+      if (other) {
+        if (!pending.delete(other)) continue;
+        ordered.push(f, other);
+        follows.set(other, f);
+        continue;
+      }
+    }
+    ordered.push(f);
+  }
+  return { ordered, follows };
 }
 
 function rotateShadowLocked({
@@ -4306,6 +4333,12 @@ function rotateShadowLocked({
   legacy.sort(byAge);
   dead.sort(byAge);
   mine.sort(byAge);
+  const { ordered, follows } = archiveCandidates(files, [...legacy, ...dead, ...mine]);
+  // Do not evict anything when even deleting every candidate would leave
+  // too little room. The 80% target is only a preference, not a hard limit.
+  if (!oversize && used - ordered.reduce((sum, f) => sum + f.size, 0) > cap - incomingBytes) {
+    return { ok: false, deleted: 0, freed: 0, used, cap, oversize: false, failed: false };
+  }
   if (workerData?.spineWorker === 1 && checkRawPins) {
     // Managed worker threads never unlink current-session raw-* files off-thread,
     // eliminating the final-unlink TOCTOU against concurrent main-thread
@@ -4313,8 +4346,8 @@ function rotateShadowLocked({
     // hand back to the main thread for a single-threaded atomic save transaction.
     let projectedUsed = used;
     let wouldUnlinkCurrentRaw = false;
-    for (const file of [...legacy, ...dead, ...mine]) {
-      if (!oversize && projectedUsed + incomingBytes <= low) break;
+    for (const file of ordered) {
+      if (!oversize && projectedUsed + incomingBytes <= low && !follows.has(file)) break;
       if (file.sessionKey === current && file.name.startsWith("raw-")) {
         wouldUnlinkCurrentRaw = true;
         break;
@@ -4337,8 +4370,11 @@ function rotateShadowLocked({
   let deleted = 0;
   let freed = 0;
   let failed = false;
-  for (const file of [...legacy, ...dead, ...mine]) {
-    if (!oversize && used + incomingBytes <= low) break;
+  let lastRemoved;
+  for (const file of ordered) {
+    if (follows.has(file)) {
+      if (follows.get(file) !== lastRemoved) continue;
+    } else if (!oversize && used + incomingBytes <= low) break;
     if (sharedOverlap && (!file.legacy || file.name === DECISIONS_NAME)) continue;
     if (isLiveInProcessPendingBackup(file.path)) continue;
     if (PENDING_BACKUP_NAME_RE.test(file.name)) {
@@ -4433,6 +4469,7 @@ function rotateShadowLocked({
     used -= file.size;
     freed += file.size;
     deleted += 1;
+    lastRemoved = file;
     if (file.name.startsWith("raw-")) {
       if (rawMarkers?.state === "dead") clearStrandedWxi(rawMarkers.deadMarkers);
       if (rawFileIdentity) clearStrandedWxiByPathInode(file.path, rawFileIdentity);

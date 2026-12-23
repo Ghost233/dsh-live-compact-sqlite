@@ -2,7 +2,9 @@
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 import { recordHybridStats, shadowDirectory } from "./shadow.js";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import { archive, loadArchive, readArchive } from "./penro-vault.js";
+import { validArchiveId } from "./penro-ids.js";
 import { fidelityContract } from "./penro-presets.js";
 import { isCheckpointKind } from "./plan.js";
 import { hybridSettings } from "./settings.js";
@@ -12,8 +14,10 @@ import {
   resolvePriceRates,
   resolvePricingCliff,
   inventoryContext,
-  validateDeletionBoundary,
+  deletionBoundaryError,
 } from "./penro-policy.js";
+
+export const MAX_FOLD_CHANGES = 8;
 
 const cue = (s) => s.replace(/\s+/g, " ").replace(/[<>]/g, "").trim().slice(0, 95);
 const checkpoint = (m) => isCheckpointKind(m?.source?.kind);
@@ -28,7 +32,7 @@ const groupId = (kind, seq) => (kind === "summary" ? "x" : "r") + String(seq).pa
 
 // The suffix boundary keeps js/json/jsonl and c/cpp distinct.
 // Preserve drive letters and 8.3 components so vault checks see the full path.
-const FILE_REF_RE = /(?<![A-Za-z0-9_./~-])(?:[A-Za-z]:)?[A-Za-z0-9_./~-]+\.(?:js|jsx|ts|tsx|mjs|cjs|py|c|cc|cpp|h|hpp|rs|go|java|json|jsonl|yml|yaml|toml|md|csv|txt|sh|html|css)\b/g;
+const FILE_REF_RE = /(?<![\p{L}\p{M}\p{N}_./~-])(?:[A-Za-z]:)?[\p{L}\p{M}\p{N}_./~-]+\.(?:js|jsx|ts|tsx|mjs|cjs|py|c|cc|cpp|h|hpp|rs|go|java|json|jsonl|yml|yaml|toml|md|csv|txt|sh|html|css)\b/gu;
 
 function inputOf(call) {
   try {
@@ -42,19 +46,37 @@ function stepFiles(message) {
   const paths = new Set();
   const root = shadowDirectory().replace(/\\+/g, "/").toLowerCase();
   const isVault = (path) => path.toLowerCase().includes(root) || /compaction-spine|spine-shadow/i.test(path);
+  const add = (value) => {
+    if (typeof value !== "string" || !value || value.length > 4096) return;
+    const path = value.replace(/\\+/g, "/");
+    if (!isVault(path)) paths.add(path);
+  };
+  // Mask the whole root before tokenizing; a space in an unquoted temp
+  // directory must not leave a path suffix that looks like a new file.
+  const vaultRoot = new RegExp(root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+  const scan = (raw, shell = false) => {
+    const normalized = raw.replace(/\\+/g, "/").replace(vaultRoot, "spine-shadow");
+    const rest = !shell ? normalized : normalized.replace(/"([^"\r\n]+)"|'([^'\r\n]+)'/g, (whole, double, single) => {
+      const path = double ?? single;
+      if (!/\.[^./\s]+$/.test(path)) return whole;
+      add(path);
+      return " ";
+    });
+    for (const path of rest.match(FILE_REF_RE) ?? []) add(path);
+  };
   for (const call of calls(message)) {
     if (call.name === "live_compact_context") continue;
     const input = inputOf(call);
-    const raw = typeof call.arguments === "string" ? call.arguments : JSON.stringify(input ?? {});
-    const normalized = raw.replace(/\\+/g, "/");
-    for (const path of normalized.match(FILE_REF_RE) ?? []) {
-      if (path.length <= 4096 && !isVault(path)) paths.add(path);
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      scan(typeof call.arguments === "string" ? call.arguments : JSON.stringify(input ?? {}));
+      continue;
     }
-    const direct = input?.path ?? input?.file_path;
-    if (typeof direct === "string" && direct && direct.length <= 4096 && !/\.[^./\\]+$/.test(direct)) {
-      const path = direct.replace(/\\+/g, "/");
-      if (!isVault(path)) paths.add(path);
-    }
+    // Never run the heuristic over a path field a second time.
+    const { path, file_path, filePath, command, ...other } = input;
+    for (const direct of [path, file_path, filePath]) add(direct);
+    if (typeof command === "string") scan(command, true);
+    else if (command != null) scan(JSON.stringify(command));
+    if (Object.keys(other).length) scan(JSON.stringify(other));
   }
   return paths;
 }
@@ -323,6 +345,7 @@ export class PenroSessionController {
     if (this.requestSeq === session.seq && this.requestGeneration === session.surface.contentGeneration)
       return this.grant?.notice;
     const groups = groupsOf(this.engine, session, this.pairing);
+    const prior = this.requestGeneration === session.surface.contentGeneration ? this.grant : null;
     this.grant = null;
     this.requestSeq = session.seq;
     this.requestGeneration = session.surface.contentGeneration;
@@ -330,10 +353,21 @@ export class PenroSessionController {
     const user = groups.findLast((g) => g.kind === "user")?.start;
     const measured = this.engine.ctx.tokenMeter.measure(session).totalTokens;
     const decision = this.policy.decide(groups, this.latest || measured);
-    if (!decision.shouldNotify) return;
-    const allowed = new Set(decision.authorizedIds);
+    const last = groups.at(-1);
+    const followsRetryStep = prior && last?.complete && last.start === prior.retryStep &&
+      prior.user === user && prior.session.deref() === session &&
+      prior.provider === options.provider && prior.window === this.contextWindow;
+    const retry = !decision.shouldNotify || !!followsRetryStep;
+    if (retry) {
+      // A find or validation rejection earns one immediate follow-up, even
+      // under urgent pressure, never the old grant or a larger scope.
+      if (!followsRetryStep || prior.retry) return;
+    }
+    const allowed = new Set(retry ? decision.authorizedIds.filter((id) => prior.spans.has(id)) : decision.authorizedIds);
     const eligible = groups.filter((g) => g.complete && g.kind !== "user" && allowed.has(g.id));
     if (!eligible.length) return;
+    if (retry && (eligible.length !== prior.spans.size ||
+        eligible.some((g) => prior.spans.get(g.id) !== g.seqs.join(",")))) return;
     const ranges = [];
     let previous;
     for (const g of groups) {
@@ -349,21 +383,26 @@ export class PenroSessionController {
       previous = g;
     }
     const headroom = Math.max(0, Math.round((this.policy.cfg.usableWindow - (this.latest || measured)) / 1000));
-    const target = Math.max(1, Math.round(decision.removableTokens / 1000));
+    const shown = ranges.slice(0, MAX_FOLD_CHANGES);
+    const shownTokens = shown.reduce((sum, range) => sum + range.tokens, 0);
+    const removable = retry ? prior.decision.removableTokens : decision.removableTokens;
+    const target = Math.max(1, Math.round(Math.min(removable, shownTokens) / 1000));
     const guidance = [
       decision.urgent && "Low headroom (~" + headroom + "K before limit). Fold now.",
       decision.foldOnlyAuthorized && "Merge redundant summaries (x*) into one current-state summary.",
       !decision.urgent && !decision.foldOnlyAuthorized &&
         "Aim to save ~" + target + "K net; skip if finishing soon or too little is obsolete.",
       "Protected tail: " + (decision.protectedTailStartId ?? "latest request and recent tools") + ".",
+      `Submit 1–${MAX_FOLD_CHANGES} changes in one call.`,
       ptcOnly(this.engine, agent)
         ? "Call run_code alone with only await tools.live_compact_context({action:'fold',changes:[{start_id,end_id,text}]}). Use tools.live_compact_context({action:'find',queries:[...]}) to inspect groups."
         : "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
+      "r=work; x=summary. Select one contiguous block per kind in listed order, not numeric ID order. Keep separate ranges separate.",
       this.tier.fidelityContract ? fidelityContract : "Preserve constraints, decisions, evidence, failures and next actions.",
     ].filter(Boolean).join("\n");
     const render = (map) => "<live_compact_notice>Completed ranges: " + map + ".\n" + guidance + "</live_compact_notice>";
     const entries = [];
-    for (const { first, last, tokens } of ranges) {
+    for (const { first, last, tokens } of shown) {
       const ids = first === last ? first.id : first.id + ".." + last.id;
       const title = rangeTitle(first);
       const entry = ids + " (" + tokens + " tokens, " + first.kind + (title ? ": " + title : "") + ")";
@@ -373,6 +412,9 @@ export class PenroSessionController {
     const notice = render(entries.join(", "));
     this.grant = {
       decision,
+      retry,
+      provider: options.provider,
+      window: this.contextWindow,
       user,
       notice,
       allowed,
@@ -414,6 +456,10 @@ export class PenroSessionController {
           matches.push({ id: g.id, tokens: g.tokens, cue: cue(text.slice(Math.max(0, index - 35), index + 90)) });
         if (matches.length === 20) break;
       }
+      const active = groups.at(-1);
+      const outer = calls(active?.messages[0]);
+      if (this.grant && outer.length === 1 && outer[0].id === (exec.rootCallId || exec.callId))
+        this.grant.retryStep = active.start;
       return { matches };
     }
     if (!["fold", "replace"].includes(args.action) || !hybridSettings(this.engine.liveConfig).stageFold)
@@ -471,8 +517,8 @@ function directory(session, groups, target, estimate) {
       } else if (source.backupName) inherited.add("- [shadow:cut:" + source.compactionId + "]");
     }
     const body = content(m);
-    for (const match of body.matchAll(/\[shadow:(ingress|cut):([A-Za-z0-9_@.-]+)\]/g))
-      inherited.add("- " + match[0]);
+    for (const match of body.matchAll(/\[shadow:(ingress|cut):([^\]\s]+)\]/g))
+      if (validArchiveId(match[1], match[2])) inherited.add("- " + match[0]);
     const label = m.role + (m.toolCallId ? " " + m.toolCallId : "");
     for (const line of [label, ...body.split("\n")]) {
       // Split pathological single-line JSON at code-point boundaries. The
@@ -516,24 +562,31 @@ async function commit(controller, groups, changes, exec, outer) {
   const { engine, pairing, grant, estimate } = controller;
   const { agent } = exec,
     { session } = agent;
-  if (!Array.isArray(changes) || !changes.length || changes.length > 8) throw Error("Expected 1–8 changes");
+  if (!Array.isArray(changes) || !changes.length || changes.length > MAX_FOLD_CHANGES) {
+    grant.retryStep = outer.seq;
+    throw Error(`Expected 1–${MAX_FOLD_CHANGES} changes`);
+  }
   const used = new Set();
   const plans = changes.map(({ start_id, end_id, text }) => {
     const targetEndId = end_id ?? start_id;
     const i = groups.findIndex((g) => g.id === start_id),
       j = groups.findIndex((g) => g.id === targetEndId);
-    if (i < 0 || j < i || typeof text !== "string" || !text.trim() || text.length > 32000)
+    if (i < 0 || j < i || typeof text !== "string" || !text.trim() || text.length > 32000) {
+      grant.retryStep = outer.seq;
       throw Error("Invalid fold range or summary");
+    }
     const span = groups.slice(i, j + 1);
     for (const g of span) {
-      if (used.has(g.id) || !g.complete || g.end >= outer.seq || grant.spans.get(g.id) !== g.seqs.join(","))
+      if (used.has(g.id) || !g.complete || g.end >= outer.seq || grant.spans.get(g.id) !== g.seqs.join(",")) {
+        grant.retryStep = outer.seq;
         throw Error("Protected or stale range");
+      }
       used.add(g.id);
     }
     const seqs = span.flatMap((g) => g.seqs);
     const start = seqs[0],
       end = seqs.at(-1);
-    const verify = () => {
+    const verify = (beforeWrite = false) => {
       const nodes = session.surface.nodes;
       const at = nodes.indexOf(start);
       if (
@@ -542,10 +595,12 @@ async function commit(controller, groups, changes, exec, outer) {
         !seqs.every((seq, k) => nodes[at + k] === seq) ||
         !pairing.before(session, start) ||
         !pairing.after(session, end)
-      )
+      ) {
+        if (beforeWrite) grant.retryStep = outer.seq;
         throw Error("Unbalanced or non-contiguous range");
+      }
     };
-    verify();
+    verify(true);
     const compactionId = randomUUID(),
       target = "fold:" + compactionId;
     const dir = directory(session, span, target, estimate);
@@ -562,8 +617,10 @@ async function commit(controller, groups, changes, exec, outer) {
       !Number.isSafeInteger(removedTokens) ||
       summaryTokens <= 0 ||
       removedTokens - summaryTokens < Math.max(256, Math.ceil(removedTokens * 0.01))
-    )
+    ) {
+      grant.retryStep = outer.seq;
       throw Error("Insufficient net saving");
+    }
     const price = { shadowedRange: { start, end }, shadowedSeqs: seqs, shadowedTokenCount: removedTokens };
     const observation = {
       kind: removedSummaryTokens ? "fold" : "append",
@@ -580,18 +637,32 @@ async function commit(controller, groups, changes, exec, outer) {
     };
     return { target, dir, message, price, observation, verify, summaryTextTokens: estimate(text.trim()) };
   });
-  if (!validateDeletionBoundary(grant.decision, [...used]))
-    throw Error("Protected or non-contiguous fold boundary");
-  for (const plan of plans) {
-    exec.signal?.throwIfAborted();
-    archive(engine, agent, plan.target, plan.dir.transcript, plan.dir.metadata);
+  const boundaryError = deletionBoundaryError(grant.decision, [...used]);
+  if (boundaryError) {
+    grant.retryStep = outer.seq;
+    throw Error(boundaryError);
   }
-  exec.signal?.throwIfAborted();
-  if (engine.standDown() || engine.disposed || grant !== controller.grant) throw Error("Inactive engine");
-  const currentOuter = soloCall(controller, groupsOf(engine, session, pairing), exec);
-  if (currentOuter.seq !== outer.seq) throw Error("Fold must be called alone");
-  for (const plan of plans) plan.verify();
-  const beforeMeasured = engine.ctx.tokenMeter.measure(session).totalTokens;
+  delete grant.retryStep;
+  const created = [];
+  let beforeMeasured;
+  try {
+    for (const plan of plans) {
+      exec.signal?.throwIfAborted();
+      const saved = archive(engine, agent, plan.target, plan.dir.transcript, plan.dir.metadata);
+      if (plans.length > 1) created.push(saved);
+    }
+    exec.signal?.throwIfAborted();
+    if (engine.standDown() || engine.disposed || grant !== controller.grant) throw Error("Inactive engine");
+    const currentOuter = soloCall(controller, groupsOf(engine, session, pairing), exec);
+    if (currentOuter.seq !== outer.seq) throw Error("Fold must be called alone");
+    for (const plan of plans) plan.verify();
+    beforeMeasured = engine.ctx.tokenMeter.measure(session).totalTokens;
+  } catch (error) {
+    for (const { file, meta } of created) for (const path of [file, meta]) {
+      try { fs.unlinkSync(path); } catch {}
+    }
+    throw error;
+  }
   const callOutputTokens = controller.lastOutputTokens;
   controller.lastOutputTokens = undefined;
   if (callOutputTokens > 0) {

@@ -213,17 +213,18 @@ function harness({ writable = true, accept = true, defaults: defaultOverrides = 
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 19);
-  for (const name of ["ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism"]) {
+  assert.equal(ui.fields().length, 20);
+  for (const name of ["firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism"]) {
     assert.ok(ui.fields().some(field => field.id === "live-compact-" + name), name);
   }
+  assert.equal(ui.fields().find(field => field.id === "live-compact-firstStepPrefix").label, "首轮前缀优化");
   assert.equal(ui.fields()[0].text, "true");
   assert.equal(ui.fields()[0].disabled, false);
   assert.equal(typeof ui.render("summary"), "string");
   ui.dispose();
 });
 
-const HYBRID_FIELDS = ["localCut", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism"];
+const HYBRID_FIELDS = ["localCut", "firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism"];
 
 test("unconfigured hybrid fields stay empty without overrides or validation errors", async () => {
   const ui = harness();
@@ -238,6 +239,8 @@ test("unconfigured hybrid fields stay empty without overrides or validation erro
   for (const name of ["localCut", "ingressOffload", "stageFold"]) {
     assert.equal(ui.fields().find(entry => entry.id === `live-compact-${name}`).hint, "留空默认 true；可填 true / false");
   }
+  assert.equal(ui.fields().find(entry => entry.id === "live-compact-firstStepPrefix").hint,
+    "留空默认 false；可填 true / false");
   assert.equal(ui.fields().find(entry => entry.id === "live-compact-foldConservatism").hint,
     "留空默认 auto；可填 auto / light / standard 或正数倍率");
   assert.equal(ui.render().props.state.dirty, false);
@@ -369,7 +372,7 @@ test("localCut scenario guidance follows its field in both locales", () => {
   ui.dispose();
 });
 
-for (const name of ["localCut", "ingressOffload", "stageFold", "forceCurrentModel"]) {
+for (const name of ["localCut", "firstStepPrefix", "ingressOffload", "stageFold", "forceCurrentModel"]) {
   test(`${name} validates boolean edits, saves both values, and resets to an unset`, async () => {
     const ui = harness({ defaults: { forceCurrentModel: undefined } });
     const field = () => ui.fields().find(entry => entry.id === `live-compact-${name}`);
@@ -475,7 +478,7 @@ test("ingressMinTokens validates numeric drafts, saves zero and positive values,
 });
 
 test("empty edits clear every hybrid override without converting blanks into values", async () => {
-  const user = { localCut: false, ingressOffload: false, ingressMinTokens: 0,
+  const user = { localCut: false, firstStepPrefix: true, ingressOffload: false, ingressMinTokens: 0,
     stageFold: false, foldConservatism: "auto", forceCurrentModel: true };
   const ui = harness({ defaults: { forceCurrentModel: undefined }, user });
   for (const name of Object.keys(user)) {
@@ -497,9 +500,9 @@ test("empty edits clear every hybrid override without converting blanks into val
 });
 
 test("reset re-inherits composition values without retaining user overrides", async () => {
-  const base = { localCut: true, ingressOffload: false, ingressMinTokens: 512,
+  const base = { localCut: true, firstStepPrefix: true, ingressOffload: false, ingressMinTokens: 512,
     stageFold: true, foldConservatism: 2 };
-  const user = { localCut: false, ingressOffload: true, ingressMinTokens: 1024,
+  const user = { localCut: false, firstStepPrefix: false, ingressOffload: true, ingressMinTokens: 1024,
     stageFold: false, foldConservatism: "light" };
   const ui = harness({ base, user });
   for (const name of HYBRID_FIELDS) {

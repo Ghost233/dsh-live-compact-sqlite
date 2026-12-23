@@ -1410,19 +1410,27 @@ for (const alreadyRetired of [false, true]) {
       engine.sessionBucket(f.session).retiredRawIds.add("worker-marker-reuse");
     }
 
-    const origSave = engine.saveShadowBodyAsync.bind(engine);
     let lateSeq = -1;
-    t.mock.method(engine, "saveShadowBodyAsync", async (...args) => {
+    const save = t.mock.method(engine, "saveShadowBodyAsync", async (...args) => {
       const [body, required, shadowFile, warnKey, protectPaths, access, rotationIO] = args;
-      // Hold lock briefly while delivering marker-only session/event (reproducing busy pinCachedRaw),
-      // then run the real Node worker with the exact dispatch snapshot and shared rawPinBus.
+      // Keep both the synchronous pin and its setImmediate retry busy. Otherwise
+      // the retry can race the real worker for the lock or mask the ring pin
+      // by publishing a new ledger entry before the worker starts.
       const lockFile = join(h.root, ".spine-rotation.lock");
       writeFileSync(lockFile, JSON.stringify({ v: 1, pid: process.pid, id: "c".repeat(48) }) + "\n", { mode: 0o600 });
-      const lateRound = f.round("worker-marker-reuse", { turn: 3, text: PRUNE_MARKER });
-      lateSeq = lateRound[1];
-      ctx.emit("session/event", f.session, f.session.eventAt(lateSeq));
-      assert.equal(engine.rawSeen.get(engine.rawKey(f.session, "worker-marker-reuse"))?.retryable, true);
-      unlinkSync(lockFile);
+      try {
+        const lateRound = f.round("worker-marker-reuse", { turn: 3, text: PRUNE_MARKER });
+        lateSeq = lateRound[1];
+        ctx.emit("session/event", f.session, f.session.eventAt(lateSeq));
+        const key = engine.rawKey(f.session, "worker-marker-reuse");
+        assert.equal(engine.rawSeen.get(key)?.retryable, true);
+        await engine.flushPendingCaptures(f.session, ["worker-marker-reuse"]);
+        assert.equal(engine.rawSeen.get(key)?.retryable, true);
+        assert.equal(readSessionRawPinSeq(dir), rotationIO.protectCurrentRawAfterSeq);
+        if (alreadyRetired) assert.ok(!protectPaths.includes(preexisting.path));
+      } finally {
+        unlinkSync(lockFile);
+      }
 
       process.env.SPINE_SHADOW_MAX_BYTES = "1000";
       const worker = new Worker(new URL("../shadow-save-worker.mjs", import.meta.url), {
@@ -1445,16 +1453,22 @@ for (const alreadyRetired of [false, true]) {
       });
       await worker.terminate();
       assert.equal(msg.ok, true, msg.error?.message);
+      assert.equal(msg.result.rotation.oversize, true);
+      assert.equal(existsSync(obsolete.path), false, "unreferenced obsolete raw should still be reclaimed");
+      assert.equal(existsSync(`${obsolete.path}.meta.json`), false);
       return msg.result;
     });
 
     await engine.finishTurn(f.agent(), f.session.snapshotEvents(), { skipCapture: true });
 
+    // finishTurn catches backup failures. Surface the original worker/assertion
+    // error here instead of reporting a misleading missing eviction.
+    assert.equal(save.mock.callCount(), 1, h.warnings.join("\n"));
+    assert.equal((await save.mock.calls[0].result).ok, true);
     assert.equal(f.summaries().length, 0);
     assert.equal(h.pruneCalls, 0);
     assert.equal(existsSync(preexisting.path), true, "marker-only reused raw must survive worker rotation");
     assert.equal(existsSync(`${preexisting.path}.meta.json`), true);
-    assert.equal(existsSync(obsolete.path), false, "unreferenced obsolete raw should still be reclaimed");
     const retried = engine.captureOne(f.session, f.session.eventAt(lateSeq));
     assert.equal(retried.ok, true, `subsequent capture must recover raw, got ${JSON.stringify(retried)}`);
     assert.equal(readFileSync(retried.path, "utf8"), original);
