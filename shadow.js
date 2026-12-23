@@ -2845,6 +2845,71 @@ export function drainRewrite(notes) {
   return Math.max(0, (cuts[0].afterPrefix || 0) - later);
 }
 
+// Only the first cut records the estimated rewrite for the entire drain.
+// Compare it to the whole batch, not just the first cut’s savings.
+export function reviewCutBatches(dir) {
+  const empty = () => ({ batches: 0, cuts: 0, savedTokens: 0, rewriteTokens: 0, rewriteHeavy: 0 });
+  const report = { "mid-turn": empty(), "turn-end": empty(), unknown: empty(), skippedRows: 0 };
+  const file = join(dir, CUTS_NAME);
+  let before;
+  try {
+    before = lstatSync(file, { bigint: true });
+  } catch (error) {
+    if (error.code === "ENOENT") return report;
+    throw error;
+  }
+  verifyLogFile(file, before);
+  const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+  let text, partial;
+  try {
+    const stat = fstatSync(fd, { bigint: true });
+    verifyLogFile(file, stat);
+    const size = Number(stat.size);
+    if (!Number.isSafeInteger(size)) throw Error("Invalid cut log size");
+    const last = Buffer.alloc(1);
+    partial = size > 0 && (readSync(fd, last, 0, 1, size - 1) !== 1 || last[0] !== 10);
+    text = logSuffix(fd, size, CUTS_LOG_MAX_BYTES).toString("utf8");
+    verifyLogFile(file, stat);
+  } finally {
+    closeSync(fd);
+  }
+
+  let batch;
+  const finish = () => {
+    if (!batch) return;
+    const group = report[batch.trigger];
+    group.batches++;
+    group.cuts += batch.count;
+    group.savedTokens += batch.saved;
+    group.rewriteTokens += batch.rewrite;
+    if (batch.rewrite > batch.saved) group.rewriteHeavy++;
+    batch = undefined;
+  };
+  for (const line of text.split("\n")) {
+    if (!line) continue;
+    let row;
+    try { row = JSON.parse(line); } catch {}
+    if (row?.pass === 0) finish();
+    const trigger = row?.trigger === "mid-turn" || row?.trigger === "turn-end" ? row.trigger : "unknown";
+    if (row?.v !== 1 || row.kind !== "cut" || typeof row.sid !== "string" ||
+        !Number.isSafeInteger(row.saved) || row.saved <= 0 ||
+        !Number.isSafeInteger(row.rewriteCharged) || row.rewriteCharged < 0 ||
+        (row.pass !== 0 && (!batch || row.pass !== batch.count || row.sid !== batch.sid ||
+          trigger !== batch.trigger || row.rewriteCharged !== 0))) {
+      report.skippedRows += (batch?.count ?? 0) + 1;
+      batch = undefined;
+      continue;
+    }
+    batch ??= { trigger, sid: row.sid, count: 0, saved: 0, rewrite: row.rewriteCharged };
+    batch.count++;
+    batch.saved += row.saved;
+  }
+  // A torn tail may be the next pass of the pending batch. Do not guess.
+  if (partial) report.skippedRows += (batch?.count ?? 0) + 1;
+  else finish();
+  return report;
+}
+
 function acquireStatsLock(lock) {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     let fd;
@@ -3024,6 +3089,40 @@ function appendBoundedLog(file, body, maxBytes) {
     closeSync(fd);
   }
   replaceLog(file, observed, retained, incoming);
+}
+
+const USAGE_FILE = "spine-cut-usage.jsonl";
+
+export function appendCutUsage(dir, batch) {
+  try {
+    if (!existsSync(dir)) return;
+    const root = ensureShadowDirIdentity(dir);
+    withCutStatsLock(dir, () => {
+      if (root && directoryIdentity(dir) === root)
+        appendBoundedLog(join(dir, USAGE_FILE), JSON.stringify(batch) + "\n", CUTS_LOG_MAX_BYTES);
+    });
+  } catch { /* Best effort; a metrics failure must never stop a turn. */ }
+}
+
+export function readCutUsage(dir) {
+  const file = join(dir, USAGE_FILE);
+  let before;
+  try { before = lstatSync(file, { bigint: true }); } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+  verifyLogFile(file, before);
+  const fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+  try {
+    verifyLogFile(file, fstatSync(fd, { bigint: true }));
+    const size = Number(before.size);
+    if (!Number.isSafeInteger(size)) throw Error("Invalid usage log size");
+    const bytes = logSuffix(fd, size, CUTS_LOG_MAX_BYTES);
+    verifyLogFile(file, before);
+    return bytes.length ? bytes.toString("utf8").slice(0, -1).split("\n") : [];
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export function appendMaintenanceStatus(dir, record) {

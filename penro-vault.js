@@ -15,7 +15,7 @@ import {
   ensureShadowDir,
 } from "./shadow.js";
 import { readRawToolResult } from "./raw.js";
-import { validArchiveId, validId } from "./penro-ids.js";
+import { archiveTarget, validArchiveId, validId } from "./penro-ids.js";
 
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 export { validId };
@@ -45,6 +45,27 @@ function location(session, target) {
   };
 }
 
+// Build the first level from the current surface. Never discover archive IDs
+// by scanning Shadow or by following strings in user/tool content.
+function visibleIndex(session) {
+  const rows = [];
+  for (const seq of session.surface.nodes) {
+    const event = session.eventAt(seq);
+    if (event?.type !== "user/message") continue;
+    const { source, content } = event.data;
+    let target;
+    if (source?.kind === "spine-fold" && /^[a-f0-9-]{36}$/.test(source.foldId))
+      target = `fold:${source.foldId}:catalog`;
+    else if (source?.kind === "spine-checkpoint" && validId(source.compactionId) &&
+        /^cut-[0-9]+-[a-f0-9]{8}[.]txt$/.test(source.backupName))
+      target = "cut:" + source.compactionId;
+    else continue;
+    const title = (content?.[1]?.text ?? "").slice(0, 96).replace(/[<>→]/g, " ").replace(/\s+/g, " ").trim();
+    rows.push(`x${String(seq).padStart(6, "0")} ${title.toWellFormed()} → ${target}`);
+  }
+  return rows.join("\n") || "No visible Live Compact checkpoints.";
+}
+
 function readPrivate(root, dir, path) {
   for (const folder of [root, dir]) {
     if (!fs.lstatSync(folder).isDirectory()) denied();
@@ -72,56 +93,89 @@ function readPrivate(root, dir, path) {
 // The metadata is the commit record. Both immutable files share the root
 // rotation lock and the same ACL and byte ledger as conventional backups.
 export function archive(engine, agent, target, text, extra = {}) {
-  const { root, dir, sid, file, meta } = location(agent.session, target);
-  const record = JSON.stringify({ ...extra, sid, target, sha256: digest(text), bytes: Buffer.byteLength(text) });
+  return archiveBatch(engine, agent, [{ target, text, extra }])[0];
+}
+
+export function archiveBatch(engine, agent, items, verify) {
   const cap = shadowMaxBytes();
-  if (Buffer.byteLength(record) + Buffer.byteLength(text) > cap || !text.isWellFormed()) denied();
+  const writes = new Map();
+  let remaining = 0;
+  const destinations = items.map(({ target, text, extra }) => {
+    const { root, dir, sid, file, meta } = location(agent.session, target);
+    if (typeof text !== "string" || !text.isWellFormed() || writes.has(file) || writes.has(meta)) denied();
+    const bytes = Buffer.byteLength(text);
+    const record = JSON.stringify({ ...extra, sid, target, sha256: digest(text), bytes });
+    const metaBytes = Buffer.byteLength(record);
+    remaining += bytes + metaBytes;
+    if (remaining > cap) denied();
+    writes.set(file, { body: text, bytes });
+    writes.set(meta, { body: record, bytes: metaBytes });
+    return { root, dir, sid, file, meta };
+  });
+  if (!destinations.length) return [];
+  const { root, dir, sid } = destinations[0];
   const protection = engine.shadowProtection(engine.stateFor(agent), agent.session);
   ensureShadowDir(root);
   ensureShadowDir(dir);
   return withShadowRoot(root, () => {
-    const save = (path, body, reserveBytes = 0) => {
-      const result = saveShadowTransaction({
-        ...protection,
-        shadow: root,
-        sessionKey: sid,
-        file: path,
-        body,
-        reserveBytes,
-        required: true,
-        cap,
-      });
-      if (!result.ok) denied();
-    };
-    // Admit both files under the same root lock before the first eviction.
-    if (fs.existsSync(file) || fs.existsSync(meta)) denied();
-    save(file, text, Buffer.byteLength(record));
-    const identity = shadowFileIdentity(file);
+    // Check every immutable name (including dangling symlinks) before rotation.
+    for (const path of writes.keys()) {
+      if (fs.lstatSync(path, { throwIfNoEntry: false }))
+        throw Object.assign(Error("Unknown or unavailable session archive"), { code: "EEXIST" });
+    }
+    const created = [];
     try {
-      save(meta, record);
+      for (const [file, { body, bytes }] of writes) {
+        remaining -= bytes;
+        const result = saveShadowTransaction({
+          ...protection, shadow: root, sessionKey: sid, file, body, reserveBytes: remaining, required: true, cap,
+        });
+        if (!result.ok) denied();
+        const identity = shadowFileIdentity(file);
+        if (!identity) denied();
+        created.push({ file, identity });
+      }
+      verify?.();
+      return destinations.map(({ file, meta }) => ({ file, meta }));
     } catch (error) {
-      if (identity && shadowFileIdentity(file) === identity) fs.unlinkSync(file);
+      for (const { file, identity } of created.reverse()) {
+        try {
+          if (shadowFileIdentity(file) === identity) fs.unlinkSync(file);
+        } catch { /* Continue cleaning up the other owned files. */ }
+      }
       throw error;
     }
-    return { file, meta };
   });
 }
+
+// Expose only the proven event to the normal pager, never the source session
+// or any part of its log after the fork. This marker is not a tool argument.
+const inheritedEvent = Symbol("inherited event");
 
 export function loadArchive(session, target) {
   const { root, dir, sid, file, meta } = location(session, target);
   const record = JSON.parse(readPrivate(root, dir, meta));
   if (record.sid !== sid || record.target !== target) denied();
+  const event = session[inheritedEvent];
+  if (event && target.startsWith("ingress:")) {
+    const message = event.data.message;
+    const preview = message.content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+    // Older, unbound ingress files cannot prove which repeated call they belong to.
+    if (!Number.isSafeInteger(record.resultFrom) || record.resultFrom < 0 || record.resultFrom > event.seq ||
+        record.previewSha256 !== digest(preview)) denied();
+  }
   const text = readPrivate(root, dir, file);
   if (record.bytes !== Buffer.byteLength(text) || record.sha256 !== digest(text)) denied();
   return { record, text };
 }
 
-function lookup(session, target) {
+function lookup(session, target, resultSeq) {
   const match = /^(?:(ingress|cut|fold):)?([^:]+)(:catalog)?$/.exec(target);
   if (!match || !validId(session.id)) denied();
   const [, kind, id, catalog] = match;
   if (!validArchiveId(kind ?? "ingress", id)) denied();
   if (catalog && kind !== "fold") denied();
+  if (kind === "fold" && id === "index" && !catalog) return visibleIndex(session);
   if (kind === "ingress" || kind === "fold") {
     const data = loadArchive(session, kind + ":" + id);
     return catalog ? data.record.catalog : data.text;
@@ -142,16 +196,31 @@ function lookup(session, target) {
     if (!body.startsWith(header)) denied();
     return body.slice(header.length);
   }
-  const event = events.find((e) => e.type === "tool/result" && e.data.message.toolCallId === id);
+  const matches = events.filter((e) => e.type === "tool/result" && e.data.message.toolCallId === id);
+  if (matches.length > 1 && resultSeq === undefined) {
+    const targets = matches.slice(-8).map((e) => `${id}#S${e.seq}`);
+    throw Error(`Ambiguous tool call ID; select a result by sequence: ${targets.join(", ")}`);
+  }
+  const event = resultSeq === undefined ? matches[0] : matches.find((e) => e.seq === resultSeq);
   if (!event) denied();
-  // A later cut captures only the preview. The original event authorizes
-  // lookup even after replacement; corrupt ingress metadata must fail closed.
-  const ingress = "ingress:" + id;
-  if (fs.existsSync(location(session, ingress).meta)) return loadArchive(session, ingress).text;
   const original = event.data.message.content
     .filter((b) => b.type === "text")
     .map((b) => b.text)
     .join("\n");
+  const ingress = "ingress:" + id;
+  if (fs.existsSync(location(session, ingress).meta)) {
+    const { record, text } = loadArchive(session, ingress);
+    // Old records had no preview binding. Never guess between repeated IDs.
+    if (record.previewSha256 === undefined) {
+      if (matches.length === 1) return text;
+    } else if (
+      matches.find((e) => e.seq >= record.resultFrom) === event &&
+      record.previewSha256 === digest(original)
+    ) return text;
+  }
+  // A raw file is immutable per ID. A second result may only have its own
+  // visible session text; never substitute another step's raw or a pruned event.
+  if (matches.length > 1 && session.surface.nodes.includes(event.seq)) return original;
   if (!fs.lstatSync(root).isDirectory() || !fs.lstatSync(dir).isDirectory()) denied();
   const expectedDirIdentity = directoryIdentity(dir);
   if (!expectedDirIdentity) denied();
@@ -166,10 +235,16 @@ function lookup(session, target) {
     includeText: true,
   });
   if (!raw.ok || raw.text !== original) denied();
+  if (session[inheritedEvent] && original.includes(`[shadow:${ingress}]\n[Live Compact ingress preview:`)) denied();
   return raw.text;
 }
 
-export function readArchive(session, args, estimate) {
+export function readArchive(session, args, estimate, origin) {
+  if (origin) {
+    if (origin.target !== args.target) denied();
+    const { id, event } = origin;
+    session = { id, [inheritedEvent]: event, snapshotEvents: () => [event] };
+  }
   const { target, query, limit = 160, column = 0 } = args;
   if (
     typeof target !== "string" ||
@@ -177,11 +252,11 @@ export function readArchive(session, args, estimate) {
     (query !== undefined && (typeof query !== "string" || query.length > 512))
   )
     denied();
-  const [, key, first, last] = /^([^#]+)(?:#L(\d+)(?:-L(\d+))?)?$/.exec(target) || [];
+  const { key, resultSeq, first, last } = archiveTarget(target) ?? {};
   const offset = args.offset ?? Number(first ?? 1);
   if (!key || ![offset, limit, column].every(Number.isSafeInteger) || offset < 1 || limit < 1 || column < 0)
     denied();
-  const lines = lookup(session, key).split("\n");
+  const lines = lookup(session, key, resultSeq).split("\n");
   const end = Math.min(lines.length, Number(last ?? first ?? lines.length));
   if (offset > end || (first && offset < Number(first))) denied();
   const result = { target, totalLines: lines.length, offset, nextOffset: null, lines: [] };

@@ -15,7 +15,7 @@ const parameters = {
   additionalProperties: false,
   properties: {
     action: { type: "string", enum: ["read", "find", "fold", "replace"] },
-    target: string,
+    target: { type: "string", description: "Read fold:index for current checkpoints, then fold:<id>:catalog for direct stages and line ranges." },
     offset: integer,
     limit: integer,
     query: string,

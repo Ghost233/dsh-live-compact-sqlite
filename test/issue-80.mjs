@@ -422,8 +422,26 @@ test("historical drain cuts the entire completed parallel tool round", async (t)
   assert.ok(f.measure().totalTokens < 48000);
 });
 
+// A cut larger than the read limit is refused before rotation (#129).
+// Keep the cut readable but force actual eviction on every requested save.
+function forceCutRotation(t, h, engine, pass = 1) {
+  const save = engine.saveShadowBodyAsync.bind(engine);
+  let calls = 0, rotated = false;
+  t.mock.method(engine, "saveShadowBodyAsync", async (body, ...rest) => {
+    if (++calls !== pass) return save(body, ...rest);
+    const stale = join(h.root, "cut-9-11111111.txt");
+    writeFileSync(stale, "x".repeat(4096), { flag: "wx" });
+    const used = listShadowEntries(h.root).reduce((sum, entry) => sum + entry.size, 0);
+    process.env.SPINE_SHADOW_MAX_BYTES = String(used + Buffer.byteLength(body) - 1);
+    const result = await save(body, ...rest);
+    rotated = result.ok && !existsSync(stale);
+    return result;
+  });
+  t.after(() => assert.ok(rotated, "the cut must reclaim the stale backup"));
+}
+
 for (const cancel of [false, true]) {
-  test(`oversize rotation preserves visible raw backups (${cancel ? "canceled" : "committed"} cut)`, async (t) => {
+  test(`tight rotation preserves visible raw backups (${cancel ? "canceled" : "committed"} cut)`, async (t) => {
     const h = runtime(t);
     const f = h.use(fixture({ totalTokens: 18000, long: { name: "shell", tokens: 129721 } }));
     addRecentTurn(f);
@@ -439,7 +457,7 @@ for (const cancel of [false, true]) {
       return [{ seq, paths: [raw.path, `${raw.path}.meta.json`],
         bytes: [readFileSync(raw.path), readFileSync(`${raw.path}.meta.json`)] }];
     });
-    process.env.SPINE_SHADOW_MAX_BYTES = "1000";
+    forceCutRotation(t, h, engine);
     if (cancel) {
       const stop = new AbortController();
       agent.runMaintenance = (fn) => fn(stop.signal);
@@ -478,7 +496,7 @@ test("a canceled second historical cut preserves the first checkpoint recovery f
   h.capture(engine, f);
   const firstRaw = engine.rawSeen.get(engine.rawKey(f.session, "long"));
   const original = readFileSync(firstRaw.path);
-  process.env.SPINE_SHADOW_MAX_BYTES = "1000";
+  forceCutRotation(t, h, engine, 2);
   const summarize = engine.summarize.bind(engine);
   let writes = 0;
   let firstShadow;
@@ -508,7 +526,7 @@ test("historical backup rotation preserves a tool backup captured after the save
   const { engine } = h.engine({}, "local");
   const agent = f.agent();
   h.capture(engine, f);
-  process.env.SPINE_SHADOW_MAX_BYTES = "1000";
+  forceCutRotation(t, h, engine);
   const save = engine.saveShadowBodyAsync.bind(engine);
   let lateRaw;
   let lateResult;
@@ -517,10 +535,8 @@ test("historical backup rotation preserves a tool backup captured after the save
     f.user("Preserve this newer task.");
     const late = f.round("late-capture", { turn: 3, text: "INFO Newly captured evidence." });
     lateResult = late[1];
-    process.env.SPINE_SHADOW_MAX_BYTES = "1000000";
     for (const seq of late) engine.noteEvent(f.session, f.session.eventAt(seq));
     engine.captureOne(f.session, f.session.eventAt(lateResult));
-    process.env.SPINE_SHADOW_MAX_BYTES = "1000";
     lateRaw = engine.rawSeen.get(engine.rawKey(f.session, "late-capture"));
     assert.ok(lateRaw?.ok);
     return save(...args);
@@ -606,9 +622,9 @@ for (const cancel of [false, true]) {
     const meta = readFileSync(`${raw.path}.meta.json`);
     const summarize = engine.summarize.bind(engine);
     let calls = 0;
+    forceCutRotation(t, h, engine, 2);
     t.mock.method(engine, "summarize", async (...args) => {
       const second = ++calls === 2;
-      if (second) process.env.SPINE_SHADOW_MAX_BYTES = "1000";
       const result = await summarize(...args);
       if (second && cancel) stop.abort();
       return result;
@@ -647,7 +663,7 @@ test("committing a historical cut preserves the earlier ordinary checkpoint back
   for (let n = 0; n < 3; n++) f.round(`active-${n}`, { turn: 3 });
   turnEnd(f, 3);
   h.capture(engine, f);
-  process.env.SPINE_SHADOW_MAX_BYTES = "1000";
+  forceCutRotation(t, h, engine);
 
   await engine.finishTurn(agent, f.session.snapshotEvents(), { skipCapture: true });
 
@@ -752,7 +768,9 @@ for (const mode of ["pruned", "same-body", "cached-reuse"]) {
           for (const seq of round) engine.noteEvent(f.session, f.session.eventAt(seq));
           engine.captureOne(f.session, f.session.eventAt(lateResult));
           assert.ok(engine.rawSeen.get(engine.rawKey(f.session, "reused-late"))?.ok);
-          process.env.SPINE_SHADOW_MAX_BYTES = "1000";
+          const used = listShadowEntries(h.root).reduce((sum, entry) => sum + entry.size, 0);
+          const cap = used + Buffer.byteLength(args[0]) - statSync(obsolete.path).size;
+          process.env.SPINE_SHADOW_MAX_BYTES = String(cap);
           if (!useRealWorker) return await save(...args);
           const [body, required, shadowFile, warnKey, protectPaths, access, rotationIO] = args;
           const worker = new Worker(new URL("../shadow-save-worker.mjs", import.meta.url), {
@@ -763,7 +781,7 @@ for (const mode of ["pruned", "same-body", "cached-reuse"]) {
               required,
               protectPaths,
               sessionKey: warnKey,
-              cap: 1000,
+              cap,
               access: access || {},
               rotationIO: rotationIO || {},
               rawPinBus: shadowRawPinBusBuffer(),

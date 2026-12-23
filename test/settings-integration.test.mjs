@@ -131,6 +131,14 @@ test("actual schema preserves absence, explicit defaults beat env, zero remains 
   assert.deepEqual(readSettings(absent, {}), { ...DEFAULTS, pointerTokens: 32000 });
 });
 
+test("turn-end gain is opt-in; an explicit zero overrides the environment", () => {
+  const env = { SPINE_TURN_END_MIN_GAIN: "2000" };
+  assert.equal(readSettings(Entry.Config({}), env).turnEndMinGain, 2000);
+  assert.equal(readSettings(Entry.Config({ turnEndMinGain: 0 }), env).turnEndMinGain, 0);
+  assert.equal(readSettings({}, { SPINE_TURN_END_MIN_GAIN: "1.5" }).turnEndMinGain, 0);
+  assert.equal("turnEndMinGain" in engineConfig({ turnEndMinGain: 2000 }), false);
+});
+
 test("blank and nonnumeric env values fall back safely through actual schema", () => {
   for (const value of ["", " \t ", "invalid"]) {
     const env = Object.fromEntries(Object.values(ENV).map((key) => [key, value]));

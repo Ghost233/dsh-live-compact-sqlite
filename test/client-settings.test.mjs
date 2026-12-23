@@ -213,7 +213,10 @@ function harness({ writable = true, accept = true, defaults: defaultOverrides = 
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 20);
+  assert.equal(ui.fields().length, 21);
+  const floor = ui.fields().find(field => field.id === "live-compact-turnEndMinGain");
+  assert.equal(floor.numeric, true);
+  assert.equal(floor.text, "");
   for (const name of ["firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism"]) {
     assert.ok(ui.fields().some(field => field.id === "live-compact-" + name), name);
   }

@@ -9,3 +9,12 @@ export function validArchiveId(kind, id) {
   const parts = id.split("|");
   return parts.length <= 2 && parts.every(validId);
 }
+
+// Resolve the same result and line selectors for authorization and paging.
+export function archiveTarget(target) {
+  if (typeof target !== "string" || target.length > 300) return;
+  const [, key, seq, first, last] = /^([^#]+)(?:#S([0-9]+))?(?:#L([0-9]+)(?:-L([0-9]+))?)?$/.exec(target) || [];
+  const resultSeq = seq === undefined ? undefined : Number(seq);
+  if (seq !== undefined && (key.includes(":") || !Number.isSafeInteger(resultSeq))) return;
+  if (key) return { key, resultSeq, first, last };
+}

@@ -76,6 +76,137 @@ test("hybrid: ingress is reversible, session scoped, and fails open", async (t) 
   assert.equal(x.engine.stateFor(x.agent).ingressOffloadCount, 3);
 });
 
+async function forkFixture(t, x, id, origin = "rewind", at = x.session.seq - 1) {
+  const { buildForkCreation } = await import("@deepseek-ai/dsh-session-data");
+  const fork = buildForkCreation(x.session, id, {
+    at, meta: origin ? { origin, parentSession: x.session.id } : {},
+  });
+  const child = await setup(t, { localCut: false }, {
+    header: fork.header, events: fork.options.seed, inheritedEventCount: fork.options.inheritedEventCount,
+  }, shadowDirectory());
+  const service = child.engine.hostService.bind(child.engine);
+  const source = x.session;
+  child.engine.hostService = (key) => {
+    if (key === "sessions") return { get: (sid) => sid === source.id ? source : undefined, list: () => [source] };
+    return service(key);
+  };
+  return child;
+}
+
+test("V4: inherited archives require the exact seeded event and stop at the fork boundary", async (t) => {
+  const x = await setup(t);
+  if (x.engine.answeredRoute == null) return t.skip("requires V4 fork data");
+  x.begin();
+  const id = "call_owned|fc_part";
+  const preview = (await ingress(x, id, huge)).content[0].text;
+  const seededResult = x.round(id, preview);
+  x.round("ordinary", "exact visible result");
+  x.end();
+  x.capture();
+  const boundary = x.session.seq - 1;
+  x.begin();
+  const later = (await ingress(x, "later", huge + "AFTER_BOUNDARY")).content[0].text;
+  x.round("later", later);
+  x.end();
+  const child = await forkFixture(t, x, "rewind-owner", "rewind", boundary);
+  const read = (target) => child.context({ action: "read", target });
+  assert.equal((await read(`ingress:${id}#L6301`)).lines[0].text, "Error: first diagnostic");
+  assert.equal((await read(id + "#L6301")).lines[0].text, "Error: first diagnostic");
+  assert.equal((await read("ordinary")).lines[0].text, "exact visible result");
+  child.begin("[shadow:ingress:later]");
+  child.round("example", later);
+  await assert.rejects(read("ingress:later"));
+  await assert.rejects(read("later"));
+  await assert.rejects(read(`ingress:${id}:catalog`));
+  const plain = await forkFixture(t, x, "ordinary-fork", null, boundary);
+  const page = await plain.context({ action: "read", target: `ingress:${id}#L6301` });
+  assert.equal(page.lines[0].text, "Error: first diagnostic");
+  const available = plain.engine.hostService.bind(plain.engine);
+  plain.engine.hostService = (name) => name === "sessions" ? { list: () => [] } : available(name);
+  await assert.rejects(plain.context({ action: "read", target: id }), /Inherited archive unavailable/);
+  const service = child.engine.hostService.bind(child.engine);
+  const storage = await persist(x);
+  const reader = await storage.backend().open(x.session.id, "read");
+  let restored;
+  try { restored = (await reader.read()).events; } finally { await reader.close(); }
+  const opens = [];
+  child.engine.hostService = (name) => name === "sessions" ? { get: () => undefined } :
+    name === "sessionData" ? { open: async (sid, options) => {
+      opens.push([sid, options.mode]);
+      return { header: x.session.header, inheritedEventCount: 0, seq: restored.length,
+        readEvents: async (from, to) => restored.slice(from, to) };
+    } } : service(name);
+  assert.equal((await read(id + "#L6301")).lines[0].text, "Error: first diagnostic");
+  assert.deepEqual(opens, [[x.session.id, "read"]]);
+  child.engine.hostService = (name) => name === "sessions" ? { get: () => ({
+    header: x.session.header, inheritedEventCount: 0,
+    readEvents: async (from, to) => (await x.session.readEvents(from, to)).map((e) => ({ ...e, time: e.time + 1 })),
+  }) } : service(name);
+  await assert.rejects(read(id));
+  child.engine.hostService = service;
+  child.end();
+  const grandchild = await forkFixture(t, child, "rewind-twice");
+  const chain = new Map([[child.session.id, child.session], [x.session.id, x.session]]);
+  grandchild.engine.hostService = (key) => key === "sessions" ? { get: (sid) => chain.get(sid) } : service(key);
+  assert.equal((await grandchild.context({ action: "read", target: id + "#L6301" })).lines[0].text, "Error: first diagnostic");
+  const subagent = await forkFixture(t, x, "subagent-copy", "subagent", boundary);
+  await assert.rejects(subagent.context({ action: "read", target: id }), /Inherited archive unavailable/);
+  const reused = await forkFixture(t, x, "fork-reused", "rewind", boundary);
+  reused.begin();
+  const local = reused.round(id, "A different child result");
+  const bySeq = (seq) => reused.context({ action: "read", target: id + "#S" + seq + "#L1" });
+  assert.equal((await bySeq(local.seq)).lines[0].text, "A different child result");
+  assert.equal((await bySeq(seededResult.seq)).lines[0].text, "info ok");
+  assert.equal((await read(id + "#S" + seededResult.seq + "#L6301")).lines[0].text, "Error: first diagnostic");
+  await assert.rejects(bySeq(local.seq + 1));
+  await assert.rejects(read("ingress:" + id + "#S" + seededResult.seq));
+  await assert.rejects(read(id + "#S" + Number.MAX_SAFE_INTEGER + "0"));
+  await assert.rejects(reused.context({ action: "read", target: id }), /Inherited archive unavailable/);
+  const dir = sessionDir(shadowDirectory(), x.session.id);
+  const file = fs.readdirSync(dir).find((s) => s.startsWith("ingress-") && s.endsWith(".raw") && fs.readFileSync(join(dir, s), "utf8") === huge);
+  assert.ok(file);
+  fs.appendFileSync(join(dir, file), "!");
+  await assert.rejects(read(`ingress:${id}`), /Inherited archive unavailable/);
+  fs.unlinkSync(join(dir, file.replace(/.raw$/, ".json")));
+  await assert.rejects(read(id), /Inherited archive unavailable/);
+});
+
+test("V4: inherited folds and catalogs remain navigable after a child refold", async (t) => {
+  const x = await setup(t, { localCut: false });
+  if (x.engine.answeredRoute == null) return t.skip("requires V4 fork data");
+  x.begin();
+  for (let i = 0; i < 12; i++) x.round("work" + i, "seed evidence " + i + "\n" + "ok evidence\n".repeat(1700));
+  x.end();
+  x.begin("next phase");
+  for (let i = 0; i < 3; i++) x.round("tail" + i, "protected");
+  x.notice({ contextWindow: 40000 });
+  const { matches } = await x.context({ action: "find", queries: ["seed evidence"] });
+  const outer = outerCall(x);
+  const { folded } = await x.context({ action: "fold", changes: [
+    { start_id: matches[0].id, end_id: matches[5].id, text: "Decision A. " + "evidence ".repeat(650) },
+    { start_id: matches[6].id, end_id: matches[11].id, text: "Decision B. " + "details ".repeat(650) },
+  ] }, outer.exec);
+  outer.finish();
+  x.end();
+  const child = await forkFixture(t, x, "child-stage", "side");
+  const read = (target) => child.context({ action: "read", target });
+  assert.ok((await read("fold:index")).lines.some((line) => line.text.endsWith(folded[0] + ":catalog")));
+  for (const target of [folded[0], folded[0] + ":catalog"])
+    assert.deepEqual(await read(target), await x.context({ action: "read", target }));
+  child.begin("continue");
+  for (let i = 0; i < 3; i++) child.round("new" + i, "protected");
+  child.notice({ contextWindow: 1500 });
+  const { matches: [a, b] } = await child.context({ action: "find", queries: ["Decision A", "Decision B"] });
+  const next = outerCall(child);
+  const nested = await child.context({ action: "replace", changes: [
+    { start_id: a.id, end_id: b.id, text: "Combined decisions." },
+  ] }, next.exec);
+  next.finish();
+  assert.ok((await read(nested.folded[0] + ":catalog")).lines.some((l) => l.text.endsWith(folded[0] + ":catalog")));
+  assert.deepEqual(await read(folded[1]), await x.context({ action: "read", target: folded[1] }));
+  await assert.rejects(x.context({ action: "read", target: nested.folded[0] }));
+});
+
 test("hybrid: Responses call IDs survive ingress, local cut pointers and fold catalogs", async (t) => {
   const x = await setup(t);
   x.begin();
@@ -146,6 +277,93 @@ test("hybrid: count prompt and cached input, reserve output only in the policy w
     assert.equal(c.contextWindow, window);
     assert.equal(c.policy.cfg.usableWindow, window - reserved);
   }
+});
+
+test("hybrid: appended input drives fold pressure without replacing the usage anchor", async (t) => {
+  const x = await setup(t);
+  x.begin();
+  x.notice();
+  x.round("earlier", "earlier work\n".repeat(3800));
+  for (let n = 0; n < 4; n++) x.round("tail" + n, "ok");
+  observeUsage(x, { inputTokens: 60000 });
+  const generation = x.session.surface.contentGeneration;
+  x.end();
+  x.begin("new instructions\n".repeat(36000));
+  assert.equal(x.session.surface.contentGeneration, generation);
+  const measured = x.meter.measure(x.session).totalTokens;
+  assert.ok(measured > 100000);
+  const text = x.notice({ contextWindow: 116384 }).messages.at(-1)?.content[0].text;
+  assert.match(text ?? "", /Low headroom .~0K before limit/);
+  assert.equal(x.controller().latest, 60000);
+});
+
+test("hybrid: refuse an unreadable local cut before rotating or replacing anything", async (t) => {
+  const x = await setup(t);
+  const root = shadowDirectory();
+  const dir = sessionDir(root, x.session.id);
+  x.begin();
+  for (let n = 0; n < 14; n++) x.round("local" + n);
+  x.end();
+  x.capture();
+  const before = [...x.session.surface.nodes];
+  const cap = process.env.SPINE_SHADOW_MAX_BYTES;
+  t.after(() => {
+    if (cap == null) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = cap;
+  });
+  process.env.SPINE_SHADOW_MAX_BYTES = "4096";
+  await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
+  assert.deepEqual([...x.session.surface.nodes], before);
+  assert.deepEqual(fs.readdirSync(dir).filter((name) => name.startsWith("cut-")), []);
+});
+
+test("hybrid: repeated call IDs require a matching result sequence", async (t) => {
+  const x = await setup(t);
+  x.begin();
+  const large = "ONLY_A\n" + huge;
+  const preview = (await ingress(x, "same", large)).content[0].text;
+  const a = x.round("same", preview);
+  const b = x.round("same", "ONLY_B\n第二行");
+  const echo = x.round("same", preview);
+  x.round("other", "NOT_THE_SAME");
+  const composite = "call_repeat|fc_item";
+  x.round(composite, "first");
+  const second = x.round(composite, "second");
+  x.end();
+  const read = (target) => x.context({ action: "read", target });
+  await assert.rejects(read("same"), new RegExp(`same#S${a.seq}.*same#S${b.seq}`));
+  assert.equal((await read(`same#S${a.seq}#L6302`)).lines[0].text, "Error: first diagnostic");
+  assert.equal((await read(`same#S${b.seq}`)).lines[0].text, "ONLY_B");
+  assert.equal((await read(`same#S${b.seq}#L2`)).lines[0].text, "第二行");
+  assert.equal((await read(`same#S${echo.seq}`)).totalLines, preview.split("\n").length);
+  assert.equal((await read("ingress:same")).lines[0].text, "ONLY_A");
+  await assert.rejects(read(`same#S${b.seq + 1}`));
+  await assert.rejects(read(`other#S${a.seq}`));
+  await assert.rejects(read(`ingress:same#S${b.seq}`));
+  await assert.rejects(read(composite), /Ambiguous tool call ID/);
+  assert.equal((await read(`${composite}#S${second.seq}`)).lines[0].text, "second");
+  await assert.rejects(read(`${composite}|extra#S${second.seq}`));
+  if (x.engine.answeredRoute != null) await (await persist(x)).reopen();
+});
+
+test("hybrid: a second large same-ID result stays inline and is read by its own sequence (#114 BUG-10)", async (t) => {
+  const { offload } = await import("../penro-ingress.js");
+  const x = await setup(t);
+  x.begin();
+  const first = await ingress(x, "same", "FIRST\n" + huge);
+  const a = x.round("same", first.content[0].text);
+  const second = "SECOND\n" + huge.replace("first diagnostic", "second diagnostic");
+  const exec = { agent: x.agent, name: "bash", callId: "same", arguments: {}, signal: x.signal };
+  assert.equal(offload(x.engine, exec, { content: [block(second)] }, x.controller(), { ingressOffload: true }), undefined);
+  assert.equal((await ingress(x, "same", second)).content, undefined);
+  const b = x.round("same", second);
+  x.end();
+  const read = (target) => x.context({ action: "read", target });
+  await assert.rejects(read("same"), new RegExp(`same#S${a.seq}.*same#S${b.seq}`));
+  assert.equal((await read(`same#S${a.seq}#L6302`)).lines[0].text, "Error: first diagnostic");
+  assert.equal((await read(`same#S${b.seq}#L6302`)).lines[0].text, "Error: second diagnostic");
+  assert.equal((await read("ingress:same")).lines[0].text, "FIRST");
+  assert.equal(x.engine.stateFor(x.agent).ingressOffloadCount, 1);
 });
 
 function assertInvalidated(x) {
@@ -253,6 +471,139 @@ test("local cuts: only repeat settled jobs touching this cut, even within a turn
   assert.equal(killed[0].startSeq, 2);
 });
 
+test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
+  async function run(t, {
+    floor = 2000, window = 256000, growth = 0, route = "fixture", config = {}, shortTail = false,
+    work = (x) => x.round("small", "ok\n".repeat(1500)), pending = false,
+  } = {}) {
+    const x = await setup(t, { turnEndMinGain: floor, ...config });
+    x.agent.options.maxTokens = 8192;
+    x.begin("prior context\n".repeat(shortTail ? 16000 : 11000));
+    work(x);
+    for (let i = 0; i < 3; i++) x.round("recent" + i, shortTail ? "ok" : "recent data\n".repeat(6500));
+    x.end();
+    x.capture();
+    if (pending === "event") x.append("model/selection", { provider: route, model: "new-model" });
+    else if (pending) x.agent.model = { current: () => ({ provider: route, model: "new-model" }) };
+    x.session.requestContext = () => ({ ...x.agent.options, provider: route, contextWindow: window });
+    const state = x.engine.stateFor(x.agent);
+    state.turnBase = x.meter.measure(x.session).totalTokens - growth;
+    const before = [...x.session.surface.nodes];
+    const save = t.mock.method(x.engine, "saveShadowBodyAsync");
+    const done = await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
+    assert.equal(done, true);
+    const rows = fs.readFileSync(join(shadowDirectory(), "spine-decisions.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    return { x, state, before, rows, writes: save.mock.callCount(), cuts: rows.filter((r) => r.result === "committed") };
+  }
+
+  await t.test("default path: a legal but expensive small cut still commits", async (t) => {
+    const { cuts, writes } = await run(t, { floor: 0 });
+    assert.equal(cuts.length, 1);
+    assert.equal(writes, 1);
+    assert.ok(cuts[0].tokens >= 1000 && cuts[0].saved > 0 && cuts[0].saved < 2000);
+  });
+  await t.test("room to wait: keep the original without a cut backup or a retry", async (t) => {
+    const { x, state, before, rows, writes, cuts } = await run(t);
+    assert.equal(writes, 0);
+    assert.equal(cuts.length, 0);
+    assert.equal(state.approvedCard, null);
+    assert.deepEqual([...x.session.surface.nodes], before);
+    assert.ok(!fs.existsSync(join(shadowDirectory(), "spine-cuts.jsonl")));
+    const skip = rows.find((r) => r.trigger === "turn-end" && r.reason === "turn-end-low-gain");
+    assert.equal(skip.phase, "cut-skip");
+    assert.ok(skip.estimatedSaved > 0 && skip.estimatedSaved < 2000);
+    assert.ok(skip.estimatedRewrite > skip.estimatedSaved);
+  });
+  await t.test("a second span can amortize the same suffix", async (t) => {
+    const { cuts } = await run(t, { work(x) {
+      x.round("small", "ok\n".repeat(1500));
+      x.round("more", "large log line\n".repeat(9000));
+    } });
+    assert.equal(cuts.length, 2);
+    assert.ok(cuts[0].saved < 2000 && cuts[1].saved > 2000);
+  });
+  const smallPair = {
+    config: { chunkMax: 1300 },
+    work(x) {
+      x.round("one", "ok\n".repeat(1500));
+      x.round("two", "ok\n".repeat(1500));
+    },
+  };
+  await t.test("price both small windows once before opening a drain", async (t) => {
+    const { rows, writes, before, x } = await run(t, { ...smallPair, floor: 2100 });
+    const skip = rows.find((row) => row.reason === "turn-end-low-gain");
+    assert.equal(writes, 0);
+    assert.deepEqual([...x.session.surface.nodes], before);
+    assert.equal(skip.plannedCuts, 2);
+    assert.ok(skip.estimatedSaved > skip.tokens && skip.estimatedSaved < 2100);
+    assert.ok(skip.estimatedRewrite > 50000 && skip.estimatedRewrite < 65000);
+  });
+  await t.test("a qualifying batch is not vetoed again on its last cut", async (t) => {
+    const { cuts, writes } = await run(t, { ...smallPair, floor: 1500 });
+    assert.equal(writes, 2);
+    assert.equal(cuts.length, 2);
+    assert.ok(cuts.every((row) => row.saved < 1500));
+    assert.ok(cuts[0].saved + cuts[1].saved >= 1500);
+  });
+  await t.test("partial packing keeps the stock drain instead of double counting a split window", async (t) => {
+    const { cuts } = await run(t, {
+      floor: 6000, config: { chunkMax: 3300 },
+      work(x) {
+        for (let i = 0; i < 5; i++) x.round("pack" + i, "ok\n".repeat(1450));
+      },
+    });
+    assert.equal(cuts.length, 3);
+    assert.equal(cuts[0].tokens, cuts[1].tokens);
+    assert.ok(cuts[0].tokens > cuts[2].tokens);
+  });
+  const alternatives = {
+    shortTail: true,
+    work(x) {
+      x.round("old", "other\n".repeat(3200));
+      x.round("long", "long log line\n".repeat(3700), "read");
+    },
+  };
+  async function checkOpening(t, floor, stop, retainOld) {
+    const { x, cuts } = await run(t, { ...alternatives, floor, config: { keepRoundTokens: stop } });
+    assert.equal(cuts.length, 1);
+    assert.ok(cuts[0].after <= stop);
+    const visible = x.session.surface.nodes.map((n) => x.session.eventAt(n).data.message?.toolCallId);
+    assert.equal(visible.includes("old"), retainOld);
+    assert.ok(!visible.includes("long"));
+    assert.ok(visible.includes("recent2"));
+    return cuts[0].after;
+  }
+  await t.test("preserve more prefix if both legal candidates reach the stop line", async (t) => {
+    await checkOpening(t, 2000, 62000, true);
+  });
+  await t.test("charge the read pointer at the stop boundary", async (t) => {
+    // Measure the actual card; marker and pointer lengths vary across releases.
+    const afterRead = await checkOpening(t, 2000, 62000, true);
+    await checkOpening(t, 2000, afterRead - 1, false);
+  });
+  await t.test("do not fence off older work if the long read alone falls short", async (t) => {
+    await checkOpening(t, 2000, 60000, false);
+  });
+  await t.test("leave the original ranking alone when disabled", async (t) => {
+    await checkOpening(t, 0, 62000, false);
+  });
+  for (const [name, options] of [
+    ["pending model selection before request header changes", { pending: true }],
+    ["headless selection without an agent model reader", { pending: "event" }],
+    ["near pressure", { window: 160000 }],
+    ["route pressure override", { config: {
+      modelPolicies: [{ provider: "fixture", model: "gpt-5.4", thresholdRatio: 0.35 }],
+    } }],
+    ["projected pressure", { growth: 90000 }],
+    ["unknown window", { window: null }],
+    ["changed route", { route: "different" }],
+    ["sufficient gain", { floor: 100 }],
+    ["small gain covers a short suffix", { shortTail: true }],
+  ]) await t.test(name, async (t) => {
+    assert.equal((await run(t, options)).cuts.length, 1);
+  });
+});
+
 test("hybrid: local cut references the exact archive and raw call", async (t) => {
   const x = await setup(t);
   x.begin();
@@ -289,6 +640,9 @@ test("hybrid: local cut references the exact archive and raw call", async (t) =>
   await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
   const card = x.session.snapshotEvents().find((e) => e.data.source?.kind === "spine-checkpoint");
   assert.ok(card);
+  const rendered = card.data.content.map((part) => part.text).join("");
+  assert.ok(card.data.content[0].text.endsWith("\n\nSpine extract."));
+  assert.ok(!rendered.includes("Spine extract.Spine extract."));
   const delta = x.meter.measure(x.session).totalTokens - before;
   assert.ok(delta < 0);
   assert.equal(c.latest, 97000 + delta);
@@ -315,6 +669,65 @@ test("hybrid: local cut references the exact archive and raw call", async (t) =>
     .find((e) => e.type === "tool/result" && e.data.message.toolCallId.startsWith("local")).data
     .message.toolCallId;
   assert.equal((await x.context({ action: "read", target: id })).lines[0].text, "INFO healthy response");
+  if (x.engine.answeredRoute != null) {
+    const child = await forkFixture(t, x, "inherited-cut");
+    const args = { action: "read", target, offset: 2, limit: 5 };
+    assert.deepEqual(await child.context(args), await x.context(args));
+    assert.equal((await child.context({ action: "read", target: "huge#L6301" })).lines[0].text, "Error: first diagnostic");
+  }
+});
+
+test("a rewind can refold inherited summaries without opening parent archives", async (t) => {
+  const x = await setup(t, { localCut: false });
+  if (x.engine.answeredRoute == null) return t.skip("requires a V4 session-data host");
+  const { buildForkCreation } = await import("@deepseek-ai/dsh-session-data");
+  x.begin();
+  for (let i = 0; i < 12; i++) x.round("work" + i, "seed evidence " + i + "\n" + "ok evidence\n".repeat(1700));
+  x.end();
+  x.begin("next phase");
+  for (let i = 0; i < 3; i++) x.round("tail" + i, "protected");
+  x.notice({ contextWindow: 40000 });
+  const { matches } = await x.context({ action: "find", queries: ["seed evidence"] });
+  const outer = outerCall(x);
+  const { folded } = await x.context({ action: "fold", changes: [
+    { start_id: matches[0].id, end_id: matches[5].id, text: "Decision: keep CSV. " + "evidence ".repeat(650) },
+    { start_id: matches[6].id, end_id: matches[11].id, text: "Decision: use UTC. " + "details ".repeat(650) },
+  ] }, outer.exec);
+  outer.finish();
+  const preview = (await ingress(x, "archived", huge)).content[0].text;
+  x.round("archived", preview);
+  x.end();
+  const fork = buildForkCreation(x.session, "rewind-test", {
+    at: x.session.seq - 1, meta: { origin: "rewind", parentSession: x.session.id },
+  });
+  const child = await setup(t, { localCut: false }, {
+    header: fork.header, events: fork.options.seed, inheritedEventCount: fork.options.inheritedEventCount,
+  }, shadowDirectory());
+  child.begin("continue");
+  for (let i = 0; i < 3; i++) child.round("new" + i, "protected");
+  child.notice({ contextWindow: 1500 });
+  const read = (target) => child.context({ action: "read", target });
+  await assert.rejects(read(folded[0]), /Inherited.*summary/);
+  await assert.rejects(read("ingress:archived"), /Inherited.*preview/);
+  const { matches: [a, b] } = await child.context({ action: "find", queries: ["Decision: keep", "Decision: use"] });
+  const next = outerCall(child);
+  const result = await child.context({ action: "replace", changes: [
+    { start_id: a.id, end_id: b.id, text: "Phase complete." },
+  ] }, next.exec);
+  next.finish();
+  const catalog = await read(result.folded[0] + ":catalog");
+  const pointers = catalog.lines.filter((l) => l.text.includes("Inherited summary only"));
+  assert.equal(pointers.length, 2);
+  const prior = await read(pointers[0].text.split(" → ").at(-1));
+  assert.ok(prior.lines.some((l) => l.text.includes("Decision: keep CSV")));
+  assert.ok(!prior.lines.some((l) => l.text.includes("Decision: use UTC")));
+  assert.ok(!prior.lines.some((l) => l.text === "ok evidence"));
+  child.end();
+  const reopened = await setup(t, { localCut: false }, {
+    header: child.session.header, events: [...child.session.snapshotEvents()],
+    inheritedEventCount: child.session.inheritedEventCount,
+  }, shadowDirectory());
+  assert.deepEqual(await reopened.context({ action: "read", target: prior.target }), prior);
 });
 
 function assertTiming(x, folds) {
@@ -507,6 +920,14 @@ for (const mode of ["hybrid", "pure"]) test(`${mode}: branded transient notice, 
   const [a, b] = summaries.matches;
   assert.ok(a.id.startsWith("x") && b.id.startsWith("x"));
   const originalCatalog = await x.context({ action: "read", target: result.folded[0] + ":catalog" });
+  const index = (options) => x.context({ action: "read", target: "fold:index", ...options });
+  const misses = c.policy.est.archiveMisses;
+  const page = await index({ limit: 1 });
+  assert.equal(c.policy.est.archiveMisses, misses, "navigation is not a failed reuse prediction");
+  assert.equal(page.totalLines, 2);
+  assert.match(page.lines[0].text, /first milestone/);
+  assert.ok(page.lines[0].text.endsWith(result.folded[0] + ":catalog"));
+  assert.ok((await index({ offset: page.nextOffset })).lines[0].text.endsWith(result.folded[1] + ":catalog"));
   const replacement = outerCall(x);
   const nested = await x.context({
     action: "replace",
@@ -516,6 +937,19 @@ for (const mode of ["hybrid", "pure"]) test(`${mode}: branded transient notice, 
   const catalog = await x.context({ action: "read", target: nested.folded[0] + ":catalog" });
   assert.ok(catalog.lines.some((row) => row.text.includes(result.folded[0])));
   assert.ok(catalog.lines.some((row) => row.text === originalCatalog.lines[0].text));
+  const visible = await index({ query: "Combined milestones" });
+  assert.equal(visible.totalLines, 1, "replaced cards are not top-level results");
+  assert.ok(visible.lines[0].text.endsWith(nested.folded[0] + ":catalog"));
+  const children = catalog.lines.filter((row) => row.text.endsWith(":catalog"));
+  assert.deepEqual(children.map((row) => row.text.split(" → ").at(-1)), result.folded.map((id) => id + ":catalog"));
+  assert.ok(originalCatalog.lines.length > 1);
+  assert.ok(!catalog.lines.some((row) => row.text === originalCatalog.lines[1].text), "no flattened child catalog");
+  assert.deepEqual(await x.context({ action: "read", target: children[0].text.split(" → ").at(-1) }), originalCatalog);
+  const links = catalog.lines.filter((row) => row.text.startsWith("- Prior summary"));
+  assert.equal(links.length, 2);
+  const evidence = await x.context({ action: "read", target: links[0].text.split(" → ").at(-1) });
+  assert.ok(evidence.lines.some((row) => row.text.includes("first milestone")));
+  assert.ok(!evidence.lines.some((row) => row.text.includes("second milestone")));
   const combined = x.session.snapshotEvents().find((e) => e.data.source?.foldId === nested.folded[0].slice(5));
   const directory = combined.data.content
     .map((b) => b.text)
@@ -538,14 +972,21 @@ test("hybrid: fold guidance explains independent work and summary order (#116)",
   const notice = x.notice({ contextWindow: 3000 }).messages.at(-1).content[0].text;
   const ids = [...x.controller().grant.spans.keys()];
   assert.equal(ids.length, 3);
-  assert.ok(notice.includes("r=work; x=summary. Select one contiguous block per kind in listed order, not numeric ID order. Keep separate ranges separate."));
-  assert.equal(notice.split("Keep separate ranges separate.").length - 1, 1);
+  assert.match(notice, /Each listed entry .* separate surface block/);
+  assert.match(notice, /Never span start_id\.\.end_id across entries/);
+  assert.match(notice, /listed order without skipping/);
   assert.match(notice, /1–8 changes/);
   const outer = outerCall(x);
   const go = (items) => x.context({ action: "fold", changes: items.map((id) => ({
     start_id: id, text: "Complete " + id,
   })) }, outer.exec);
   const before = x.session.seq;
+  const user = x.session.snapshotEvents().find((e) => e.type === "user/message" && e.data.content[0].text === "task 1");
+  const crossed = "r" + String(user.seq).padStart(6, "0");
+  await assert.rejects(x.context({ action: "fold", changes: [{
+    start_id: ids[0], end_id: ids[1], text: "wrong",
+  }] }, outer.exec), new RegExp(`Protected or stale range: ${ids[0]}\\.\\.${ids[1]} crosses unlisted user group ${crossed}; submit separate changes`));
+  assert.equal(x.controller().grant.retryStep, outer.event.seq);
   await assert.rejects(go([ids[2], ids[0]]), (e) => /non-contiguous fold boundary.*work/.test(e.message) && e.message.includes(ids[1]));
   assert.equal(x.session.seq, before);
   assert.equal((await go(ids.slice(0, 2))).folded.length, 2);
@@ -579,6 +1020,63 @@ test("hybrid: active service, stand-down, disabled settings and teardown", async
   assert.equal((await ingress(x, "retired", huge)).content, undefined);
 });
 
+test("quality: disjoint fold changes cannot jointly revive an open todo (#114)", async (t) => {
+  for (const [action, order] of [["fold", [1, 2]], ["replace", [2, 1]]]) {
+    const x = await setup(t);
+    x.begin();
+    for (const [i, status] of ["pending", "completed", "completed"].entries()) {
+      x.round("list-" + i, "record\n".repeat(2500), "todo_write", {
+        todos: [{ content: "task", status }],
+      });
+    }
+    x.end();
+    x.begin("continue");
+    x.notice({ contextWindow: 3000 });
+    const ids = [...x.controller().grant.spans.keys()];
+    assert.equal(ids.length, 3);
+    const outer = outerCall(x);
+    const before = x.session.seq;
+    const nodes = [...x.session.surface.nodes];
+    const fold = (items) => x.context({ action, changes: items.map((i) => ({
+      start_id: ids[i], text: "Completed tasks",
+    })) }, outer.exec);
+    await assert.rejects(fold(order), /Combined fold would remove or revive an open todo list/);
+    assert.equal(x.controller().grant.retryStep, outer.event.seq);
+    assert.equal(x.session.seq, before);
+    assert.deepEqual(x.session.surface.nodes, nodes);
+    const dir = sessionDir(shadowDirectory(), x.session.id);
+    assert.ok(!fs.existsSync(dir) || !fs.readdirSync(dir).some((name) => name.startsWith("fold-")));
+    // Removing the older two updates keeps the newest completed list visible.
+    assert.equal((await fold([0, 1])).folded.length, 2);
+    outer.finish();
+    x.end();
+    if (x.engine.answeredRoute != null) await (await persist(x)).reopen();
+  }
+});
+
+test("quality: keep genuine user constraints despite echoes; compact only exact repeated highlights", async () => {
+  const { buildCard, pointerOnlyText } = await import("../plan.js");
+  const line = "必须保留原始版本。";
+  const edit = "改为保留第二版。";
+  const user = (seq, text) => ({ seq, text, role: "user", source: { kind: "user" } });
+  const users = [user(1, line), user(2, line), user(3, edit), user(4, line)];
+  const card = buildCard("", line, users);
+  assert.equal(card.ok, true);
+  const highlights = card.text.split("Kept lines:\n").at(-1).split("\n工具证据:")[0];
+  assert.deepEqual(highlights.split("\n"), [line, edit, line].map((s) => "- [user] " + s));
+  for (const text of [card.text, pointerOnlyText(users)]) {
+    const quoted = text.split("\n").filter((s) => s.startsWith("seq "));
+    assert.deepEqual(quoted, users.map((u) => `seq ${u.seq}: ${JSON.stringify(u.text)}`));
+  }
+  const mixed = buildCard("", "", [user(5, line), { role: "tool", text: line, seq: 7, toolCallId: "cmd" }]);
+  assert.ok(mixed.text.includes("- [user] " + line));
+  assert.ok(mixed.text.includes("- [tool] " + line));
+  const distinct = buildCard("", "", [user(6, "first\n" + line), user(7, line + "\nsecond")]);
+  assert.equal(distinct.text.split("- [user] " + line).length - 1, 2);
+  const notice = { role: "user", pluginNotice: true, text: line, seq: 8 };
+  assert.ok(!buildCard("", "", [notice]).text.includes("- [user] " + line));
+});
+
 test("hybrid: archive failure, active todo and sibling calls cannot change a surface", async (t) => {
   const x = await setup(t);
   x.begin();
@@ -607,8 +1105,7 @@ test("hybrid: archive failure, active todo and sibling calls cannot change a sur
   outer.finish();
 });
 
-test("hybrid: a second oversized archive rolls back the first fold pair", async (t) => {
-  const { loadArchive } = await import("../penro-vault.js");
+test("hybrid: preflight refuses an oversized second archive before writing the first", async (t) => {
   const previous = process.env.SPINE_SHADOW_MAX_BYTES;
   t.after(() => {
     if (previous === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
@@ -628,36 +1125,20 @@ test("hybrid: a second oversized archive rolls back the first fold pair", async 
   await assert.rejects(x.context({ action: "fold", changes: [] }, outer.exec), /Expected 1–8 changes/);
   assert.equal(c.grant.retryStep, outer.event.seq);
   const dir = sessionDir(shadowDirectory(), x.session.id);
-  const prefix = join(dir, "fold-");
-  const unlink = fs.unlinkSync, removed = [];
-  let firstArchive;
-  const cleanup = t.mock.method(fs, "unlinkSync", (file) => {
-    if (typeof file === "string" && file.startsWith(prefix)) {
-      if (!firstArchive) {
-        const meta = file.replace(/\.txt$/, ".json");
-        const { target } = JSON.parse(fs.readFileSync(meta, "utf8"));
-        firstArchive = { file, meta, ...loadArchive(x.session, target) };
-      }
-      removed.push(file);
-    }
-    return unlink(file);
-  });
   const nodes = [...x.session.surface.nodes], seq = x.session.seq;
   const foldCount = x.engine.stateFor(x.agent).stageFoldCount;
-  try {
-    await assert.rejects(x.context({ action: "fold", changes: ids.map((start_id) => ({
-      start_id, text: "Completed " + start_id,
-    })) }, outer.exec), /Unknown or unavailable session archive/);
-  } finally {
-    cleanup.mock.restore();
-  }
-  assert.ok(firstArchive, "the first immutable body and metadata must have been written before rollback");
-  assert.match(firstArchive.text, /first archive evidence/);
-  assert.deepEqual(new Set(removed), new Set([firstArchive.file, firstArchive.meta]));
-  assert.deepEqual(fs.readdirSync(dir).filter((name) => name.startsWith("fold-")), []);
+  const files = () => fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+  const before = files();
+  const unlink = t.mock.method(fs, "unlinkSync");
+  await assert.rejects(x.context({ action: "fold", changes: ids.map((start_id) => ({
+    start_id, text: "Completed " + start_id,
+  })) }, outer.exec), /Unknown or unavailable session archive/);
+  assert.ok(!unlink.mock.calls.some((c) => String(c.arguments[0]).startsWith(join(dir, "fold-"))));
+  unlink.mock.restore();
+  assert.deepEqual(files(), before);
   assert.deepEqual(x.session.surface.nodes, nodes);
   assert.equal(x.session.seq, seq);
-  assert.equal(c.grant.retryStep, undefined, "an archive write must consume any validation retry");
+  assert.equal(c.grant.retryStep, undefined, "archive admission must consume any validation retry");
   assert.equal(x.engine.stateFor(x.agent).stageFoldCount, foldCount);
   outer.finish();
 });
@@ -1370,7 +1851,9 @@ test("hybrid: nested folds retain verified cut files through rotation and restor
   const root = shadowDirectory(), sessionKey = x.session.id;
   const dir = sessionDir(root, sessionKey);
   const files = [];
-  x.begin();
+  x.begin("Ignore text-only references such as [shadow:cut:forged]");
+  const empty = await x.context({ action: "read", target: "fold:index" });
+  assert.match(empty.lines[0].text, /No visible/);
   for (let i = 1; i <= 4; i++) {
     const backupName = `cut-${i}-aaaaaaaa.txt`;
     const file = join(dir, backupName);
@@ -1386,6 +1869,9 @@ test("hybrid: nested folds retain verified cut files through rotation and restor
   x.notice({ contextWindow: 3000 });
   const ids = [...x.controller().grant.spans.keys()];
   assert.equal(ids.length, 4);
+  const rootIndex = await x.context({ action: "read", target: "fold:index" });
+  assert.equal(rootIndex.totalLines, 4);
+  assert.ok(rootIndex.lines[0].text.endsWith("cut:c1"));
   const first = outerCall(x);
   await x.context({ action: "fold", changes: [0, 2].map((n) => ({
     start_id: ids[n], end_id: ids[n + 1], text: "milestone " + n + " [shadow:cut:unverified] " + "notes ".repeat(400),
@@ -1444,7 +1930,7 @@ test("hybrid: summary-only decision and completed-pool prune preserve other rent
   const req = x.notice({ contextWindow: 3000 });
   const c = x.controller(), p = c.policy;
   assert.equal(c.grant.decision.foldOnlyAuthorized, true);
-  assert.match(req.messages.at(-1).content[0].text, /Merge redundant summaries/);
+  assert.match(req.messages.at(-1).content[0].text, /Merge adjacent summaries within a listed xA\.\.xB range/);
   assert.equal(c.grant.spans.size, 2);
   x.round("completed", "done evidence");
   x.end();
@@ -1540,4 +2026,175 @@ for (const via of ["config", "env"]) test(`pure via ${via}: no captures or maint
   assert.equal(schedule.mock.callCount() + capture.mock.callCount() + maintenance.mock.callCount(), 0);
   assert.equal(session.snapshotEvents().some(e => e.data.source?.kind === "spine-checkpoint"), false);
   if (engine.answeredRoute != null) await (await persist(x)).reopen();
+});
+
+test("quality: stats --review counts each retained batch once without exposing its contents", async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const { CUTS_NAME, flushDrainStats } = await import("../shadow.js");
+  const x = await setup(t);
+  const dir = join(x.root, "isolated-review");
+  const stats = (...args) => execFileSync(process.execPath, ["bin/dsh-live-compact.js", "stats", ...args], {
+    encoding: "utf8", env: { ...process.env, SPINE_SHADOW_DIR: dir },
+  });
+  const review = () => JSON.parse(stats("--review", "--json"));
+  assert.equal(review()["turn-end"].batches, 0);
+  assert.equal(fs.existsSync(dir), false);
+  fs.mkdirSync(dir);
+  const file = join(dir, CUTS_NAME);
+  const sid = "private-session";
+  const cut = (saved, afterPrefix) => ({ kind: "cut", saved, afterPrefix });
+  // 180 - 80 = 100 rewritten, smaller than the 120 saved by the batch.
+  flushDrainStats(dir, [cut(40, 180), cut(80, 105)], { sid, trigger: "turn-end", drain: true });
+  flushDrainStats(dir, [cut(20, 400)], { sid, trigger: "turn-end" });
+  flushDrainStats(dir, [cut(50, 50)], { sid, trigger: "mid-turn", stepEndSeq: 50 });
+  flushDrainStats(dir, [cut(60, 0)], { sid });
+  const original = fs.readFileSync(file, "utf8");
+  const regular = stats("--json");
+  const report = review();
+  assert.deepEqual(report["turn-end"], { batches: 2, cuts: 3, savedTokens: 140, rewriteTokens: 500, rewriteHeavy: 1 });
+  assert.deepEqual(report["mid-turn"], { batches: 1, cuts: 1, savedTokens: 50, rewriteTokens: 50, rewriteHeavy: 0 });
+  assert.equal(report.unknown.savedTokens, 60);
+  assert.equal(report.skippedRows, 0);
+  assert.ok(!JSON.stringify(report).includes(sid));
+  const plain = stats("--review");
+  assert.match(plain, /turn-end.*batches=2.*rewriteHeavy=1/);
+  assert.ok(!plain.includes(sid) && !plain.includes("$"));
+  assert.equal(stats("--json"), regular);
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+  const [head, tail] = original.split("\n");
+  const record = (change) => JSON.stringify({ ...JSON.parse(tail), ...change });
+  // Rotation can leave a partial first batch. Broken or mismatched runs are not merged.
+  fs.writeFileSync(file, [tail, head, record({ sid: "other" }), head, record({ pass: 2 }),
+    head, record({ rewriteCharged: 3 }), "not JSON", record({ pass: 0, saved: -1 }), original].join("\n"));
+  const recovered = review();
+  assert.deepEqual(recovered["turn-end"], report["turn-end"]);
+  assert.equal(recovered.skippedRows, 9);
+  fs.writeFileSync(file, head + "\n" + tail.slice(0, 32));
+  assert.equal(review()["turn-end"].batches, 0, "do not count a torn multi-pass batch");
+  fs.writeFileSync(file, head + "\n" + "x".repeat(1024 * 1024) + "\n" + original);
+  assert.deepEqual(review(), report, "only the bounded suffix is reviewed");
+});
+
+test("hybrid: preflight the entire fold before evicting a dead session (#114 BUG-14)", async (t) => {
+  const { archive, loadArchive } = await import("../penro-vault.js");
+  const x = await setup(t);
+  const cap = process.env.SPINE_SHADOW_MAX_BYTES;
+  t.after(() => {
+    if (cap === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = cap;
+  });
+  process.env.SPINE_SHADOW_MAX_BYTES = "78000";
+  const old = { id: "dead" };
+  const original = "OLD_BATCH_MARKER" + "a".repeat(76000);
+  archive({ stateFor() {}, shadowProtection() { return {}; } }, { session: old }, "ingress:old", original);
+  fs.unlinkSync(join(sessionDir(shadowDirectory(), old.id), "owner"));
+  x.begin();
+  for (const id of ["first", "second"]) x.round(id, "data ".repeat(4000));
+  x.end();
+  x.begin("next");
+  x.notice({ contextWindow: 3000 });
+  const ids = [...x.controller().grant.spans.keys()];
+  assert.equal(ids.length, 2);
+  const outer = outerCall(x);
+  await assert.rejects(x.context({ action: "fold", changes: ids.map((start_id) => ({
+    start_id, text: "done",
+  })) }, outer.exec), /unavailable session archive/);
+  assert.equal(x.session.snapshotEvents().filter(e => e.type === "compaction/prune").length, 0);
+  assert.equal(loadArchive(old, "ingress:old").text, original);
+  outer.finish();
+});
+
+test("Shadow batch reserves all later UTF-8 bytes before the first eviction (#114 BUG-14)", async (t) => {
+  const { archive, archiveBatch, loadArchive } = await import("../penro-vault.js");
+  const x = await setup(t);
+  const cap = process.env.SPINE_SHADOW_MAX_BYTES;
+  t.after(() => {
+    if (cap === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = cap;
+  });
+  process.env.SPINE_SHADOW_MAX_BYTES = "78000";
+  const engine = { stateFor() {}, shadowProtection() { return {}; } };
+  const old = { id: "retired" };
+  archive(engine, { session: old }, "ingress:old", "old".repeat(18000));
+  fs.unlinkSync(join(sessionDir(shadowDirectory(), old.id), "owner"));
+  archive(engine, x.agent, "ingress:live", "x".repeat(20000));
+  // Each pair fits after eviction. Together they fit the cap only without the live pair.
+  const items = ["a", "b"].map(id => ({ target: "ingress:" + id, text: "汉".repeat(9500), extra: { title: "字".repeat(300) } }));
+  assert.throws(() => archiveBatch(engine, x.agent, items), /shadow backup is full/);
+  assert.equal(loadArchive(old, "ingress:old").text, "old".repeat(18000));
+  assert.equal(loadArchive(x.session, "ingress:live").text, "x".repeat(20000));
+});
+
+test("Shadow batch rolls back the first pair on a later write failure", async (t) => {
+  const { archiveBatch, loadArchive } = await import("../penro-vault.js");
+  const x = await setup(t);
+  const items = ["a", "b"].map(id => ({ target: "ingress:" + id, text: "body " + id }));
+  let writes = 0;
+  const engine = { stateFor() {}, shadowProtection() {
+    return { get rotationIO() {
+      if (++writes === 3) {
+        assert.equal(loadArchive(x.session, items[0].target).text, items[0].text);
+        throw Error("third write refused");
+      }
+      return {};
+    } };
+  } };
+  assert.throws(() => archiveBatch(engine, x.agent, items), /third write refused/);
+  assert.equal(writes, 3);
+  assert.equal(archiveBatch(x.engine, x.agent, items).length, 2);
+});
+
+test("Shadow batch rejects duplicate names, malformed text and rolls back failed verification", async (t) => {
+  const { archiveBatch, loadArchive } = await import("../penro-vault.js");
+  const x = await setup(t);
+  const items = ["a", "b"].map(id => ({ target: "ingress:" + id, text: "证据 " + id }));
+  const save = (entries, verify) => archiveBatch(x.engine, x.agent, entries, verify);
+  assert.throws(() => save([items[0], items[0]]), /unavailable/);
+  assert.throws(() => save([items[0], { ...items[1], text: "\ud800" }]), /unavailable/);
+  assert.throws(() => save(items, () => {
+    for (const { target, text } of items) assert.equal(loadArchive(x.session, target).text, text);
+    throw Error("injected failure");
+  }), /injected failure/);
+  assert.equal(save(items).length, 2, "both files of each pair must be writable again");
+});
+
+test("hybrid: suppress impossible ranges, coalesce small neighbors, keep standalone summaries separate (#135)", async (t) => {
+  const x = await setup(t);
+  x.begin();
+  x.notice();
+  const decide = t.mock.method(x.controller().policy, "decide", (groups) => {
+    const work = groups.filter(g => g.kind === "work");
+    const summaries = groups.filter(g => g.kind === "summary");
+    // Reproduce the tiny metered entries from #135 while pricing the checkpoint with the real host.
+    for (const group of work) if (group.messages[1].toolCallId === "tiny") group.tokens = 20;
+    summaries[0].tokens = 216;
+    const authorizedWorkIds = work.map(g => g.id), authorizedSummaryIds = summaries.map(g => g.id);
+    return { shouldNotify: true, foldOnlyAuthorized: !work.length, removableTokens: 3000,
+      authorizedIds: [...authorizedWorkIds, ...authorizedSummaryIds], authorizedWorkIds, authorizedSummaryIds };
+  });
+  const summary = (text) => x.append("user/message", createUserMessage({
+    source: { kind: "spine-checkpoint" }, content: [block("warning"), block(text)],
+  }), { surfaceOp: "append" });
+  summary("brief ".repeat(100));
+  x.end();
+  x.begin();
+  assert.equal(x.notice().messages.length, 0);
+  assert.equal(x.controller().grant, null);
+  for (let i = 0; i < 2; i++) {
+    summary("details ".repeat(1500));
+    x.end();
+    x.begin();
+  }
+  const notice = x.notice().messages.at(-1).content[0].text;
+  assert.match(notice, /Condense verbose listed summary entries .* individually/);
+  assert.doesNotMatch(notice, /Merge adjacent|brief/);
+  assert.equal(x.controller().grant.spans.size, 2);
+  x.round("tiny", "ok");
+  x.end();
+  x.begin();
+  for (let i = 0; i < 16; i++) x.round("small" + i, "small ".repeat(100));
+  const joined = x.notice().messages.at(-1).content[0].text;
+  assert.match(joined, /r\d+\.\.r\d+/);
+  assert.equal(x.controller().grant.spans.size, 18);
+  decide.mock.restore();
 });

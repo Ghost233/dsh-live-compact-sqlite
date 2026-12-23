@@ -100,7 +100,12 @@ test("an incomplete capacity scan after selection preserves the real surface and
   const old = `${h.root}/cut-9-11111111.txt`;
   fs.writeFileSync(old, "x".repeat(900));
   const canonicalOld = fs.realpathSync.native(old);
-  process.env.SPINE_SHADOW_MAX_BYTES = "1000";
+  // Reach the injected scan failure without tripping the oversize guard first.
+  const save = engine.saveShadowBodyAsync.bind(engine);
+  t.mock.method(engine, "saveShadowBodyAsync", (body, ...rest) => {
+    process.env.SPINE_SHADOW_MAX_BYTES = String(Buffer.byteLength(body));
+    return save(body, ...rest);
+  }, { times: 1 });
   const before = eventHash(f);
   const original = fs.statSync;
   const mock = t.mock.method(fs, "statSync", (path, ...args) => {
