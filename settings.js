@@ -7,6 +7,7 @@ export const DEFAULTS = Object.freeze({
   keepRoundTokens: 32000, // 云端收尾停止线
   pointerTokens: 0, // 0 = 跟随 chunkMax
   chunkMin: 1000, // 不够这一刀就不切
+  turnEndMinGain: 0, // 云端轮末批次的最低预计净减量；0 沿用原策略
   chunkMax: 32000, // 一刀上限，等于卡片轨道
   bigGate: 650000, // 绝对停切线
   cooldownMs: 0, // 0 = 只用 seq 一次性跳过
@@ -19,6 +20,7 @@ export const ENV = Object.freeze({
   keepRoundTokens: "SPINE_KEEP_ROUND_TOKENS",
   pointerTokens: "SPINE_POINTER_TOKENS",
   chunkMin: "SPINE_CHUNK_MIN",
+  turnEndMinGain: "SPINE_TURN_END_MIN_GAIN",
   chunkMax: "SPINE_CHUNK_MAX",
   cooldownMs: "SPINE_COOLDOWN_MS",
 });
@@ -110,6 +112,7 @@ export function readSettings(config = {}, env = process.env) {
     const envName = ENV[key];
     const numeric = (value) => {
       const number = finite(value);
+      if (key === "turnEndMinGain" && (!Number.isSafeInteger(number) || number < 0)) return undefined;
       return key === "keepRounds" && (!Number.isInteger(number) || number < 1) ? undefined : number;
     };
     next[key] =
@@ -164,6 +167,9 @@ export function configSchema(z, stockSchema) {
       .volatile(),
     chunkMin: count(0)
       .description("一刀的最小量，不够就不切，避免每轮一张碎卡片。")
+      .volatile(),
+    turnEndMinGain: count(0)
+      .description("云端轮末有余量时，推迟预计净减低于此值且重写量更大的批次。0 关闭。")
       .volatile(),
     chunkMax: count(1)
       .description("一刀的最大量，和卡片轨道同为 32000。")

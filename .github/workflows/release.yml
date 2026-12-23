@@ -73,7 +73,7 @@ jobs:
           {
             echo "## Live Compact SQLite $TAG（个人分支）"
             echo ""
-            echo "基于上游 [Tranquillitatis-Lab/dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) 1.2.2，感谢 MerkyorLynn 及上游贡献者。"
+            echo "基于上游 [Tranquillitatis-Lab/dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) 1.2.3，感谢 MerkyorLynn 及上游贡献者。"
             echo ""
             echo "这是针对我个人项目「同一 Host 多个超长会话、历史 pin 日志小文件反复全扫导致 Host 卡顿」的存储优化分支：工具原文、元数据、保护记录和补录游标存入 SQLite，压缩策略与交互保持上游原样。这是个人使用场景的个案优化，不能代表上游在一般场景存在问题。"
             echo ""

@@ -476,7 +476,7 @@ test("#49 disposed CLI maintenance still finishes an already-started local cut",
 
 test("#29 defaults preserve the 1000 chunk minimum, 32000 rail, and 48000 cloud urgent line", () => {
   assert.deepEqual(DEFAULTS, { minTokens: 20000, keepRounds: 3, keepRoundTokens: 32000, pointerTokens: 0,
-    chunkMin: 1000, chunkMax: 32000, bigGate: 650000, cooldownMs: 0 });
+    chunkMin: 1000, turnEndMinGain: 0, chunkMax: 32000, bigGate: 650000, cooldownMs: 0 });
   const items = (tokens) => [{ type: "user", tokens: 80 }, { type: "tool", tokens }];
   assert.equal(selectCutIndexes(items(999), { engine: "local" }), null);
   assert.ok(selectCutIndexes(items(1000), { engine: "local" }));

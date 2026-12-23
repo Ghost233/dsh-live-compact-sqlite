@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
         keys: [
           "firstStepPrefix",
           "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism",
-          "chunkMin", "chunkMax", "keepRoundTokens", "bigGate", "cooldownMs",
+          "chunkMin", "chunkMax", "turnEndMinGain", "keepRoundTokens", "bigGate", "cooldownMs",
           "thresholdRatio", "headroomTokens", "retainTokens", "compactionRetries",
         ],
       },
@@ -74,6 +74,7 @@ window.__ModuleLoader__.load({
       keepRounds: ["保留原文轮数", "至少 1 轮，默认 3"],
       chunkMin: ["一刀最小 token", "默认 1000"],
       chunkMax: ["一刀最大 token", "默认 32000"],
+      turnEndMinGain: ["轮末批次净减下限", "单位为 token，默认 0 关闭；仅在云端有余量且预计重写量大于净减量时推迟"],
       keepRoundTokens: ["收尾停止线", "默认 32000"],
       bigGate: ["绝对停切线", "默认 650000"],
       cooldownMs: ["官方压缩后冷却 ms", "0 = 只跳过一次"],

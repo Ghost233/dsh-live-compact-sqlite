@@ -1615,8 +1615,11 @@ export function buildCard(
     .map((source, id) => ({ ...source, id, role: sourceRole(source.role), text: String(source.text || "") }));
   const live = String(liveText || "").replace(/\r\n/g, "\n");
   const liveLines = new Set(live.split("\n").map((line) => line.trim()).filter(Boolean));
-  // 完整原文仍在未切区时不再切它；局部子串不能替硬事实过关。
+  // liveText has no role information. An echo in tool output or assistant
+  // prose must not stand in for an explicit user instruction.
+  const explicitUser = (source) => source.role === "user" && source.source?.kind === "user";
   const sources = originals.filter((source) => !source.pluginNotice && (
+    explicitUser(source) ||
     !source.text.trim() || !`\n${live.trim()}\n`.includes(`\n${source.text.replace(/\r\n/g, "\n").trim()}\n`)
   ));
   const sourceById = new Map(sources.map((source) => [source.id, source]));
@@ -1707,7 +1710,14 @@ export function buildCard(
       }
     });
   }
-  const cleanKept = coverage.keptLines.map((item) => ({
+  // Collapse only adjacent identical user highlights after per-source coverage.
+  // The sequenced, verbatim user messages below still retain every occurrence.
+  const cleanKept = coverage.keptLines.filter((item, i, all) => {
+    const prev = all[i - 1];
+    if (!prev || prev.text !== item.text || prev.sourceId + 1 !== item.sourceId) return true;
+    const a = sourceById.get(prev.sourceId), b = sourceById.get(item.sourceId);
+    return !explicitUser(a) || !explicitUser(b) || a.text !== b.text;
+  }).map((item) => ({
     role: sourceById.get(item.sourceId).role,
     line: item.text,
   }));

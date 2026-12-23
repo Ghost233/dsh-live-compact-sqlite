@@ -2,8 +2,8 @@
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 import { recordHybridStats, shadowDirectory } from "./shadow.js";
 import { randomUUID } from "node:crypto";
-import fs from "node:fs";
-import { archive, loadArchive, readArchive } from "./penro-vault.js";
+import { archiveBatch, loadArchive, readArchive } from "./penro-vault.js";
+import { inheritedSource } from "./penro-inheritance.js";
 import { validArchiveId } from "./penro-ids.js";
 import { fidelityContract } from "./penro-presets.js";
 import { isCheckpointKind } from "./plan.js";
@@ -18,6 +18,13 @@ import {
 } from "./penro-policy.js";
 
 export const MAX_FOLD_CHANGES = 8;
+
+const minimumSaving = (tokens) => Math.max(256, Math.ceil(tokens * 0.01));
+
+function foldCheckpoint(pairing, compactionId, text, directory) {
+  const summary = [{ type: "text", text: text + "\n[shadow:fold:" + compactionId + "]\n" + directory }];
+  return pairing.checkpoint(summary, { kind: "spine-fold", compactionId, foldId: compactionId });
+}
 
 const cue = (s) => s.replace(/\s+/g, " ").replace(/[<>]/g, "").trim().slice(0, 95);
 const checkpoint = (m) => isCheckpointKind(m?.source?.kind);
@@ -177,6 +184,24 @@ function soloCall(controller, groups, exec) {
   }
   if (controller.sealed(exec)) throw Error("Fold must be called alone");
   return { outerId, seq: active.start, nested };
+}
+
+// Inherited nodes are evidence of visible text, not permission to open
+// another session directory. Never substitute a preview for missing raw data.
+function inheritedCopy(session, target) {
+  if (!session.inheritedEventCount) return;
+  const [kind, id] = target.split(":");
+  for (const seq of session.surface.nodes) {
+    if (seq >= session.inheritedEventCount) continue;
+    const e = session.eventAt(seq);
+    const source = e.data.source;
+    if (e.type === "user/message" &&
+        ((kind === "fold" && source?.kind === "spine-fold" && source.foldId === id) ||
+         (kind === "cut" && source?.kind === "spine-checkpoint" && source.compactionId === id)))
+      return "summary";
+    if (e.type === "tool/result" && kind === "ingress" && e.data.message.toolCallId === id &&
+        content(session.deriveEventMessage(e)).includes(`[shadow:ingress:${id}]`)) return "preview";
+  }
 }
 
 export class PenroSessionController {
@@ -352,7 +377,10 @@ export class PenroSessionController {
     if (!groups.some((g) => g.complete && (g.kind === "work" || g.kind === "summary"))) return;
     const user = groups.findLast((g) => g.kind === "user")?.start;
     const measured = this.engine.ctx.tokenMeter.measure(session).totalTokens;
-    const decision = this.policy.decide(groups, this.latest || measured);
+    // Appends can raise pressure without changing contentGeneration. The meter
+    // already includes the anchor; do not add it twice or feed it back as usage.
+    const pressure = Math.max(this.latest, measured);
+    const decision = this.policy.decide(groups, pressure);
     const last = groups.at(-1);
     const followsRetryStep = prior && last?.complete && last.start === prior.retryStep &&
       prior.user === user && prior.session.deref() === session &&
@@ -377,49 +405,71 @@ export class PenroSessionController {
       }
       const prev = ranges.at(-1);
       if (prev && previous === prev.last && g.kind === prev.last.kind) {
+        prev.groups.push(g);
         prev.last = g;
         prev.tokens += g.tokens;
-      } else ranges.push({ first: g, last: g, tokens: g.tokens });
+      } else ranges.push({ first: g, last: g, tokens: g.tokens, groups: [g] });
       previous = g;
     }
-    const headroom = Math.max(0, Math.round((this.policy.cfg.usableWindow - (this.latest || measured)) / 1000));
-    const shown = ranges.slice(0, MAX_FOLD_CHANGES);
-    const shownTokens = shown.reduce((sum, range) => sum + range.tokens, 0);
+    // Price the same envelope used by commit, after joining adjacent small groups.
+    const id = "00000000-0000-0000-0000-000000000000";
+    const directory = `<penro_directory>\n- a [1 tok] → fold:${id}#L1-L1\n</penro_directory>`;
+    const minCheckpointTokens = this.engine.ctx.tokenMeter.estimateMessage(foldCheckpoint(this.pairing, id, "a", directory));
+    const foldable = ranges.filter(({ tokens }) => tokens - minCheckpointTokens >= minimumSaving(tokens));
+    if (!foldable.length) return;
+    const spans = new Map();
+    for (const range of foldable)
+      for (const g of range.groups) spans.set(g.id, g.seqs.join(","));
+    const headroom = Math.max(0, Math.round((this.policy.cfg.usableWindow - pressure) / 1000));
     const removable = retry ? prior.decision.removableTokens : decision.removableTokens;
-    const target = Math.max(1, Math.round(Math.min(removable, shownTokens) / 1000));
-    const guidance = [
-      decision.urgent && "Low headroom (~" + headroom + "K before limit). Fold now.",
-      decision.foldOnlyAuthorized && "Merge redundant summaries (x*) into one current-state summary.",
-      !decision.urgent && !decision.foldOnlyAuthorized &&
-        "Aim to save ~" + target + "K net; skip if finishing soon or too little is obsolete.",
-      "Protected tail: " + (decision.protectedTailStartId ?? "latest request and recent tools") + ".",
-      `Submit 1–${MAX_FOLD_CHANGES} changes in one call.`,
-      ptcOnly(this.engine, agent)
-        ? "Call run_code alone with only await tools.live_compact_context({action:'fold',changes:[{start_id,end_id,text}]}). Use tools.live_compact_context({action:'find',queries:[...]}) to inspect groups."
-        : "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
-      "r=work; x=summary. Select one contiguous block per kind in listed order, not numeric ID order. Keep separate ranges separate.",
-      this.tier.fidelityContract ? fidelityContract : "Preserve constraints, decisions, evidence, failures and next actions.",
-    ].filter(Boolean).join("\n");
-    const render = (map) => "<live_compact_notice>Completed ranges: " + map + ".\n" + guidance + "</live_compact_notice>";
-    const entries = [];
-    for (const { first, last, tokens } of shown) {
-      const ids = first === last ? first.id : first.id + ".." + last.id;
-      const title = rangeTitle(first);
-      const entry = ids + " (" + tokens + " tokens, " + first.kind + (title ? ": " + title : "") + ")";
-      if (entries.length && this.estimate(render([...entries, entry].join(", "))) > 800) break;
-      entries.push(entry);
+    const render = (shown) => {
+      const shownTokens = shown.reduce((sum, range) => sum + range.tokens, 0);
+      const target = Math.max(1, Math.round(Math.min(removable, shownTokens) / 1000));
+      const guidance = [
+        decision.urgent && "Low headroom (~" + headroom + "K before limit). Fold now.",
+        decision.foldOnlyAuthorized && (shown.some(({ first, last }) => first.kind === "summary" && first !== last)
+          ? "Merge adjacent summaries within a listed xA..xB range into one current-state summary."
+          : "Condense verbose listed summary entries (x*) individually; do not merge separate entries across user turns."),
+        !decision.urgent && !decision.foldOnlyAuthorized &&
+          "Aim to save ~" + target + "K net; skip if finishing soon or too little is obsolete.",
+        "Protected tail: " + (decision.protectedTailStartId ?? "latest request and recent tools") + ".",
+        `Submit 1–${MAX_FOLD_CHANGES} changes in one call.`,
+        ptcOnly(this.engine, agent)
+          ? "Call run_code alone with only await tools.live_compact_context({action:'fold',changes:[{start_id,end_id,text}]}). Use tools.live_compact_context({action:'find',queries:[...]}) to inspect groups."
+          : "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
+        "r=work; x=summary. Each listed entry (id or a..b) is a separate surface block. Never span start_id..end_id across entries or user/protected turns. Select multiple entries in listed order without skipping an intervening listed entry of the same kind.",
+        this.tier.fidelityContract ? fidelityContract : "Preserve constraints, decisions, evidence, failures and next actions.",
+      ].filter(Boolean).join("\n");
+      const entries = shown.map(({ first, last, tokens }) => {
+        const ids = first === last ? first.id : first.id + ".." + last.id;
+        const title = rangeTitle(first);
+        return ids + " (" + tokens + " tokens, " + first.kind + (title ? ": " + title : "") + ")";
+      });
+      return "<live_compact_notice>Completed ranges: " + entries.join(", ") + ".\n" + guidance + "</live_compact_notice>";
+    };
+    const shown = foldable.slice(0, MAX_FOLD_CHANGES);
+    let notice = render(shown);
+    while (shown.length > 1 && this.estimate(notice) > 800) {
+      shown.pop();
+      notice = render(shown);
     }
-    const notice = render(entries.join(", "));
+    // A filtered-out block must neither be deletable nor count as a skipped entry.
+    const inRange = (id) => spans.has(id);
     this.grant = {
-      decision,
+      decision: {
+        ...decision,
+        authorizedIds: decision.authorizedIds.filter(inRange),
+        authorizedWorkIds: decision.authorizedWorkIds.filter(inRange),
+        authorizedSummaryIds: decision.authorizedSummaryIds.filter(inRange),
+      },
       retry,
       provider: options.provider,
       window: this.contextWindow,
       user,
       notice,
-      allowed,
+      allowed: new Set(spans.keys()),
       session: new WeakRef(session),
-      spans: new Map(eligible.map((g) => [g.id, g.seqs.join(",")])),
+      spans,
     };
     return notice;
   }
@@ -428,8 +478,22 @@ export class PenroSessionController {
     exec.signal?.throwIfAborted();
     if (this.sealed(exec)) throw Error("Fold must be called alone");
     if (args.action === "read") {
-      const page = readArchive(session, args, this.estimate);
-      const base = args.target.split("#")[0];
+      const base = typeof args.target === "string" ? args.target.split("#")[0] : "";
+      if (base === "fold:index") return readArchive(session, args, this.estimate);
+      let origin, page;
+      try {
+        if (session.inheritedEventCount > 0)
+          origin = await inheritedSource(this.engine, session, args.target, exec.signal);
+        page = readArchive(session, args, this.estimate, origin);
+      } catch (error) {
+        exec.signal?.throwIfAborted();
+        if (error.code === "ENOENT") {
+          const copy = inheritedCopy(session, base);
+          if (copy) throw Error(`Inherited archive unavailable: inherited ${copy} only in this session`);
+        }
+        if (!origin) throw error;
+        throw Error("Inherited archive unavailable: missing or unverifiable original, or invalid read range");
+      }
       const ingressKey = base.startsWith("ingress:") ? base : "ingress:" + base;
       if (base.startsWith("ingress:") || this.pending.has(ingressKey)) this.recordReread(ingressKey);
       else this.recordArchiveMiss();
@@ -484,7 +548,8 @@ export class PenroSessionController {
 
 function directory(session, groups, target, estimate) {
   const spans = [],
-    inherited = new Set(),
+    references = new Set(),
+    detached = new Set(),
     lines = [];
   let first = 1,
     size = 0,
@@ -507,17 +572,36 @@ function directory(session, groups, target, estimate) {
     size = 0;
   }
   const messages = groups.flatMap((g) => g.messages);
-  for (const m of messages) {
-    if (checkpoint(m)) {
+  const seqs = groups.flatMap((g) => g.seqs);
+  const prior = [];
+  for (const [index, m] of messages.entries()) {
+    const seeded = seqs[index] < session.inheritedEventCount;
+    const inherited = seeded ? detached : references;
+    const summary = checkpoint(m);
+    const fromLine = lines.length + 2; // Skip the role label.
+    if (seeded && summary && m.source.foldId) {
+      // Child commits never open a parent archive. Only a verified read can follow this edge.
+      references.add(`- Inherited stage (source required) → fold:${m.source.foldId}:catalog`);
+    } else if (summary && !seeded) {
       const source = m.source;
       if (source.foldId) {
         const old = loadArchive(session, "fold:" + source.foldId);
-        inherited.add("- Earlier stage → fold:" + source.foldId);
-        for (const entry of old.record.catalog.split("\n")) inherited.add(entry);
+        // One edge per direct child. Keep one leaf example for quick recall,
+        // but never promote an entire earlier directory into its parent.
+        const title = rangeTitle({ messages: [m] }).replaceAll("→", " ").toWellFormed();
+        inherited.add(`- Earlier stage: ${title} → fold:${source.foldId}:catalog`);
+        if (Array.isArray(old.record.messages) && !old.record.messages.some((message) => message.source?.kind === "spine-fold")) {
+          const example = old.record.catalog.split("\n").find((line) =>
+            line.startsWith("- [shadow:") || line.includes(" tok] → fold:"));
+          if (example) inherited.add(example);
+        }
       } else if (source.backupName) inherited.add("- [shadow:cut:" + source.compactionId + "]");
     }
     const body = content(m);
-    for (const match of body.matchAll(/\[shadow:(ingress|cut):([^\]\s]+)\]/g))
+    // Embedded directories are navigation, not fresh ingress/cut evidence.
+    const marker = m.source?.kind === "spine-fold" ? body.lastIndexOf("\n<penro_directory>\n") : -1;
+    const direct = marker < 0 ? body : body.slice(0, marker);
+    for (const match of direct.matchAll(/\[shadow:(ingress|cut):([^\]\s]+)\]/g))
       if (validArchiveId(match[1], match[2])) inherited.add("- " + match[0]);
     const label = m.role + (m.toolCallId ? " " + m.toolCallId : "");
     for (const line of [label, ...body.split("\n")]) {
@@ -537,9 +621,14 @@ function directory(session, groups, target, estimate) {
         rest = rest.slice(length);
       } while (rest.length);
     }
+    if (summary || (seeded && m.role === "tool" && body.includes(`[shadow:ingress:${m.toolCallId}]`))) {
+      const kind = seeded ? `Inherited ${summary ? "summary" : "preview"} only` : "Prior summary (verify decisions)";
+      prior.push(`- ${kind} → ${target}#L${fromLine}-L${lines.length}`);
+    }
   }
   flush();
-  const entries = [...inherited, ...spans];
+  if (detached.size) prior.push(`- ${detached.size} source-session archive references omitted`);
+  const entries = [...prior, ...references, ...spans];
   const catalog = entries.join("\n");
   let inline = catalog;
   if (estimate(catalog) > 800) {
@@ -558,6 +647,14 @@ function directory(session, groups, target, estimate) {
   };
 }
 
+// Separate changes can each leave a completed list visible while their
+// union would expose a previous, still-open list.
+function revivesTodo(updates, nodes, used) {
+  const removed = (update) => used.has(groupId("work", nodes[update.index]));
+  if (!updates.length || !removed(updates[0])) return false;
+  return updates[0].open || updates.find((update) => !removed(update))?.open === true;
+}
+
 async function commit(controller, groups, changes, exec, outer) {
   const { engine, pairing, grant, estimate } = controller;
   const { agent } = exec,
@@ -567,7 +664,7 @@ async function commit(controller, groups, changes, exec, outer) {
     throw Error(`Expected 1–${MAX_FOLD_CHANGES} changes`);
   }
   const used = new Set();
-  const plans = changes.map(({ start_id, end_id, text }) => {
+  const plans = changes.map(({ start_id, end_id, text }, index) => {
     const targetEndId = end_id ?? start_id;
     const i = groups.findIndex((g) => g.id === start_id),
       j = groups.findIndex((g) => g.id === targetEndId);
@@ -579,6 +676,8 @@ async function commit(controller, groups, changes, exec, outer) {
     for (const g of span) {
       if (used.has(g.id) || !g.complete || g.end >= outer.seq || grant.spans.get(g.id) !== g.seqs.join(",")) {
         grant.retryStep = outer.seq;
+        if (grant.spans.has(start_id) && grant.spans.has(targetEndId) && !grant.spans.has(g.id))
+          throw Error(`Protected or stale range: ${start_id}..${targetEndId} crosses unlisted ${g.kind} group ${g.id}; submit separate changes for separate listed entries`);
         throw Error("Protected or stale range");
       }
       used.add(g.id);
@@ -589,9 +688,14 @@ async function commit(controller, groups, changes, exec, outer) {
     const verify = (beforeWrite = false) => {
       const nodes = session.surface.nodes;
       const at = nodes.indexOf(start);
+      const updates = pairing.visibleTodoUpdates(session, nodes);
+      if (changes.length > 1 && index === changes.length - 1 && revivesTodo(updates, nodes, used)) {
+        if (beforeWrite) grant.retryStep = outer.seq;
+        throw Error("Combined fold would remove or revive an open todo list");
+      }
       if (
         at < 0 ||
-        pairing.protectedTodoIndex(pairing.visibleTodoUpdates(session, nodes), at, at + seqs.length - 1) >= 0 ||
+        pairing.protectedTodoIndex(updates, at, at + seqs.length - 1) >= 0 ||
         !seqs.every((seq, k) => nodes[at + k] === seq) ||
         !pairing.before(session, start) ||
         !pairing.after(session, end)
@@ -604,8 +708,7 @@ async function commit(controller, groups, changes, exec, outer) {
     const compactionId = randomUUID(),
       target = "fold:" + compactionId;
     const dir = directory(session, span, target, estimate);
-    const summary = [{ type: "text", text: text.trim() + "\n[shadow:" + target + "]\n" + dir.text }];
-    const message = pairing.checkpoint(summary, { kind: "spine-fold", compactionId, foldId: compactionId });
+    const message = foldCheckpoint(pairing, compactionId, text.trim(), dir.text);
     const tokens = (m) => engine.ctx.tokenMeter.estimateMessage(m);
     const summaryTokens = tokens(message);
     const removedTokens = dir.metadata.messages.reduce((n, m) => n + tokens(m), 0);
@@ -616,7 +719,7 @@ async function commit(controller, groups, changes, exec, outer) {
       !Number.isSafeInteger(summaryTokens) ||
       !Number.isSafeInteger(removedTokens) ||
       summaryTokens <= 0 ||
-      removedTokens - summaryTokens < Math.max(256, Math.ceil(removedTokens * 0.01))
+      removedTokens - summaryTokens < minimumSaving(removedTokens)
     ) {
       grant.retryStep = outer.seq;
       throw Error("Insufficient net saving");
@@ -643,26 +746,17 @@ async function commit(controller, groups, changes, exec, outer) {
     throw Error(boundaryError);
   }
   delete grant.retryStep;
-  const created = [];
   let beforeMeasured;
-  try {
-    for (const plan of plans) {
-      exec.signal?.throwIfAborted();
-      const saved = archive(engine, agent, plan.target, plan.dir.transcript, plan.dir.metadata);
-      if (plans.length > 1) created.push(saved);
-    }
+  exec.signal?.throwIfAborted();
+  const items = plans.map(({ target, dir }) => ({ target, text: dir.transcript, extra: dir.metadata }));
+  archiveBatch(engine, agent, items, () => {
     exec.signal?.throwIfAborted();
     if (engine.standDown() || engine.disposed || grant !== controller.grant) throw Error("Inactive engine");
     const currentOuter = soloCall(controller, groupsOf(engine, session, pairing), exec);
     if (currentOuter.seq !== outer.seq) throw Error("Fold must be called alone");
     for (const plan of plans) plan.verify();
     beforeMeasured = engine.ctx.tokenMeter.measure(session).totalTokens;
-  } catch (error) {
-    for (const { file, meta } of created) for (const path of [file, meta]) {
-      try { fs.unlinkSync(path); } catch {}
-    }
-    throw error;
-  }
+  });
   const callOutputTokens = controller.lastOutputTokens;
   controller.lastOutputTokens = undefined;
   if (callOutputTokens > 0) {
