@@ -1,6 +1,6 @@
 import { createRequire } from "node:module";
-import { contextProperty, entryOf, rootContext, STOCK_ENGINE as STOCK } from "./adapter.js";
-import { configSnapshot, engineConfig } from "./settings.js";
+import { contextProperty, entryOf, loadBase, rootContext, STOCK_ENGINE as STOCK } from "./adapter.js";
+import { configSnapshot, engineConfig, normalizeRetryConfig, stockRetryKeys } from "./settings.js";
 
 const OURS = "dsh-live-compact";
 const PRESET_IDS = new Set(["standard", "ptc", "minimal", "cordis", "preset-standard", "preset-ptc", "preset-minimal", "preset-cordis"]);
@@ -8,7 +8,9 @@ const COMPETING_COMPRESSORS = new Set(["bili-native", "billion-context", "dsh-co
 const COMPETING_FIBER_STATES = new Set([1, 2]); // Cordis 4.1: LOADING=1, ACTIVE=2.
 const standDownNotices = new WeakMap();
 export const GATE_SERVICE = "liveCompactPresetGate";
-export const PRESET_ENGINE_CONFIG = Object.freeze(engineConfig());
+let stockSchema;
+try { stockSchema = (await loadBase()).BasicCompactionEngine?.Config; } catch {}
+export const PRESET_ENGINE_CONFIG = Object.freeze(engineConfig({}, process.env, stockSchema));
 export const ENGINE_GENERATION_KEY = Symbol.for("dsh-live-compact.engine-generation");
 export const ENGINE_GENERATION = Symbol("dsh-live-compact.engine-generation");
 
@@ -148,7 +150,8 @@ function withEngineConfig(entry, rootConfig) {
   // 较高优先级显式选择 retention 模式时，移除继承的互斥字段。
   if (previous.retainRatio !== undefined && previous.retainTokens === undefined) delete merged.retainTokens;
   if (previous.retainTokens !== undefined && previous.retainRatio === undefined) delete merged.retainRatio;
-  return { ...merged, ...engineConfig(merged) };
+  const compatible = normalizeRetryConfig(merged, stockSchema);
+  return { ...compatible, ...engineConfig(compatible, process.env, stockSchema) };
 }
 
 function rewriteEntry(entry, loadable, rootConfig) {
@@ -446,7 +449,8 @@ export function installPresetGate(ctx, config = {}, { legacy = false, deferCommi
       const engine = engineEntry(rewritten);
       if (engine) {
         const config = engine.config || {};
-        ctx.logger?.info?.(`spine: 预设 ${id} 已换包 ${engine.name} thresholdRatio=${config.thresholdRatio} headroomTokens=${config.headroomTokens} retainTokens=${config.retainTokens} compactionRetries=${config.compactionRetries}`);
+        const retries = stockRetryKeys(stockSchema).map((key) => `${key}=${config[key]}`).join(" ");
+        ctx.logger?.info?.(`spine: 预设 ${id} 已换包 ${engine.name} thresholdRatio=${config.thresholdRatio} headroomTokens=${config.headroomTokens} retainTokens=${config.retainTokens} ${retries}`);
       } else if (!loadable) {
         ctx.logger?.warn?.(`spine: 本会话未接管预设 ${id}，仍用原版压缩。`);
       }

@@ -857,10 +857,12 @@ test("hybrid: all ranges advertised by a long notice fit one fold (#110)", async
   x.begin("next phase");
   const req = x.notice({ contextWindow: 12000 });
   const text = req.messages.at(-1).content[0].text;
-  const eligible = [...x.controller().grant.spans.keys()];
+  const { matches } = await x.context({ action: "find", queries: ["INFO healthy response"] });
+  const eligible = matches.map((m) => m.id);
   assert.ok(eligible.length > 8, "fixture must exercise more than eight disjoint ranges");
   const ids = [...text.split("\n")[0].matchAll(/(r\d+) \(\d+ tokens/g)].map((m) => m[1]);
   assert.deepEqual(ids, eligible.slice(0, 8));
+  assert.deepEqual([...x.controller().grant.spans.keys()], ids);
   assert.match(text, /1–8 changes/);
   assert.equal(x.tool().parameters.properties.changes.maxItems, 8);
   const outer = outerCall(x);
@@ -871,6 +873,25 @@ test("hybrid: all ranges advertised by a long notice fit one fold (#110)", async
   const { folded } = await fold(ids);
   outer.finish();
   assert.equal(folded.length, 8);
+});
+
+for (const mode of ["hybrid", "pure"]) test(`${mode}: reject backwards and overlapping folds without changing the surface`, async (t) => {
+  const x = await setup(t, { ...(mode === "pure" && { localCut: false }) });
+  x.begin();
+  for (let i = 0; i < 9; i++) x.round("work" + i);
+  x.end();
+  x.begin("next phase");
+  x.notice({ contextWindow: 3000 });
+  const ids = [...x.controller().grant.spans.keys()];
+  assert.equal(ids.length, 9);
+  const change = (a, b, text) => ({ start_id: ids[a], end_id: ids[b], text });
+  const outer = outerCall(x);
+  const fold = (changes) => x.context({ action: "fold", changes }, outer.exec);
+  const pendingSeq = x.session.seq;
+  await assert.rejects(fold([change(4, 1, "backwards")]), /Invalid fold range or summary/);
+  await assert.rejects(fold([change(0, 5, "first"), change(5, 8, "overlap")]), /Protected or stale range/);
+  assert.equal(x.session.seq, pendingSeq);
+  outer.finish();
 });
 
 for (const mode of ["hybrid", "pure"]) test(`${mode}: branded transient notice, protected ranges and multi-level fold`, async (t) => {
@@ -893,8 +914,6 @@ for (const mode of ["hybrid", "pure"]) test(`${mode}: branded transient notice, 
   const outer = outerCall(x);
   const fold = (changes) => x.context({ action: "fold", changes }, outer.exec);
   const pendingSeq = x.session.seq;
-  await assert.rejects(fold([change(4, 1, "backwards")]));
-  await assert.rejects(fold([change(0, 5, "first"), change(5, 8, "overlap")]));
   await assert.rejects(fold([change(0, 2, "first"), change(4, 8, "gap")]), /non-contiguous fold boundary/);
   assert.equal(x.session.seq, pendingSeq);
   const c = x.controller();
@@ -977,9 +996,9 @@ test("hybrid: fold guidance explains independent work and summary order (#116)",
   assert.match(notice, /listed order without skipping/);
   assert.match(notice, /1–8 changes/);
   const outer = outerCall(x);
-  const go = (items) => x.context({ action: "fold", changes: items.map((id) => ({
+  const go = (items, exec) => x.context({ action: "fold", changes: items.map((id) => ({
     start_id: id, text: "Complete " + id,
-  })) }, outer.exec);
+  })) }, exec);
   const before = x.session.seq;
   const user = x.session.snapshotEvents().find((e) => e.type === "user/message" && e.data.content[0].text === "task 1");
   const crossed = "r" + String(user.seq).padStart(6, "0");
@@ -987,10 +1006,17 @@ test("hybrid: fold guidance explains independent work and summary order (#116)",
     start_id: ids[0], end_id: ids[1], text: "wrong",
   }] }, outer.exec), new RegExp(`Protected or stale range: ${ids[0]}\\.\\.${ids[1]} crosses unlisted user group ${crossed}; submit separate changes`));
   assert.equal(x.controller().grant.retryStep, outer.event.seq);
-  await assert.rejects(go([ids[2], ids[0]]), (e) => /non-contiguous fold boundary.*work/.test(e.message) && e.message.includes(ids[1]));
+  await assert.rejects(go([ids[2], ids[0]], outer.exec), (e) => /non-contiguous fold boundary.*work/.test(e.message) && e.message.includes(ids[1]));
   assert.equal(x.session.seq, before);
-  assert.equal((await go(ids.slice(0, 2))).folded.length, 2);
   outer.finish();
+  assert.equal(x.notice({ contextWindow: 3000 }).messages.length, 0);
+  x.end();
+  x.begin("continue");
+  x.controller().observe({ type: "turn/start" }, x.session);
+  x.notice({ contextWindow: 3000 });
+  const next = outerCall(x);
+  assert.equal((await go(ids.slice(0, 2), next.exec)).folded.length, 2);
+  next.finish();
 });
 
 test("hybrid: active service, stand-down, disabled settings and teardown", async (t) => {
@@ -1130,6 +1156,7 @@ test("hybrid: preflight refuses an oversized second archive before writing the f
   const files = () => fs.existsSync(dir) ? fs.readdirSync(dir) : [];
   const before = files();
   const unlink = t.mock.method(fs, "unlinkSync");
+  const grant = c.grant;
   await assert.rejects(x.context({ action: "fold", changes: ids.map((start_id) => ({
     start_id, text: "Completed " + start_id,
   })) }, outer.exec), /Unknown or unavailable session archive/);
@@ -1138,7 +1165,8 @@ test("hybrid: preflight refuses an oversized second archive before writing the f
   assert.deepEqual(files(), before);
   assert.deepEqual(x.session.surface.nodes, nodes);
   assert.equal(x.session.seq, seq);
-  assert.equal(c.grant.retryStep, undefined, "archive admission must consume any validation retry");
+  assert.equal(grant.retryStep, undefined, "archive admission must consume any validation retry");
+  assert.equal(c.grant, null);
   assert.equal(x.engine.stateFor(x.agent).stageFoldCount, foldCount);
   outer.finish();
 });
@@ -1164,8 +1192,10 @@ function ptcEvent(x, type, outerId, subCallId, name = "live_compact_context") {
 
 function guardReason(x, extra) {
   const exec = { agent: x.agent, name: "bash", arguments: {}, signal: x.signal, ...extra };
-  return typeof x.tools.guardReason === "function" ? x.tools.guardReason(exec)
-    : x.tools.checkGuards(exec)?.reason;
+  const denial = typeof x.tools.guardReason === "function" ? x.tools.guardReason(exec)
+    : x.tools.checkGuards(exec);
+  // 0.2.2 returns a reason string, 0.3+ wraps it in a denial object.
+  return typeof denial === "string" ? denial : denial?.reason;
 }
 
 for (const action of ["fold", "replace"]) {

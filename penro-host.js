@@ -138,7 +138,8 @@ function wrap(llm, engines, pairing) {
         if (!agent || !owns(engine, agent)) continue;
         try {
           const controller = sessionController(engine, agent, pairing);
-          if (!hybridSettings(engine.liveConfig).stageFold) {
+          if (engine.appendOnlyGuard(agent, options) || !hybridSettings(engine.liveConfig).stageFold) {
+            controller.invalidateGrant();
             controller.configure(agent, options);
             break;
           }
@@ -190,7 +191,7 @@ export function installHybrid(engine, pairing) {
   // replacements and the new root must join once it releases the name. Wait
   // until the registration transaction finishes before inspecting the hub.
   const registry = original(tools);
-  const lookup = registry.registered ?? registry.get;
+  const lookup = registry.getRegistration ?? registry.registered ?? registry.get;
   const occupied = () => !registries.has(registry) && lookup?.call(registry, "live_compact_context");
   if (occupied()) {
     let pending, remove;

@@ -12,7 +12,8 @@ async function ptc(t) {
   x.round("source", "important prior artifact\n".repeat(8000));
   x.end();
   x.begin();
-  const text = x.notice({ contextWindow: 12000 }).messages.at(-1).content[0].text;
+  const tools = typeof x.tools.setExecutor === "function" ? x.modelTools() : undefined;
+  const text = x.notice({ contextWindow: 12000, tools }).messages.at(-1).content[0].text;
   assert.ok(text.includes("Call run_code alone with only await tools.live_compact_context({action:'fold',changes:[{start_id,end_id,text}]}). Use tools.live_compact_context({action:'find',queries:[...]}) to inspect groups."));
   return x;
 }
@@ -27,10 +28,10 @@ async function runCode(x, code) {
     ...log, stream: [], message: createAssistantMessage({ source: agent.options, content: [call] }),
   }, { surfaceOp: "append" });
   let result;
-  if (sessions.Session) {
+  if (sessions.Session && typeof tools.setExecutor !== "function") {
     const event = append("tool/call", { ...log, callId: call.id, name: call.name, arguments: call.arguments });
     result = await tools.execute({ name: call.name, callId: call.id, agent, arguments: args, signal });
-    // The 0.2 agent loop owns logging. In 0.3 execute({ log }) does it.
+    // On 0.2.0 the agent loop owns logging. Later batch executors take log.
     append("tool/result", {
       ...log, message: createToolResultMessage({ callId: call.id, content: result.content, isError: result.isError }),
     }, { surfaceOp: "append", sourceEventSeqs: [event.seq] });
