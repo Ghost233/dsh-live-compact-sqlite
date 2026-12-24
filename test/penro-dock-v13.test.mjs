@@ -313,9 +313,12 @@ test("popover shows all layers and performs preset, freeze and unfreeze actions"
     ["L3 Stage folds", "2", "16K"], ["Native compactions", "1", "—"],
   ]);
   assert.ok(textOf(panel).includes("12.5%"));
-  for (const preset of ["Latest", "Paper v1", "Experimental"]) assert.ok(button(panel, preset));
-  button(panel, "Paper v1").props.onClick();
-  button(panel, "Paper v1").props.onClick();
+  const details = all(panel, (n) => n.type === "details")[0];
+  assert.ok(!details.props.open);
+  for (const preset of ["Automatic", "Paper baseline", "Experimental"]) assert.ok(button(details, preset));
+  assert.equal(client.requests.length, 1, "opening the panel must not pin the policy");
+  button(details, "Paper baseline").props.onClick();
+  button(details, "Paper baseline").props.onClick();
   await client.flush();
   assert.equal(client.requests.length, 2, "a rapid duplicate click must not send two mutations");
   assert.deepEqual(JSON.parse(client.requests[1].options.body), { sessionId: "session-a", action: "preset", preset: "paper-v1" });
@@ -324,7 +327,7 @@ test("popover shows all layers and performs preset, freeze and unfreeze actions"
   assert.equal(button(client.tree(), "Freeze").props.disabled, true);
   client.respond(1, snapshot("session-a", { preset: "paper-v1" }));
   await client.flush();
-  assert.equal(button(client.tree(), "Paper v1").props["aria-pressed"], true);
+  assert.equal(button(client.tree(), "Paper baseline").props["aria-pressed"], true);
   await confirmFreeze(client);
   assert.equal(JSON.parse(client.requests[2].options.body).action, "freeze");
   client.respond(2, snapshot("session-a", { preset: "paper-v1", frozen: true }));
@@ -365,6 +368,24 @@ test("opening or dismissing the freeze prompt never sends a mutation", async () 
   client.unmount();
 });
 
+test("the dock can return a pinned policy to the configured default and tolerate older hosts", async () => {
+  const client = await readyClient();
+  const panel = await openPanel(client);
+  assert.doesNotMatch(textOf(panel), /Using defaults|This session|Use defaults/);
+  button(panel, "Paper baseline").props.onClick();
+  client.respond(1, snapshot("session-a", { preset: "paper-v1", presetOverride: true, defaultPreset: "experimental" }));
+  await client.flush();
+  assert.match(textOf(client.tree()), /Paper baseline · This session/);
+  button(client.tree(), "Use defaults · Experimental").props.onClick();
+  assert.deepEqual(JSON.parse(client.requests[2].options.body), { sessionId: "session-a", action: "preset", preset: "inherit" });
+  client.respond(2, snapshot("session-a", { preset: "experimental", presetOverride: false, defaultPreset: "experimental" }));
+  await client.flush();
+  assert.match(textOf(client.tree()), /Experimental · Using defaults/);
+  assert.equal(button(client.tree(), "Use defaults · Experimental"), undefined);
+  assert.equal(button(client.tree(), "Experimental").props["aria-pressed"], false);
+  client.unmount();
+});
+
 test("Chinese dock labels keep the reading inline and send the original preset identifiers", async () => {
   const client = await readyClient({ width: 350, language: "zh" });
   const trigger = all(client.tree(), (n) => n.props["aria-haspopup"] === "dialog")[0];
@@ -377,11 +398,11 @@ test("Chinese dock labels keep the reading inline and send the original preset i
   assert.ok(textOf(panel).includes("处理次数13"));
   assert.ok(textOf(panel).includes("本会话累计"));
   for (const key of ["上下文窗口", "峰值", "预计节省", "缓存读取 / 统计输入", "L1 入站归档", "L2 本地小切", "L3 阶段折叠",
-    "原生压缩", "会话预设", "复用间隔", "预计回读概率", "暂停压缩"]) assert.ok(textOf(panel).includes(key), key);
+    "原生压缩", "压缩策略", "自动调节", "高级设置", "复用间隔", "预计回读概率", "暂停压缩"]) assert.ok(textOf(panel).includes(key), key);
   assert.doesNotMatch(textOf(panel), /offload_q|Freeze|paper-v1|latest|experimental/);
   const bars = all(panel, (n) => n.props.className === "lc-track");
   assert.deepEqual(bars.map((n) => n.props.children[0].props.style.width), ["32.8125%"]);
-  button(panel, "论文版").props.onClick();
+  button(panel, "论文基准").props.onClick();
   await client.flush();
   assert.equal(JSON.parse(client.requests[1].options.body).preset, "paper-v1");
   client.respond(1, { error: "Forbidden" }, 403);

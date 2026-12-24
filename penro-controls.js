@@ -62,8 +62,10 @@ function saveControls(key, value) {
 
 export function changeControls(state, agent, action, value) {
   const next = { frozen: !!state.frozen, preset: state.preset };
-  if (action === "preset" && value) next.preset = resolvePreset(value);
-  else if (action === "freeze" || action === "unfreeze") next.frozen = action === "freeze";
+  if (action === "preset" && value) {
+    next.preset = value === "inherit" ? undefined : resolvePreset(value);
+    if (next.preset === state.preset) return;
+  } else if (action === "freeze" || action === "unfreeze") next.frozen = action === "freeze";
   else throw Error("Unsupported Live Compact action");
   saveControls(state.key, next);
   Object.assign(state, next);
@@ -90,13 +92,14 @@ export async function controlStatus(engine, agent, controller, { dock = false } 
   };
   const activeTokens = engine.ctx.tokenMeter.measure(agent.session).totalTokens;
   state.peakTokens = Math.max(state.peakTokens ?? 0, activeTokens);
+  const defaultPreset = hybridSettings(engine.liveConfig).penroPreset;
   return {
-    sessionId: state.key, preset: state.preset ?? hybridSettings(engine.liveConfig).penroPreset,
+    sessionId: state.key, preset: state.preset ?? defaultPreset,
     frozen: !!state.frozen, activeTokens, peakTokens: state.peakTokens,
     savedTokens: savedByLayer.offloads + savedByLayer.cuts + savedByLayer.folds,
     cacheHitRate: state.promptTokens ? state.cacheReads / state.promptTokens : null,
     ...(dock ? {
-      sessionTotals, savedByLayer,
+      sessionTotals, savedByLayer, defaultPreset, presetOverride: state.preset != null,
       cacheReadTokens: state.promptTokens ? state.cacheReads : null,
       measuredPromptTokens: state.promptTokens || null,
     } : {}),

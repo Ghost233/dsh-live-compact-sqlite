@@ -172,6 +172,25 @@ test("slash controls survive state eviction, preserve history and block all thre
   assert.deepEqual(readControls(x.session.id), { frozen: false, preset: "latest" });
 });
 
+test("preset inherit persists the absence of an override across eviction while keeping freeze", async t => {
+  const x = await setup(t);
+  const run = await commands(x);
+  x.begin();
+  x.engine.liveConfig.penroPreset = "paper-v1";
+  assert.equal((await run("preset latest")).kind, "success");
+  assert.equal(x.controller().policy.settings.preset, "latest");
+  assert.equal((await run("freeze")).kind, "success");
+  assert.equal((await run("preset inherit")).kind, "success");
+  assert.equal(x.controller().policy.settings.preset, "paper-v1");
+  assert.deepEqual(readControls(x.session.id), { frozen: true, preset: undefined });
+  x.engine.sessionState.delete(x.session.id);
+  const restored = await run("status");
+  assert.match(restored.text, /"frozen":true/);
+  assert.match(restored.text, /"preset":"paper-v1"/);
+  assert.doesNotMatch(restored.text, /presetOverride|defaultPreset/);
+  assert.equal((await run("preset inherit extra")).kind, "error");
+});
+
 test("per-session state resists sanitized ID collisions and failed writes", async t => {
   const x = await setup(t);
   const a = { key: "same.a" }, b = { key: "samea" };
@@ -232,6 +251,8 @@ test("authenticated dock and slash command share one live session and clean up r
   assert.equal((await request("freeze", undefined, x.session.id, null)).statusCode, 401);
   assert.equal((await request("freeze", undefined, "unknown")).statusCode, 404);
   const initial = (await request()).body;
+  assert.equal(initial.presetOverride, false);
+  assert.equal(initial.defaultPreset, initial.preset);
   assert.equal(initial.sessionTotals, true);
   assert.equal(initial.frozen, false);
   assert.equal(initial.cacheReadTokens, null);
@@ -255,7 +276,13 @@ test("authenticated dock and slash command share one live session and clean up r
   assert.match(receipt, /"frozen":true/);
   assert.doesNotMatch(receipt, /savedByLayer|measuredPromptTokens|cacheReadTokens/);
   await run("preset paper-v1");
-  assert.equal((await request()).body.preset, "paper-v1");
+  const pinned = (await request()).body;
+  assert.equal(pinned.preset, "paper-v1");
+  assert.equal(pinned.presetOverride, true);
+  const inherited = (await request("preset", "inherit")).body;
+  assert.equal(inherited.presetOverride, false);
+  assert.equal(inherited.preset, initial.defaultPreset);
+  assert.equal(inherited.frozen, pinned.frozen);
   await run("unfreeze");
   assert.equal((await request("preset", "experimental")).body.frozen, false);
   assert.match((await run("status")).text, /experimental/);

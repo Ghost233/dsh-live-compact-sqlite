@@ -237,7 +237,7 @@ export function installHybrid(engine, pairing) {
 }
 
 const commandHubs = new WeakMap(), webHubs = new WeakMap();
-const hint = "status | preset latest|paper-v1|experimental | freeze | unfreeze";
+const hint = "status | preset latest|paper-v1|experimental|inherit | freeze | unfreeze";
 
 // A service can be shared by multiple preset revisions. Never use the first
 // engine's config, or accept a web session ID as an archive directory.
@@ -260,7 +260,7 @@ function controlsFor(engines, pairing) {
     async handler({ agent, rawInput }) {
       const [action, preset, extra] = (String(rawInput ?? "").trim() || "status").split(/\s+/);
       if (extra || (action === "preset"
-        ? !["latest", "vnext", "experimental", "paper-v1"].includes(preset)
+        ? !["latest", "vnext", "experimental", "paper-v1", "inherit"].includes(preset)
         : preset || !["status", "freeze", "unfreeze"].includes(action)))
         return { kind: "error", text: "Usage: /live-compact " + hint };
       try {

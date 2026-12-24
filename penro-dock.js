@@ -1,7 +1,7 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 
-const PRESETS = new Set(["latest", "paper-v1", "experimental"]);
+const PRESET_ACTIONS = new Set(["latest", "paper-v1", "experimental", "inherit"]);
 const BODY_LIMIT = 8192;
 
 function sendJson(res, code, payload, allow) {
@@ -92,7 +92,7 @@ export function registerLiveCompactDock(host, controls) {
       const id = sessionId(body.sessionId);
       if (!id) return sendJson(res, 400, { error: "Invalid or missing sessionId" });
       if (!["preset", "freeze", "unfreeze"].includes(body.action) ||
-          (body.action === "preset" && !PRESETS.has(body.preset))) {
+          (body.action === "preset" && !PRESET_ACTIONS.has(body.preset))) {
         return sendJson(res, 400, { error: "Unsupported action or preset" });
       }
       try {

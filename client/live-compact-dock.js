@@ -24,8 +24,12 @@ function registerLiveCompactPill(ctx, require) {
     cache: "缓存读取 / 统计输入", since: "本次接管以来", layer: "处理层", times: "次数",
     sessionTotals: "本会话累计",
     breakdown: "处理次数", offloads: "入站归档", cuts: "本地小切", folds: "阶段折叠", native: "原生压缩",
-    preset: "会话预设", latest: "最新版", "paper-v1": "论文版", experimental: "实验版",
-    parameters: "策略参数", reuse: "复用间隔（步）", reread: "预计回读概率",
+    preset: "压缩策略", latest: "自动调节", "paper-v1": "论文基准", experimental: "实验功能",
+    following: "跟随设置", pinned: "仅本会话", inherit: "恢复跟随设置", choose: "指定本会话策略",
+    latestHint: "根据剩余空间、压缩成本和回读情况决定何时折叠。",
+    "paper-v1Hint": "固定关键参数，供复现论文结果。",
+    experimentalHint: "允许纠正和覆盖折叠结果，供测试。",
+    parameters: "高级设置", reuse: "复用间隔（步）", reread: "预计回读概率",
     scope: "缓存统计只包含上报缓存读取量的请求。节省量按层估算，原生压缩只统计次数。",
     freeze: "暂停压缩", unfreeze: "恢复压缩", frozen: "已暂停", cancel: "取消", confirm: "确认暂停",
     prompt: "暂停本会话的入站归档、本地小切和阶段折叠？仍可回读原文和使用原生压缩。",
@@ -38,8 +42,12 @@ function registerLiveCompactPill(ctx, require) {
     cache: "Cache reads / measured input", since: "Since takeover", layer: "Layer", times: "Count",
     sessionTotals: "Session total",
     breakdown: "Operations", offloads: "Offloads", cuts: "Local cuts", folds: "Stage folds", native: "Native compactions",
-    preset: "Session preset", latest: "Latest", "paper-v1": "Paper v1", experimental: "Experimental",
-    parameters: "Policy details", reuse: "Reuse interval (steps)", reread: "Est. reread probability",
+    preset: "Policy", latest: "Automatic", "paper-v1": "Paper baseline", experimental: "Experimental",
+    following: "Using defaults", pinned: "This session", inherit: "Use defaults", choose: "Set a policy for this session",
+    latestHint: "Balances space, compression cost and rereads when deciding when to fold.",
+    "paper-v1Hint": "Fixes key parameters to reproduce the paper’s results.",
+    experimentalHint: "Enables corrections and overrides for testing.",
+    parameters: "Advanced settings", reuse: "Reuse interval (steps)", reread: "Est. reread probability",
     scope: "Only requests with reported cache reads count toward cache metrics. Savings are estimates. Native compactions are counted only.",
     freeze: "Freeze", unfreeze: "Unfreeze", frozen: "frozen", cancel: "Cancel", confirm: "Confirm freeze",
     prompt: "Pause offloads, local cuts and stage folds for this session? Recall and native compaction will remain available.",
@@ -107,11 +115,12 @@ function registerLiveCompactPill(ctx, require) {
     .lc-dock-panel .lc-confirm .lc-row { margin-top: 8px }
     .lc-dock-panel .lc-confirm button:first-child { color: var(--dsw-alias-state-warn-primary, var(--lc-fg)) }
     .lc-dock-panel .lc-freeze { float: right; margin: 0 -5px 0 8px }
-    .lc-dock-panel .lc-presets { display: flex; flex-wrap: wrap; gap: 2px; padding: 3px; margin-top: 7px;
-      background: var(--dsw-alias-interactive-bg-hover); border-radius: var(--dsw-radius-sm, 8px) }
-    .lc-dock-panel .lc-presets button { flex: 1 1 auto; padding-inline: 6px; border-radius: 6px }
-    .lc-dock-panel button[aria-pressed=true] { color: var(--lc-fg); font-weight: 500;
-      background: var(--dsw-alias-bg-layer-2); box-shadow: 0 0 0 1px var(--lc-line) }
+    .lc-dock-panel .lc-policy-hint { margin-top: 4px }
+    .lc-dock-panel .lc-presets { display: grid; gap: 6px; margin: 8px 0; padding-top: 8px; border-top: .5px solid var(--lc-line) }
+    .lc-dock-panel .lc-choice { display: grid; grid-template-columns: minmax(0, 35%) 1fr; align-items: center; gap: 8px }
+    .lc-dock-panel .lc-presets button { padding-inline: 5px; white-space: normal; color: var(--lc-accent);
+      background: var(--dsw-alias-interactive-bg-hover); border-radius: 6px }
+    .lc-dock-panel .lc-presets button[aria-pressed=true] { color: var(--lc-fg); box-shadow: inset 0 0 0 1px var(--lc-line) }
     .lc-dock-panel summary { display: flex; align-items: center; gap: 4px; color: var(--lc-muted); cursor: pointer;
       min-height: 28px; margin-left: -4px; padding: 4px; border-radius: 4px; list-style: none;
       background: transparent; -webkit-tap-highlight-color: transparent }
@@ -292,6 +301,7 @@ function registerLiveCompactPill(ctx, require) {
     if (!id || !sameStatus(data, id)) return null;
     const t = props.t ?? ((key) => en[key]);
     const preset = PRESETS.includes(data.preset) ? data.preset : "latest";
+    const source = data.presetOverride === true ? t("pinned") : data.presetOverride === false ? t("following") : "";
     const pillText = tokens(data.activeTokens) + " / " + tokens(data.peakTokens) + " · −" + tokens(data.savedTokens) +
       " · " + t("shortHit") + " " + ratio(data.cacheHitRate) + (data.frozen ? " · " + t("frozen") : "");
     const windowTokens = finite(data.window) && data.window > 0 ? data.window : null;
@@ -353,11 +363,10 @@ function registerLiveCompactPill(ctx, require) {
           h("button", { type: "button", disabled: busy, onClick: () => sendAction({ action: "freeze" }) }, t("confirm")),
           h("button", { ref: cancelButton, type: "button", onClick: () => setConfirming(false) }, t("cancel")))) :
       h("div", null,
-        h("span", { className: "lc-heading" }, t("preset")),
-        h("div", { className: "lc-presets", role: "group", "aria-label": t("preset"), "aria-busy": busy },
-          PRESETS.map((value) => h("button", { key: value, type: "button", disabled: busy,
-            "aria-pressed": preset === value, onClick: () => sendAction({ action: "preset", preset: value }) },
-          preset === value ? icon("M5 12l4 4L19 6", 13) : null, t(value)))),
+        h("div", { className: "lc-row", "aria-live": "polite" },
+          h("span", { className: "lc-heading" }, t("preset")),
+          h("span", { className: "lc-value" }, t(preset), source ? " · " + source : null)),
+        h("div", { className: "lc-policy-hint" }, t(preset + "Hint")),
         h("div", { style: { marginTop: 8 } },
           h("button", { ref: freezeButton, className: "lc-freeze", type: "button", disabled: busy,
             onClick: () => data.frozen ? sendAction({ action: "unfreeze" }) : setConfirming(true) },
@@ -366,6 +375,20 @@ function registerLiveCompactPill(ctx, require) {
             h("summary", null, icon("M9 6l6 6-6 6", 12), t("parameters")),
             row(t("reuse"), policy(data.tau)),
             row(t("reread"), finite(data.offload_q) && data.offload_q <= 1 ? policy(data.offload_q * 100) + "%" : "—"),
+            h("div", { className: "lc-presets", role: "group", "aria-label": t("choose"), "aria-busy": busy },
+              h("span", { className: "lc-heading" }, t("choose")),
+              PRESETS.map((value) => {
+                const selected = preset === value && data.presetOverride !== false;
+                const hintId = panelId + "-" + value;
+                return h("div", { key: value, className: "lc-choice" },
+                  h("button", { type: "button", disabled: busy, "aria-pressed": selected, "aria-describedby": hintId,
+                    onClick: () => { if (!selected) sendAction({ action: "preset", preset: value }); } },
+                  selected ? icon("M5 12l4 4L19 6", 13) : null, t(value)),
+                  h("span", { id: hintId }, t(value + "Hint")));
+              }),
+              data.presetOverride === true && PRESETS.includes(data.defaultPreset) ?
+                h("button", { type: "button", disabled: busy, onClick: () => sendAction({ action: "preset", preset: "inherit" }) },
+                  t("inherit") + " · " + t(data.defaultPreset)) : null),
             h("div", { className: "lc-muted", style: { marginTop: 6 } }, t("scope"))))))) : null;
 
     return h("span", { "data-composer-stat": "dsh-live-compact", "data-live-compact-status": "true",
