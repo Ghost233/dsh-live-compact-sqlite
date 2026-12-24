@@ -1448,8 +1448,31 @@ function isTransientShadowIoError(error) {
   return error.code === "ESHADOWACCESS" ? isTransientShadowIoError(error.cause) : false;
 }
 
-function tripFuse() {
-  Atomics.store(shadowFuseState, 0, 1);
+function tripFuse(error, stage, path, kind) {
+  // The parent and all save workers share this transition. Set it before
+  // touching the log: securing a new decisions file can itself fail.
+  if (Atomics.compareExchange(shadowFuseState, 0, 0, 1) !== 0) return;
+  const code = ["EACCES", "EPERM", "ENOENT", "ETIMEDOUT", "EINVAL", "EIO"].includes(error?.code)
+    ? error.code : "ESHADOWACCESS";
+  // Never persist command output, exception messages, paths or account IDs.
+  const root = rotationScope?.root ?? shadowDirectory();
+  // Standalone ACL probes can operate outside the active Shadow store.
+  // Never write their diagnostics into an unrelated profile.
+  if (!rotationScope) {
+    if (typeof path !== "string") return;
+    const target = kind === "file" ? dirname(path) : path;
+    try {
+      const dir = realDirectory(target);
+      const configured = realDirectory(root);
+      if (dir !== configured && dirname(dir) !== configured) return;
+    } catch {
+      // The permission failure itself may prevent canonicalization.
+      if (resolve(target) !== resolve(root) && dirname(resolve(target)) !== resolve(root)) return;
+    }
+  }
+  if (!appendDecision(root, { phase: "shadow-fuse", stage, code })) {
+    process.emitWarning(`spine: shadow-fuse (${stage}, ${code}) could not be logged`);
+  }
 }
 
 function envValue(env, name) {
@@ -3388,7 +3411,7 @@ export function defaultShadowAccessRunner({
     whoamiPath = win32Tool("whoami.exe", env);
     powershellPath = win32Tool("WindowsPowerShell\\v1.0\\powershell.exe", env);
   } catch (error) {
-    tripFuse();
+    tripFuse(error, "system-root", path, kind);
     throw error;
   }
 
@@ -3405,14 +3428,14 @@ export function defaultShadowAccessRunner({
     } catch (error) {
       error.step = "whoami";
       error.__shadowAclExecFailed = true;
-      tripFuse();
+      tripFuse(error, "whoami", path, kind);
       throw error;
     }
     const match = String(identity ?? "").match(/^"(?:[^"\r\n]|"")*","(S-1-[\d-]+)"\s*$/);
     if (!match || !validWindowsSid(match[1])) {
       const error = new Error("spine: cannot determine current Windows user SID");
       error.step = "whoami";
-      tripFuse();
+      tripFuse(error, "whoami", path, kind);
       throw error;
     }
     sid = match[1];
@@ -3460,7 +3483,9 @@ export function defaultShadowAccessRunner({
     }
   } catch (error) {
     error.step = kind === "file" ? "file" : "dir";
-    if (!isTransientShadowIoError(error) && error?.__shadowSharedFileDisplaced !== true) tripFuse();
+    if (!isTransientShadowIoError(error) && error?.__shadowSharedFileDisplaced !== true) {
+      tripFuse(error, kind === "file" ? "file-acl" : "dir-acl", path, kind);
+    }
     throw error;
   }
 
@@ -3498,7 +3523,9 @@ export function tightenShadow(path, kind = "dir", access = {}) {
       throw new Error("permission runner did not confirm success");
     }
   } catch (cause) {
-    if (windows && !isTransientShadowIoError(cause) && cause?.__shadowSharedFileDisplaced !== true) tripFuse();
+    if (windows && !isTransientShadowIoError(cause) && cause?.__shadowSharedFileDisplaced !== true) {
+      tripFuse(cause, kind === "file" ? "file-acl" : "dir-acl", path, kind);
+    }
     const error = new Error(
       "spine: shadow permission action failed; backup refused",
       { cause },
@@ -3569,7 +3596,7 @@ export function tightenCreatedShadow(file, fd, access = {}, { remember = true, s
     // metadata rename) or transient I/O errors during cache refresh.
     const benignSharedDisplace = skipRunner && !isShadowRootOwned() &&
       String(cause?.message || "").includes("identity changed");
-    if (windows && !benignSharedDisplace && !isTransientShadowIoError(cause)) tripFuse();
+    if (windows && !benignSharedDisplace && !isTransientShadowIoError(cause)) tripFuse(cause, "file-acl", file, "file");
     const error = new Error("spine: shadow permission action failed; backup refused", { cause });
     error.code = "ESHADOWACCESS";
     error.step = cause?.step || "file";

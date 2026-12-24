@@ -51,6 +51,7 @@ const ENGINE_ENV = Object.freeze({
   retainTokens: "SPINE_RETAIN_TOKENS",
 });
 export const HYBRID_DEFAULTS = Object.freeze({
+  penroPreset: "latest", activeWorkHysteresis: 2,
   firstStepPrefix: false,
   localCut: true, ingressOffload: true, ingressMinTokens: 0, stageFold: true, foldConservatism: "auto",
 });
@@ -78,7 +79,11 @@ export function routeSettings(config = {}, env = process.env) {
 export function hybridSettings(config = {}, env = process.env) {
   const floor = finite(config.ingressMinTokens) ?? finite(env?.SPINE_INGRESS_MIN_TOKENS);
   const mode = plain(config.foldConservatism);
+  const preset = plain(config.penroPreset) ?? env?.SPINE_PENRO_PRESET ?? env?.PENRO_PRESET;
+  const hysteresis = finite(config.activeWorkHysteresis) ?? finite(env?.SPINE_ACTIVE_WORK_HYSTERESIS);
   return {
+    penroPreset: ["paper-v1", "experimental"].includes(preset) ? preset : HYBRID_DEFAULTS.penroPreset,
+    activeWorkHysteresis: hysteresis > 0 ? hysteresis : HYBRID_DEFAULTS.activeWorkHysteresis,
     firstStepPrefix: bool(config.firstStepPrefix, env?.SPINE_FIRST_STEP_PREFIX, HYBRID_DEFAULTS.firstStepPrefix),
     localCut: bool(config.localCut, env?.SPINE_LOCAL_CUT, true),
     ingressOffload: bool(config.ingressOffload, env?.SPINE_INGRESS_OFFLOAD, true),
@@ -202,6 +207,10 @@ export function configSchema(z, stockSchema) {
     ingressOffload: z.boolean().description("在工具结果进入上下文前归档大型文本。").volatile(),
     ingressMinTokens: count(0).description("工具结果动态归档的附加下限；0（默认）表示完全由 Penro 信息流缓存经济学动态计算。").volatile(),
     stageFold: z.boolean().description("允许按缓存收益提示折叠已完成阶段。").volatile(),
+    penroPreset: z.union(["latest", "vnext", "paper-v1", "experimental"].map(value => z.const(value)))
+      .description("Penro 策略。默认 latest（别名 vnext），可选择 paper-v1 或 experimental。").volatile(),
+    activeWorkHysteresis: z.number().min(Number.MIN_VALUE)
+      .description("活跃工作首次折叠的触发倍率。默认 2，paper-v1 固定为 2。").volatile(),
     foldConservatism: z.union([z.const("auto"), z.const("light"), z.const("standard"), z.number().min(Number.MIN_VALUE)])
       .description("折叠策略 auto、light、standard 或正数倍率。").volatile(),
     minTokens: count(1)

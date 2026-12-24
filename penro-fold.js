@@ -1,11 +1,13 @@
-// Derived from Penro Loop v1.1.0 by Xiangjin Xie (muzhi-xie/penro-loop).
+// Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 import { recordHybridStats, shadowDirectory } from "./shadow.js";
 import { randomUUID } from "node:crypto";
 import { archiveBatch, loadArchive, readArchive } from "./penro-vault.js";
 import { inheritedSource } from "./penro-inheritance.js";
-import { validArchiveId } from "./penro-ids.js";
-import { fidelityContract } from "./penro-presets.js";
+import { archiveTarget, validArchiveId } from "./penro-ids.js";
+import { fidelityContract, resolvePreset } from "./penro-presets.js";
+import { collectReadTargets, failedCalls, ptcDispatches, readTargets } from "./penro-read-targets.js";
+import { readable } from "./penro-structure-view.js";
 import { isCheckpointKind } from "./plan.js";
 import { hybridSettings } from "./settings.js";
 import {
@@ -22,6 +24,10 @@ export const MAX_FOLD_CHANGES = 8;
 const minimumSaving = (tokens) => Math.max(256, Math.ceil(tokens * 0.01));
 
 function foldCheckpoint(pairing, compactionId, text, directory) {
+  if (text === null) return pairing.createUserMessage({
+    content: [{ type: "text", text: `<live_compact_deleted/> [shadow:fold:${compactionId}]` }],
+    source: { kind: "spine-fold", compactionId, foldId: compactionId, isDeleted: true },
+  });
   const summary = [{ type: "text", text: text + "\n[shadow:fold:" + compactionId + "]\n" + directory }];
   return pairing.checkpoint(summary, { kind: "spine-fold", compactionId, foldId: compactionId });
 }
@@ -185,11 +191,8 @@ function soloCall(controller, groups, exec) {
   ) throw Error("Fold must be called alone");
   if (nested) {
     if (outerCalls[0].name !== "run_code" || outerId === exec.callId) throw Error("Fold must be called alone");
-    for (const event of session.snapshotEvents()) {
-      if (
-        (event.type === "tool/ptc-dispatch-start" || event.type === "tool/ptc-dispatch") &&
-        event.data.rootCallId === outerId && (event.data.subCallId ?? event.data.callId) !== exec.callId
-      ) throw Error("Fold must be called alone");
+    for (const event of ptcDispatches(session, outerId)) {
+      if ((event.data.subCallId ?? event.data.callId) !== exec.callId) throw Error("Fold must be called alone");
     }
   }
   if (controller.sealed(exec)) throw Error("Fold must be called alone");
@@ -219,6 +222,7 @@ export class PenroSessionController {
   sealedOuterIds = new Set();
   steps = 0;
   lastRead = new Map();
+  readSteps = new Map();
   latest = 0;
   latestFromUsage = false;
   constructor(engine, state, pairing) {
@@ -234,9 +238,13 @@ export class PenroSessionController {
     };
   }
   configure(agent, options = {}) {
+    this.configureOptions = Object.fromEntries(["model", "contextWindow", "cacheWriteMultiplier", "priceRates", "cost"]
+      .filter((key) => options[key] !== undefined).map((key) => [key, options[key]]));
     const route = agent.session.requestHeader?.()?.config ?? agent.options ?? {};
     const model = options.model ?? route.model;
-    const tier = resolveModelConservatism(model, hybridSettings(this.engine.liveConfig).foldConservatism);
+    const settings = hybridSettings(this.engine.liveConfig);
+    const tier = resolveModelConservatism(model, settings.foldConservatism);
+    const preset = resolvePreset(this.state.preset ?? settings.penroPreset ?? "latest");
     const window =
       options.contextWindow ??
       agent.session.requestContext?.()?.contextWindow ??
@@ -255,18 +263,69 @@ export class PenroSessionController {
     this.cacheWriteMultiplier = Number.isFinite(cw) && cw > 0 ? cw : 1;
     if (this.model !== model) this.invalidateGrant();
     this.model = model;
-    this.tier = tier;
+    this.tier = { ...tier, fidelityContract: preset !== "paper-v1" && tier.fidelityContract };
     const config = {
       ...tier,
-      preset: "latest",
+      preset,
+      activeWorkHysteresis: settings.activeWorkHysteresis ?? tier.activeWorkHysteresis,
       usableWindow: Math.max(Math.floor(window * 0.5), window - reserve),
       rates: this.rates,
       cliff: resolvePricingCliff(model),
       cacheWriteMultiplier: this.cacheWriteMultiplier,
     };
-    if (this.policy) this.policy.updateConfig(config);
+    if (this.policy && this.policy.settings.preset !== preset) {
+      this.cancelCorrection();
+      this.invalidateGrant();
+      this.pending.clear();
+      this.lastRead.clear();
+      this.readSteps.clear();
+      this.lastOutputTokens = undefined;
+      this.resetFoldRejections();
+      this.policy = new PolicyController(config);
+    } else if (this.policy) this.policy.updateConfig(config);
     else this.policy = new PolicyController(config);
     return this;
+  }
+  refreshPreset(agent) {
+    return this.configure(agent, this.configureOptions ?? {});
+  }
+  cancelCorrection() {
+    this.pendingCorrection = undefined;
+  }
+  flushCorrection(session, event) {
+    const pending = this.pendingCorrection;
+    if (!pending) return;
+    const inactive = this.state.frozen || this.engine.disposed || this.engine.standDown() ||
+      this.state.opPin || this.state.maintenanceJob || this.engine.appendOnlyGuard(pending.agent) ||
+      resolvePreset(this.state.preset ?? hybridSettings(this.engine.liveConfig).penroPreset ?? "latest") !== "experimental";
+    if (inactive || pending.signal?.aborted || session !== pending.session ||
+        (event.type === "assistant/message" && event.seq !== pending.outerSeq) || event.type === "turn/start") {
+      this.cancelCorrection();
+      return;
+    }
+    if (event.type !== "tool/result" || event.data.message.toolCallId !== pending.outerId) return;
+    this.cancelCorrection();
+    const result = event.data.message;
+    const nodes = session.surface.nodes;
+    const at = nodes.indexOf(pending.outerSeq);
+    const source = groupsOf(this.engine, session, this.pairing).find((g) => g.id === pending.sourceId);
+    if (failedCalls([result]).has(pending.outerId) || result.isError ||
+        failedCalls(ptcDispatches(session, pending.outerId)).has(pending.innerId) ||
+        at < 0 || nodes[at + 1] !== event.seq || nodes.at(-1) !== event.seq ||
+        pending.generation !== session.surface.contentGeneration ||
+        !source?.complete || source.seqs.join(",") !== pending.sourceSeqs) return;
+    session.append("user/message", pending.message, {
+      surfaceOp: "append", sourceEventSeqs: [pending.outerSeq, event.seq, ...source.seqs],
+    });
+    this.state.foldCorrectionCount = (this.state.foldCorrectionCount ?? 0) + 1;
+    this.onSurfaceChanged();
+    this.log("stage-fold", { target: pending.target, kind: "correction", corrected: pending.sourceId });
+    this.correctionFlush = Promise.resolve().then(() => this.engine.ctx.sessions.flush(session)).catch((error) => {
+      this.engine.ctx.logger?.warn?.("Live Compact could not flush the correction: " + error.message);
+      throw error;
+    });
+    // The next host boundary can await correctionFlush; keep an unobserved rejection contained.
+    this.correctionFlush.catch(() => {});
   }
   log(kind, details) {
     const state = this.state;
@@ -291,7 +350,8 @@ export class PenroSessionController {
     else this.policy.onOffloadOutcome(true);
   }
   recordArchiveMiss() {
-    this.policy.onReuseObserved(this.policy.getReuseTau(), true);
+    if (this.policy.onReuseObserved(this.policy.getReuseTau(), true) !== false)
+      this.state.archiveMissCount = (this.state.archiveMissCount ?? 0) + 1;
   }
   sealed(exec) {
     return this.sealedOuterIds.has(exec.rootCallId || exec.callId);
@@ -341,6 +401,7 @@ export class PenroSessionController {
     this.policy?.resetStepBaseline();
   }
   onNativeCompacted() {
+    this.cancelCorrection();
     this.resetFoldRejections();
     this.onSurfaceChanged();
     this.lastOutputTokens = undefined;
@@ -377,14 +438,32 @@ export class PenroSessionController {
     }
   }
   observe(event, session) {
+    if (this.state.frozen) {
+      this.cancelCorrection();
+      this.invalidateGrant();
+      return;
+    }
+    if (this.pendingCorrection && event.type !== "tool/result") this.flushCorrection(session, event);
     if (event.type === "turn/start") {
       this.turnFoldRejections = 0;
       this.foldPausedForTurn = false;
       this.invalidateGrant();
       this.lastRead.clear();
+      this.readSteps.clear();
       this.lastOutputTokens = undefined;
       this.expireOffloads(true);
       this.policy?.onUserTurn();
+    }
+    if (event.type === "tool/result") {
+      const message = event.data.message;
+      const step = this.readSteps.get(message.toolCallId);
+      if (step) {
+        this.readSteps.delete(message.toolCallId);
+        step.messages.push(message);
+        step.remaining.delete(message.toolCallId);
+        if (!step.remaining.size) this.observeReads(step.messages, step.step, session);
+      }
+      this.flushCorrection(session, event);
     }
     if (event.type !== "assistant/message") return;
     const u = event.data.usage;
@@ -402,18 +481,68 @@ export class PenroSessionController {
       }
     }
     this.steps++;
-    for (const path of stepFiles(event.data.message)) {
-      const previous = this.lastRead.get(path);
-      if (previous !== undefined) this.policy.onReuseObserved(this.steps - previous, false);
-      this.lastRead.delete(path);
-      if (this.lastRead.size >= 1024) this.lastRead.delete(this.lastRead.keys().next().value);
-      this.lastRead.set(path, this.steps);
+    const message = event.data.message;
+    const stepCalls = calls(message);
+    if (this.policy.settings.preset === "paper-v1" || !Number.isSafeInteger(event.seq) || stepCalls.some((call) => !call.id)) {
+      // Older hosts without stable call IDs cannot correlate result failures.
+      this.observeFiles(stepFiles(message), this.steps);
+    } else if (stepCalls.length) {
+      const step = { step: this.steps, messages: [message], remaining: new Set(stepCalls.map((call) => call.id)) };
+      for (const call of stepCalls) {
+        if (this.readSteps.size >= 1024) this.readSteps.delete(this.readSteps.keys().next().value);
+        this.readSteps.set(call.id, step);
+      }
     }
     this.expireOffloads();
+  }
+  observeFiles(paths, step) {
+    for (const path of paths) {
+      const previous = this.lastRead.get(path);
+      if (previous !== undefined) this.policy.onReuseObserved(step - previous, false);
+      this.lastRead.delete(path);
+      if (this.lastRead.size >= 1024) this.lastRead.delete(this.lastRead.keys().next().value);
+      this.lastRead.set(path, step);
+    }
+  }
+  observeReads(messages, step, session) {
+    if (!this.policy) return;
+    const failed = failedCalls(messages), paths = new Set(), archives = new Set();
+    const observe = (call) => {
+      if (failed.has(call.id) || call.name === "live_compact_context" || call.name === "penro_context") return;
+      for (const target of collectReadTargets(call.name, call.arguments, shadowDirectory()))
+        if (!readTargets("read", { path: target }, shadowDirectory()).length) paths.add(target);
+      for (const target of readTargets(call.name, call.arguments, shadowDirectory())) archives.add(target);
+    };
+    for (const call of calls(messages[0])) {
+      if (failed.has(call.id)) continue;
+      observe(call);
+      if (call.name !== "run_code") continue;
+      const dispatches = ptcDispatches(session, call.id), failures = failedCalls(dispatches);
+      const seen = new Set();
+      for (const event of dispatches) {
+        if (event.type !== "tool/ptc-dispatch") continue;
+        const data = event.data, id = data.subCallId ?? data.callId;
+        if (!id || seen.has(id) || failures.has(id)) continue;
+        seen.add(id);
+        observe({ id, name: data.name, arguments: data.arguments });
+      }
+    }
+    let miss = false;
+    for (const target of archives) {
+      paths.delete(target);
+      if (target.startsWith("ingress:")) this.recordReread(target);
+      else miss = true;
+    }
+    if (miss) this.recordArchiveMiss();
+    this.observeFiles(paths, step);
   }
   notice(agent, options) {
     const session = agent.session;
     this.configure(agent, options);
+    if (this.state.frozen) {
+      this.invalidateGrant();
+      return;
+    }
     if (this.latest > 0 && this.latestSurfaceGen !== session.surface.contentGeneration) this.onSurfaceChanged();
     if (this.foldPaused()) {
       this.invalidateGrant();
@@ -432,6 +561,7 @@ export class PenroSessionController {
     // Appends can raise pressure without changing contentGeneration. The meter
     // already includes the anchor; do not add it twice or feed it back as usage.
     const pressure = Math.max(this.latest, measured);
+    this.state.peakTokens = Math.max(this.state.peakTokens ?? 0, pressure);
     const decision = this.policy.decide(groups, pressure);
     const last = groups.at(-1);
     const followsRetryStep = prior && last?.complete && last.start === prior.retryStep &&
@@ -486,7 +616,9 @@ export class PenroSessionController {
         ptcOnly(this.engine, agent, options?.tools)
           ? "Call run_code alone with only await tools.live_compact_context({action:'fold',changes:[{start_id,end_id,text}]}). Use tools.live_compact_context({action:'find',queries:[...]}) to inspect groups."
           : "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
-        "r=work; x=summary. Each listed entry (id or a..b) is a separate surface block. Never span start_id..end_id across entries or user/protected turns. Select multiple entries in listed order without skipping an intervening listed entry of the same kind.",
+        "r=work; x=summary. Each listed entry (id or a..b) is a separate surface block. Never span start_id..end_id across entries or user/protected turns. Select multiple entries in listed order without skipping an intervening listed entry of the same kind. Use text:null to delete an obsolete entry. To reconcile non-adjacent summaries, delete the earlier entry and put the reconciled text in the later entry in the same call.",
+        this.policy.settings.preset === "experimental" &&
+          "For one summary only: correction:true appends a factual correction at the tail and preserves the original; override:true explicitly permits a non-shrinking in-place rewrite. Use only one mode per change.",
         this.tier.fidelityContract ? fidelityContract : "Preserve constraints, decisions, evidence, failures and next actions.",
       ].filter(Boolean).join("\n");
       const entries = shown.map(({ first, last, tokens }) => {
@@ -530,7 +662,7 @@ export class PenroSessionController {
     exec.signal?.throwIfAborted();
     if (this.sealed(exec)) throw Error("Fold must be called alone");
     if (args.action === "read") {
-      const base = typeof args.target === "string" ? args.target.split("#")[0] : "";
+      const base = archiveTarget(args.target)?.key ?? "";
       if (base === "fold:index") return readArchive(session, args, this.estimate);
       let origin, page;
       try {
@@ -563,23 +695,34 @@ export class PenroSessionController {
       )
         throw Error("Expected 1–8 literal queries");
       const latest = groups.findLastIndex((g) => g.kind === "user");
+      const paper = this.policy.settings.preset === "paper-v1";
       const matches = [];
+      let truncated = false;
       for (const [i, g] of groups.entries()) {
         if (!g.complete || g.kind === "user" || (i >= latest && !this.grant?.allowed.has(g.id))) continue;
         const text = g.messages.map(content).join("\n");
         const index = args.queries.map((q) => text.indexOf(q)).find((n) => n >= 0);
-        if (index != null)
+        if (index != null) {
           matches.push({ id: g.id, tokens: g.tokens, cue: cue(text.slice(Math.max(0, index - 35), index + 90)) });
-        if (matches.length === 20) break;
+          if (!paper && matches.length === 20) {
+            truncated = true;
+            break;
+          }
+        }
       }
+      if (paper && matches.length > 20)
+        throw Error(`${matches.length} matches; refine the query to at most 20 current nodes.`);
       const active = groups.at(-1);
       const outer = calls(active?.messages[0]);
       if (this.grant && outer.length === 1 && outer[0].id === (exec.rootCallId || exec.callId))
         this.grant.retryStep = active.start;
-      return { matches };
+      return truncated
+        ? { matches, truncated: true, hint: "Showing first 20 matches; narrow queries to see more." }
+        : { matches };
     }
     if (!["fold", "replace"].includes(args.action) || !hybridSettings(this.engine.liveConfig).stageFold)
       throw Error("Unsupported action");
+    if (this.state.frozen) throw Error("Live Compact is frozen for this session");
     if (this.engine.appendOnlyGuard(exec.agent)) throw Error("Append-only reasoning guard");
     if (this.foldPaused()) {
       this.recordFoldRejection("fold-paused", true);
@@ -587,9 +730,14 @@ export class PenroSessionController {
     }
     const groups = groupsOf(this.engine, session, this.pairing);
     try {
-      if (this.busy || this.state.opPin || this.state.maintenanceJob || this.engine.disposed)
+      if (this.busy || this.pendingCorrection || this.state.opPin || this.state.maintenanceJob || this.engine.disposed)
         throw Error("Session busy");
       const outer = soloCall(this, groups, exec);
+      if (Array.isArray(args.changes) && args.changes.some((change) => change?.correction === true)) {
+        const result = stageCorrection(this, groups, args.changes, exec, outer);
+        this.resetFoldRejections();
+        return result;
+      }
       if (!this.grant || this.grant.session.deref() !== session || this.grant.user !== activeUserSeq(groups))
         throw Error("No current fold notice");
       this.busy = true;
@@ -674,22 +822,12 @@ function directory(session, groups, target, estimate) {
     for (const match of direct.matchAll(/\[shadow:(ingress|cut):([^\]\s]+)\]/g))
       if (validArchiveId(match[1], match[2])) inherited.add("- " + match[0]);
     const label = m.role + (m.toolCallId ? " " + m.toolCallId : "");
-    for (const line of [label, ...body.split("\n")]) {
-      // Split pathological single-line JSON at code-point boundaries. The
-      // verbatim host messages remain intact in the companion JSON record.
-      let rest = line;
-      do {
-        let length = Math.min(6000, rest.length);
-        while (length > 512 && estimate(rest.slice(0, length)) > 1950) length = Math.floor(length / 2);
-        if (length < rest.length && /[\uD800-\uDBFF]/.test(rest[length - 1])) length--;
-        const part = rest.slice(0, length);
-        const cost = Math.max(1, Math.ceil(Buffer.byteLength(part) / 3));
-        if (size + cost > 2000) flush();
-        if (!size) anchor = cue(part.length > 20 ? part : body.slice(0, 160));
-        lines.push(part);
-        size += cost;
-        rest = rest.slice(length);
-      } while (rest.length);
+    for (const line of [label, ...readable(m.content, estimate).split("\n")]) {
+      const cost = Math.max(1, Math.ceil(Buffer.byteLength(line) / 3));
+      if (size + cost > 2000) flush();
+      if (!size) anchor = cue(line.length > 20 ? line : body.slice(0, 160));
+      lines.push(line);
+      size += cost;
     }
     if (summary || (seeded && m.role === "tool" && body.includes(`[shadow:ingress:${m.toolCallId}]`))) {
       const kind = seeded ? `Inherited ${summary ? "summary" : "preview"} only` : "Prior summary (verify decisions)";
@@ -717,6 +855,43 @@ function directory(session, groups, target, estimate) {
   };
 }
 
+function stageCorrection(controller, groups, changes, exec, outer) {
+  if (controller.policy.settings.preset !== "experimental") throw Error("Correction requires the experimental preset");
+  if (changes.length !== 1) throw Error("Append one correction at a time");
+  const change = changes[0];
+  if (!change || Object.keys(change).some((key) => !["start_id", "end_id", "text", "correction", "override"].includes(key)) ||
+      change.correction !== true || change.override !== undefined && typeof change.override !== "boolean" ||
+      change.override || change.end_id !== undefined && change.end_id !== change.start_id ||
+      typeof change.text !== "string" || !change.text.trim() || change.text.length > 32000 ||
+      /<\/?penro_directory\b/.test(change.text)) throw Error("Choose one correction mode for a single summary");
+  const source = groups.find((g) => g.id === change.start_id);
+  if (!source?.complete || source.kind !== "summary" || source.end >= outer.seq)
+    throw Error("Choose one correction mode for a single summary");
+  const { engine, pairing, estimate } = controller, { agent } = exec, { session } = agent;
+  const compactionId = randomUUID(), target = "fold:" + compactionId;
+  const dir = directory(session, [source], target, estimate);
+  const message = foldCheckpoint(pairing, compactionId, `Correction to ${source.id}: ${change.text.trim()}`, dir.text);
+  const generation = session.surface.contentGeneration;
+  archiveBatch(engine, agent, [{ target, text: dir.transcript, extra: dir.metadata }], () => {
+    exec.signal?.throwIfAborted();
+    if (controller.state.frozen || engine.appendOnlyGuard(agent) || engine.standDown() || engine.disposed ||
+        controller.state.opPin || controller.state.maintenanceJob ||
+        controller.policy.settings.preset !== "experimental" || generation !== session.surface.contentGeneration)
+      throw Error("Inactive engine");
+    const current = groupsOf(engine, session, pairing);
+    if (soloCall(controller, current, exec).seq !== outer.seq ||
+        current.find((g) => g.id === source.id)?.seqs.join(",") !== source.seqs.join(","))
+      throw Error("Protected or stale range");
+  });
+  controller.pendingCorrection = {
+    agent, session, target, message, outerId: outer.outerId, innerId: exec.callId, outerSeq: outer.seq,
+    sourceId: source.id, sourceSeqs: source.seqs.join(","), generation, signal: exec.signal,
+  };
+  controller.invalidateGrant();
+  if (outer.nested) controller.sealedOuterIds.add(outer.outerId);
+  return { corrected: source.id, folded: [target], pending: true };
+}
+
 // Separate changes can each leave a completed list visible while their
 // union would expose a previous, still-open list.
 function revivesTodo(updates, nodes, used) {
@@ -734,15 +909,27 @@ async function commit(controller, groups, changes, exec, outer) {
     throw Error(`Expected 1–${MAX_FOLD_CHANGES} changes`);
   }
   const used = new Set();
-  const plans = changes.map(({ start_id, end_id, text }, index) => {
+  const experimental = controller.policy.settings.preset === "experimental";
+  const plans = changes.map((change, index) => {
+    const fields = ["start_id", "end_id", "text", ...(experimental ? ["correction", "override"] : [])];
+    if (!change || typeof change !== "object" || Object.keys(change).some((key) => !fields.includes(key))) {
+      grant.retryStep = outer.seq;
+      throw Error("Invalid fold change");
+    }
+    const { start_id, end_id, text, correction, override } = change;
+    if ([correction, override].some((value) => value !== undefined && typeof value !== "boolean"))
+      throw Error("Expected boolean correction or override");
     const targetEndId = end_id ?? start_id;
     const i = groups.findIndex((g) => g.id === start_id),
       j = groups.findIndex((g) => g.id === targetEndId);
-    if (i < 0 || j < i || typeof text !== "string" || !text.trim() || text.length > 32000) {
+    if (i < 0 || j < i || text !== null &&
+        (typeof text !== "string" || !text.trim() || text.length > 32000 || /<\/?penro_directory\b/.test(text))) {
       grant.retryStep = outer.seq;
       throw Error("Invalid fold range or summary");
     }
     const span = groups.slice(i, j + 1);
+    if ((correction || override) && (span.length !== 1 || span[0].kind !== "summary" || text === null || correction))
+      throw Error("Choose one correction mode for a single summary");
     for (const g of span) {
       if (used.has(g.id) || !g.complete || g.end >= outer.seq || grant.spans.get(g.id) !== g.seqs.join(",")) {
         grant.retryStep = outer.seq;
@@ -778,25 +965,16 @@ async function commit(controller, groups, changes, exec, outer) {
     const compactionId = randomUUID(),
       target = "fold:" + compactionId;
     const dir = directory(session, span, target, estimate);
-    const message = foldCheckpoint(pairing, compactionId, text.trim(), dir.text);
+    const message = foldCheckpoint(pairing, compactionId, text === null ? null : text.trim(), dir.text);
     const tokens = (m) => engine.ctx.tokenMeter.estimateMessage(m);
     const summaryTokens = tokens(message);
     const removedTokens = dir.metadata.messages.reduce((n, m) => n + tokens(m), 0);
     const removedSummaryTokens = span
       .filter((g) => g.kind === "summary")
       .reduce((n, g) => n + tokens(g.messages[0]), 0);
-    if (
-      !Number.isSafeInteger(summaryTokens) ||
-      !Number.isSafeInteger(removedTokens) ||
-      summaryTokens <= 0 ||
-      removedTokens - summaryTokens < minimumSaving(removedTokens)
-    ) {
-      grant.retryStep = outer.seq;
-      throw Error("Insufficient net saving");
-    }
     const price = { shadowedRange: { start, end }, shadowedSeqs: seqs, shadowedTokenCount: removedTokens };
     const observation = {
-      kind: removedSummaryTokens ? "fold" : "append",
+      kind: text === null ? "delete" : removedSummaryTokens ? "fold" : "append",
       removedTokens,
       summaryTokens,
       removedSummaryTokens,
@@ -808,8 +986,49 @@ async function commit(controller, groups, changes, exec, outer) {
             ? "active"
             : "done",
     };
-    return { target, dir, message, price, observation, verify, summaryTextTokens: estimate(text.trim()) };
+    return { target, compactionId, dir, message, price, observation, verify, text, override,
+      onlySummaries: span.every((g) => g.kind === "summary"),
+      summaryTextTokens: text === null ? 1 : estimate(text.trim()) };
   });
+  const primary = plans.find((plan) => plan.text !== null);
+  const deleted = plans.filter((plan) => plan.text === null);
+  if (primary && deleted.length) {
+    const links = deleted.map((plan) => `- Reconciled deleted span → ${plan.target}:catalog`);
+    const entries = [...links, ...primary.dir.metadata.catalog.split("\n").filter(Boolean)];
+    primary.dir.metadata.catalog = entries.join("\n");
+    let inline = primary.dir.metadata.catalog;
+    if (estimate(inline) > 800) {
+      const pointer = `- ${entries.length} archived spans → ${primary.target}:catalog`;
+      const prefix = [];
+      for (const entry of entries) {
+        if (estimate([...prefix, entry, pointer].join("\n")) > 800) break;
+        prefix.push(entry);
+      }
+      inline = [...prefix, pointer].join("\n");
+    }
+    primary.dir.text = "<penro_directory>\n" + inline + "\n</penro_directory>";
+    primary.message = foldCheckpoint(pairing, primary.compactionId, primary.text.trim(), primary.dir.text);
+    primary.observation.summaryTokens = engine.ctx.tokenMeter.estimateMessage(primary.message);
+  }
+  const transferred = controller.policy.settings.preset !== "paper-v1" && primary?.onlySummaries &&
+    deleted.length && deleted.every((plan) => plan.onlySummaries) ? [primary, ...deleted] : [];
+  const rejectsSaving = (selected) => {
+    const removed = selected.reduce((sum, plan) => sum + plan.observation.removedTokens, 0);
+    const retained = selected.reduce((sum, plan) => sum + plan.observation.summaryTokens, 0);
+    return removed - retained < minimumSaving(removed);
+  };
+  for (const plan of plans) {
+    const { removedTokens, summaryTokens } = plan.observation;
+    if (!Number.isSafeInteger(removedTokens) || !Number.isSafeInteger(summaryTokens) || summaryTokens <= 0 ||
+        (!plan.override && !transferred.includes(plan) && rejectsSaving([plan]))) {
+      grant.retryStep = outer.seq;
+      throw Error("Insufficient net saving");
+    }
+  }
+  if (transferred.length && !primary.override && rejectsSaving(transferred)) {
+    grant.retryStep = outer.seq;
+    throw Error("Insufficient net saving");
+  }
   const boundaryError = deletionBoundaryError(grant.decision, [...used]);
   if (boundaryError) {
     grant.retryStep = outer.seq;
@@ -821,7 +1040,8 @@ async function commit(controller, groups, changes, exec, outer) {
   const items = plans.map(({ target, dir }) => ({ target, text: dir.transcript, extra: dir.metadata }));
   archiveBatch(engine, agent, items, () => {
     exec.signal?.throwIfAborted();
-    if (engine.appendOnlyGuard(agent) || engine.standDown() || engine.disposed || grant !== controller.grant) throw Error("Inactive engine");
+    if (controller.state.frozen || engine.appendOnlyGuard(agent) || engine.standDown() || engine.disposed ||
+        controller.state.opPin || controller.state.maintenanceJob || grant !== controller.grant) throw Error("Inactive engine");
     const currentOuter = soloCall(controller, groupsOf(engine, session, pairing), exec);
     if (currentOuter.seq !== outer.seq) throw Error("Fold must be called alone");
     for (const plan of plans) plan.verify();
@@ -844,7 +1064,11 @@ async function commit(controller, groups, changes, exec, outer) {
       sourceEventSeqs: [event.seq, ...price.shadowedSeqs],
     });
     controller.policy.onCompacted(observation);
+    if (observation.kind === "delete") controller.state.foldDeleteCount = (controller.state.foldDeleteCount ?? 0) + 1;
   }
+  const saved = plans.reduce((sum, plan) => sum + plan.observation.removedTokens - plan.observation.summaryTokens, 0);
+  controller.state.peakTokens = Math.max(controller.state.peakTokens ?? 0, beforeMeasured);
+  controller.state.foldSavedTokens = (controller.state.foldSavedTokens ?? 0) + Math.max(0, saved);
   try {
     const afterMeasured = engine.ctx.tokenMeter.measure(session).totalTokens;
     controller.rebaseSurface(afterMeasured - beforeMeasured, session);

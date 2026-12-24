@@ -255,6 +255,7 @@ check("p0-1 windows DACL replacement failure closes the write", () => {
       assert.equal(statSync(target).mode & 0o777, 0o755);
     }
   } finally {
+    resetShadowAccessState();
     rmSync(target, { recursive: true, force: true });
   }
 });
@@ -318,6 +319,7 @@ check("p0-1 whoami failure does not fall back to chmod", () => {
       assert.equal(statSync(target).mode & 0o777, 0o755);
     }
   } finally {
+    resetShadowAccessState();
     rmSync(target, { recursive: true, force: true });
   }
 });
@@ -767,8 +769,8 @@ check("p0-15 importing index never resolves shadow-search.js", () => {
   assert.equal(/shadow-search/.test(resolved), false);
 });
 
-check("p0-15 package version is 1.2.4", () => {
-  assert.equal(packageJson.version, "1.2.4");
+check("p0-15 package version is 1.3.0", () => {
+  assert.equal(packageJson.version, "1.3.0");
 });
 
 check("p0-15 README drops obsolete backup limits", () => {

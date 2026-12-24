@@ -7,6 +7,56 @@ import Spine from "../index.js";
 import { DECISIONS_NAME, MAINTENANCE_NAME, STATS_NAME } from "../shadow.js";
 import { fixture, runtime } from "./helpers/runtime.mjs";
 
+test("separate engines do not duplicate mid-turn maintenance for one step", async (t) => {
+  const h = runtime(t);
+  const f = h.use(fixture({ totalTokens: 70000 }));
+  const first = h.engine({ minTokens: 20000 }, "cloud").engine;
+  const second = h.engine({ minTokens: 20000 }, "cloud").engine;
+  first.standDown = second.standDown = () => false;
+  f.add("turn/start", { turn: 2 }, 0, {});
+  f.round("parallel-mid-turn", { tokens: 4000, turn: 2 });
+  f.add("step/end", { turn: 2, step: 1 }, 0, {});
+  h.capture(first, f);
+  const agent = { ...f.agent(), status: "running", inbox: { nextStep: [], nextTurn: [] } };
+  const aliasSession = new Proxy(f.session, {
+    get(target, key) {
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  h.fixtures.set(aliasSession, f);
+  const otherAgent = { ...agent, session: aliasSession };
+  let release;
+  let entered;
+  const started = new Promise((resolve) => { entered = resolve; });
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const calls = [];
+  first.runDriverMaintenance = async (...args) => { calls.push(["first", args[3]]); entered(); await blocked; return true; };
+  second.runDriverMaintenance = async (...args) => { calls.push(["second", args[3]]); };
+  const request = { agent, signal: new AbortController().signal, turn: 2, step: 2, messages: [] };
+  const revision = f.session.seq;
+  const firstTask = first.tryMidTurnCut(request, revision);
+  try {
+    await started;
+    await second.tryMidTurnCut({ ...request, agent: otherAgent }, revision);
+    assert.equal(calls.length, 1, "the same session step must have one maintainer");
+    assert.deepEqual(calls[0], ["first", revision - 1]);
+  } finally {
+    release();
+    await firstTask;
+  }
+  await second.tryMidTurnCut({ ...request, agent: otherAgent }, revision);
+  assert.equal(calls.length, 1, "a late duplicate for the completed step stays suppressed");
+  await t.test("a later complete step can maintain normally", async () => {
+    f.round("later-mid-turn", { tokens: 4000, turn: 2 });
+    f.add("step/end", { turn: 2, step: 2 }, 0, {});
+    const nextRevision = f.session.seq;
+    await second.tryMidTurnCut({ ...request, agent: otherAgent, step: 3 }, nextRevision);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1], ["second", nextRevision - 1]);
+  });
+});
+
 test("20 completed user tasks on turn/end produce repeated cloud cuts", async (t) => {
   const h = runtime(t);
   const f = h.use(fixture({ totalTokens: 24000 }));
@@ -870,4 +920,3 @@ test("disposed lifecycle cancellation does not abort an already-started cut", as
   await engine.finishTurn(agent, f.session.snapshotEvents(), { skipCapture: true });
   assert.equal(cuts.length, 1, "disposed teardown must not cancel a cut already in flight");
 });
-

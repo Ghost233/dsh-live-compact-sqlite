@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  attachShadowAccessFuse, defaultShadowAccessRunner, resetShadowAccessState,
+  appendDecision, DECISIONS_NAME, attachShadowAccessFuse, defaultShadowAccessRunner, resetShadowAccessState,
   shadowAccessFuseBuffer, shadowAccessFused,
 } from "../shadow.js";
 
@@ -39,6 +39,9 @@ async function probe(checkGate) {
 
 try {
   resetShadowAccessState();
+  assert.ok(appendDecision(root, { phase: "fixture" }));
+  const fuseRows = () => readFileSync(join(root, DECISIONS_NAME), "utf8").trim().split("\n").map(JSON.parse)
+    .filter(row => row.phase === "shadow-fuse");
   const checkGate = new SharedArrayBuffer(4);
   const first = await probe(checkGate);
   assert.equal(first.ready.fused, false);
@@ -54,12 +57,16 @@ try {
   assert.equal(checked.code, "ESHADOWACCESS");
   assert.equal(checked.calls, 0, "worker refuses before another ACL helper");
   await first.worker.terminate();
+  trip();
+  assert.deepEqual(fuseRows().map(({ v, ts, ...row }) => row),
+    [{ phase: "shadow-fuse", code: "ESHADOWACCESS", stage: "system-root" }]);
 
   resetShadowAccessState();
   const second = await probe();
   assert.equal((await request(second.worker, "trip")).code, "ESHADOWACCESS");
   assert.equal(shadowAccessFused(), true, "worker failure reaches parent");
   await second.worker.terminate();
+  assert.equal(fuseRows().length, 2, "a fresh fuse tripped by a worker writes exactly one diagnostic");
   const replacement = await probe();
   assert.equal(replacement.ready.fused, true, "a new worker inherits the existing fuse");
   await replacement.worker.terminate();

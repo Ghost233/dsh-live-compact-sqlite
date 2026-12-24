@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { selectNewestChunk } from "../index.js";
 import { indexToolCalls } from "../plan.js";
+import { appendDecision, defaultShadowAccessRunner, resetShadowAccessState } from "../shadow.js";
 import { Session } from "@deepseek-ai/dsh-session";
 import { fixture, runtime } from "./helpers/runtime.mjs";
 
@@ -166,7 +167,7 @@ test("a failed backup leaves all messages in place and does not poison turn end"
 
 for (const reason of ["new input", "abort", "stand down"]) {
   test("a pending local checkpoint is discarded on " + reason, async t => {
-    const { engine, f, controller, agent, run } = setup(t);
+    const { h, engine, f, controller, agent, run } = setup(t);
     const original = engine.summarize.bind(engine);
     let called = false;
     engine.summarize = async (...args) => {
@@ -181,6 +182,9 @@ for (const reason of ["new input", "abort", "stand down"]) {
     await run();
     await Promise.allSettled([...engine.pendingCuts]);
     assert.ok(called);
+    if (reason === "new input") {
+      assert.deepEqual(decisions(h).filter(r => r.phase === "cut-skip").map(r => r.reason), ["seq-advanced"]);
+    }
     assert.equal(f.summaries().length, 0);
     assert.deepEqual(f.session.surface.nodes.slice(0, before.length), before);
     assert.equal(engine.stateFor(agent).warming, false);
@@ -379,6 +383,7 @@ test("a successful mid-turn cut requires both step spacing and fresh growth", as
 
 test("a long tool turn stays bounded and a new turn receives its own budget", async t => {
   const env = setup(t, { tokens: 90000 });
+  env.engine.prestepWaitTimeoutMs = 15000;
   const { f, run, h } = env;
   await run();
   // The first attempt was at step 9. No seventh cut is possible before 57.
@@ -801,4 +806,87 @@ test("mid-turn range skips carry the step that produced them", async t => {
   assert.equal(row?.subReason, "below-chunk-min");
   assert.equal(row.trigger, "mid-turn");
   assert.equal(row.stepEndSeq, seq);
+});
+
+function decisions(h) {
+  return readFileSync(join(h.root, "spine-decisions.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+}
+
+for (const trigger of ["mid-turn", "turn-end"]) {
+  test("two drivers emit one engine row for a committed " + trigger + " step", async t => {
+    const { h, f, agent, engine, controller, run } = setup(t);
+    const other = h.engine({}, "cloud").engine;
+    engine.standDown = other.standDown = () => false;
+    const seq = f.session.seq - 1;
+    const midTurn = trigger === "mid-turn";
+    const drive = owner => owner.runDriverMaintenance(agent, controller.signal, 2, midTurn ? seq : undefined);
+    const summarize = engine.summarize.bind(engine);
+    const entered = Promise.withResolvers();
+    const resume = Promise.withResolvers();
+    engine.summarize = async (...args) => {
+      entered.resolve();
+      await resume.promise;
+      return summarize(...args);
+    };
+    const first = midTurn ? run() : drive(engine);
+    try {
+      await Promise.race([entered.promise, first.then(() => assert.fail("expected a cut"))]);
+      await drive(other);
+    } finally {
+      resume.resolve();
+      await first;
+    }
+    assert.ok(f.summaries().length > 0, h.warnings.join("\n"));
+    await drive(other);
+    const rows = decisions(h).filter(row => row.phase === "engine");
+    assert.deepEqual(rows.map(row => [row.sid, row.trigger, row.stepEndSeq]), [[f.session.id, trigger, seq]]);
+    if (midTurn) {
+      await other.runTurnStoppingMaintenance(agent, controller.signal, 2);
+      assert.ok(decisions(h).some(row => row.phase === "engine" && row.trigger === "turn-end"));
+    }
+  });
+}
+
+test("an uncommitted driver error permits another engine to retry the same step", async t => {
+  const { h, f, agent, engine, controller } = setup(t);
+  const other = h.engine({}, "cloud").engine;
+  engine.standDown = other.standDown = () => false;
+  engine.summarize = async () => { throw Error("fixture refusal"); };
+  await engine.runTurnStoppingMaintenance(agent, controller.signal, 2);
+  assert.equal(f.summaries().length, 0);
+  await other.runTurnStoppingMaintenance(agent, controller.signal, 2);
+  assert.ok(f.summaries().length > 0, h.warnings.join("\n"));
+  assert.equal(decisions(h).filter(row => row.phase === "engine").length, 2);
+});
+
+test("commit guards record a scoped skip for a stale sequence and step boundary", async t => {
+  const { h, f, engine, agent, controller } = setup(t);
+  const seq = f.session.seq - 1;
+  const chunk = { card: { ok: true, text: "approved" }, end: seq - 1 };
+  for (const stepEndSeq of [seq - 1, seq]) {
+    assert.equal(await engine.commitSelectedSpan(agent, chunk, controller.signal, { stepEndSeq }), false);
+  }
+  assert.deepEqual(decisions(h).filter(r => r.phase === "cut-skip").map(r => [r.stepEndSeq, r.reason]),
+    [[seq - 1, "seq-advanced"], [seq, "step-boundary"]]);
+});
+
+test("a Windows ACL failure trips once and every refused commit reports shadow-fused", async t => {
+  const { h, engine, agent, controller } = setup(t);
+  t.after(() => resetShadowAccessState());
+  assert.ok(appendDecision(h.root, { phase: "fixture" }));
+  resetShadowAccessState();
+  const refusal = () => defaultShadowAccessRunner({
+    path: h.root, kind: "dir", platform: "win32", env: { SystemRoot: "C:\\Windows" },
+    execFile() { throw Object.assign(Error("private message"), { code: "EACCES" }); },
+  });
+  assert.throws(refusal);
+  assert.throws(refusal);
+  for (let n = 0; n < 2; n++) {
+    assert.equal(await engine.commitSelectedSpan(agent, {}, controller.signal), false);
+  }
+  const rows = decisions(h);
+  assert.deepEqual(rows.filter(r => r.phase === "shadow-fuse").map(({ v, ts, ...row }) => row),
+    [{ phase: "shadow-fuse", code: "EACCES", stage: "whoami" }]);
+  assert.deepEqual(rows.filter(r => r.phase === "cut-skip").map(r => r.reason), ["shadow-fused", "shadow-fused"]);
+  assert.ok(!JSON.stringify(rows).includes("private message"));
 });

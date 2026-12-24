@@ -34,7 +34,7 @@ test("active compressor detection only counts supported loading or active fibers
   assert.deepEqual(activeCompactionPeers(ctx), ["billion-context", "bili-native", "dsh-compaction-weave"]);
 });
 
-for (const name of ["bili-native", "billion-context", "dsh-compaction-weave"]) {
+for (const name of ["bili-native", "billion-context", "dsh-compaction-weave", "dsh-lcm", "penro-loop"]) {
 test("preset gate leaves the stock engine untouched while " + name + " is active", () => {
   const runtimes = new Map([["peer", { name, fibers: [{ state: 2 }] }]]);
   const listeners = [];
