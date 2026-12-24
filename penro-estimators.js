@@ -151,12 +151,16 @@ export class SessionEstimators {
   }
 
   onUserTurn() {
-    this.stageCalls = 0;
-    if (this.experimental) {
-      if (!this.missedThisTurn)
-        this.tau = this.baseTau + (this.tau - this.baseTau) * POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY;
-      this.decayFeedback();
+    // Only a turn with a policy evaluation is evidence that work continued
+    // without another miss. Age the penalty once, not once per tool step.
+    const quietWork = !this.paper && !this.experimental && this.stageCalls > 0 &&
+      !this.missedThisTurn && this.archiveMisses > 0;
+    if (quietWork || (this.experimental && !this.missedThisTurn)) {
+      this.tau = this.baseTau + (this.tau - this.baseTau) * POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY;
     }
+    if (quietWork) this.archiveMisses *= POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY;
+    if (this.experimental) this.decayFeedback();
+    this.stageCalls = 0;
     this.missedThisTurn = false;
   }
 
