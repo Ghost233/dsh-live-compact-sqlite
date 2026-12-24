@@ -132,9 +132,28 @@ test("authenticated dock and slash command share one live session and clean up r
   }
   assert.equal((await request("freeze", undefined, x.session.id, null)).statusCode, 401);
   assert.equal((await request("freeze", undefined, "unknown")).statusCode, 404);
-  assert.equal((await request()).body.frozen, false);
-  assert.equal((await request("freeze")).body.frozen, true);
-  assert.match((await run("status")).text, /"frozen":true/);
+  const initial = (await request()).body;
+  assert.equal(initial.frozen, false);
+  assert.equal(initial.cacheReadTokens, null);
+  assert.equal(initial.measuredPromptTokens, null);
+  const state = x.engine.stateFor(x.agent);
+  Object.assign(state, { ingressSavedTokens: 1200, cutSavedTokens: 450, foldSavedTokens: 2100 });
+  for (const usage of [{ inputTokens: 400 }, { inputTokens: 60, cacheReadTokens: 120, cacheWriteTokens: 20 },
+    { inputTokens: 100, cacheReadTokens: 0 }]) {
+    observePrompt(state, { type: "assistant/message", data: { usage } });
+  }
+  const measured = (await request()).body;
+  assert.equal(measured.cacheReadTokens, 120);
+  assert.equal(measured.measuredPromptTokens, 300);
+  assert.equal(measured.cacheHitRate, 0.4);
+  assert.deepEqual(measured.savedByLayer, { offloads: 1200, cuts: 450, folds: 2100 });
+  assert.equal(measured.savedTokens, 3750);
+  const frozen = (await request("freeze")).body;
+  assert.equal(frozen.frozen, true);
+  assert.deepEqual(frozen.savedByLayer, measured.savedByLayer);
+  const receipt = (await run("status")).text;
+  assert.match(receipt, /"frozen":true/);
+  assert.doesNotMatch(receipt, /savedByLayer|measuredPromptTokens|cacheReadTokens/);
   await run("preset paper-v1");
   assert.equal((await request()).body.preset, "paper-v1");
   await run("unfreeze");

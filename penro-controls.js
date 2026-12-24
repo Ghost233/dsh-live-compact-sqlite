@@ -90,15 +90,23 @@ export function observePrompt(state, event) {
   }
 }
 
-export function controlStatus(engine, agent, controller) {
+export function controlStatus(engine, agent, controller, { dock = false } = {}) {
   const state = controller.state;
+  const savedByLayer = {
+    offloads: state.ingressSavedTokens ?? 0, cuts: state.cutSavedTokens ?? 0, folds: state.foldSavedTokens ?? 0,
+  };
   const activeTokens = engine.ctx.tokenMeter.measure(agent.session).totalTokens;
   state.peakTokens = Math.max(state.peakTokens ?? 0, activeTokens);
   return {
     sessionId: state.key, preset: state.preset ?? hybridSettings(engine.liveConfig).penroPreset,
     frozen: !!state.frozen, activeTokens, peakTokens: state.peakTokens,
-    savedTokens: (state.ingressSavedTokens ?? 0) + (state.cutSavedTokens ?? 0) + (state.foldSavedTokens ?? 0),
+    savedTokens: savedByLayer.offloads + savedByLayer.cuts + savedByLayer.folds,
     cacheHitRate: state.promptTokens ? state.cacheReads / state.promptTokens : null,
+    ...(dock ? {
+      savedByLayer,
+      cacheReadTokens: state.promptTokens ? state.cacheReads : null,
+      measuredPromptTokens: state.promptTokens || null,
+    } : {}),
     offloads: state.ingressOffloadCount ?? 0, cuts: state.localCutCount ?? 0,
     folds: state.stageFoldCount ?? 0, nativeCompactions: state.nativeCompactions ?? 0,
     tau: controller.policy.getReuseTau(), offload_q: controller.policy.getOffloadPrior(),

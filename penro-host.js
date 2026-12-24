@@ -250,7 +250,7 @@ function controlsFor(engines, pairing) {
       if (agent?.session?.id !== sessionId || !owns(engine, agent)) continue;
       const controller = sessionController(engine, agent, pairing);
       if (request) changeControls(controller.state, agent, request.action, request.preset);
-      return controlStatus(engine, agent, controller);
+      return controlStatus(engine, agent, controller, { dock: !invokingAgent });
     }
     return null;
   }

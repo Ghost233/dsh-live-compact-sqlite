@@ -9,6 +9,7 @@ const OWNER = { principal: { kind: "owner" } };
 const API = "/api/live-compact/";
 const snapshot = (sessionId = "session-a", extra = {}) => ({ sessionId, preset: "latest", frozen: false,
   activeTokens: 42000, peakTokens: 96000, savedTokens: 54000, cacheHitRate: 0.75,
+  cacheReadTokens: 90000, measuredPromptTokens: 120000, savedByLayer: { offloads: 30000, cuts: 8000, folds: 16000 },
   offloads: 7, cuts: 3, folds: 2, nativeCompactions: 1, tau: 10, offload_q: 0.125, window: 128000, ...extra });
 
 function routesFor(controls = { getStatus: (id) => snapshot(id), action: ({ sessionId }) => snapshot(sessionId) }) {
@@ -150,7 +151,7 @@ const all = (node, match) => Array.isArray(node) ? node.flatMap((child) => all(c
 const button = (tree, label) => all(tree, (node) => node.type === "button" && textOf(node) === label)[0];
 
 // Small hook/DOM contract double: no browser, server, React package, or timers are started.
-function clientHarness({ portal = true, width = 1000 } = {}) {
+function clientHarness({ portal = true, width = 1000, language = "en" } = {}) {
   const hooks = [], effects = [], timers = new Map(), requests = [], listeners = { document: new Map(), window: new Map() };
   let cursor = 0, dirty = false, tree, props = {}, Component, definition, timerId = 0, stopped = false, focused = false;
   const same = (a, b) => a && b && a.length === b.length && a.every((value, i) => Object.is(value, b[i]));
@@ -189,7 +190,11 @@ function clientHarness({ portal = true, width = 1000 } = {}) {
     fetch(url, options) { return new Promise((resolve, reject) => requests.push({ url, options, resolve, reject })); },
   });
   vm.runInContext(clientSource, context);
-  const ctx = { slots: {
+  const dicts = {};
+  const ctx = { locale: { register(name, translations) {
+    dicts[name] = translations;
+    return () => { delete dicts[name]; };
+  } }, slots: {
     inject(name, install) { assert.equal(name, "conversation.composer.dock"); return install(); },
     register(entry, component) { definition = entry; Component = component; return () => { stopped = true; }; },
   }, effect: (install) => install() };
@@ -200,7 +205,7 @@ function clientHarness({ portal = true, width = 1000 } = {}) {
   });
   function render(next = props) {
     props = next; cursor = 0; dirty = false;
-    tree = Component(props);
+    tree = Component({ ...props, t: (key) => dicts[definition.locale][language][key] });
     for (const node of all(tree, (item) => item.props.ref)) {
       node.props.ref.current ??= { getBoundingClientRect: () => ({ left: 50, width: 120, top: 600, bottom: 620 }),
         contains(value) { return value === this; }, focus() { focused = true; } };
@@ -232,6 +237,11 @@ async function openPanel(client) {
   all(client.tree(), (node) => node.props["aria-haspopup"] === "dialog")[0].props.onClick();
   await client.flush();
   return all(client.tree(), (node) => node.props["data-live-compact-popover"])[0];
+}
+async function confirmFreeze(client) {
+  button(client.tree(), "Freeze").props.onClick();
+  await client.flush();
+  button(client.tree(), "Confirm freeze").props.onClick();
 }
 
 test("client source is a plain optional registration function with a separate slot namespace", () => {
@@ -295,13 +305,16 @@ test("pill polls the active session and displays live token and KV cache metrics
 test("popover shows all layers and performs preset, freeze and unfreeze actions", async () => {
   const client = await readyClient();
   const panel = await openPanel(client);
-  for (const label of ["Active / peak tokens", "Saved tokens", "KV cache hit", "L1 offloads", "L2 cuts", "L3 folds", "Native compactions", "τ / offload_q", "Context window"]) {
-    assert.ok(textOf(panel).includes(label));
-  }
-  assert.ok(textOf(panel).includes("10 / 0.125"));
-  for (const preset of ["latest", "paper-v1", "experimental"]) assert.ok(button(panel, preset));
-  button(panel, "paper-v1").props.onClick();
-  button(panel, "paper-v1").props.onClick();
+  for (const label of ["Context window", "Peak", "Estimated savings", "Cache reads / measured input90K / 120K",
+    "Reuse interval (steps)", "Est. reread probability"]) assert.ok(textOf(panel).includes(label), label);
+  assert.deepEqual(all(panel, (n) => n.type === "tr").slice(1).map(row => childrenOf(row).map(textOf)), [
+    ["L1 Offloads", "7", "30K"], ["L2 Local cuts", "3", "8K"],
+    ["L3 Stage folds", "2", "16K"], ["Native compactions", "1", "—"],
+  ]);
+  assert.ok(textOf(panel).includes("12.5%"));
+  for (const preset of ["Latest", "Paper v1", "Experimental"]) assert.ok(button(panel, preset));
+  button(panel, "Paper v1").props.onClick();
+  button(panel, "Paper v1").props.onClick();
   await client.flush();
   assert.equal(client.requests.length, 2, "a rapid duplicate click must not send two mutations");
   assert.deepEqual(JSON.parse(client.requests[1].options.body), { sessionId: "session-a", action: "preset", preset: "paper-v1" });
@@ -310,12 +323,12 @@ test("popover shows all layers and performs preset, freeze and unfreeze actions"
   assert.equal(button(client.tree(), "Freeze").props.disabled, true);
   client.respond(1, snapshot("session-a", { preset: "paper-v1" }));
   await client.flush();
-  assert.equal(button(client.tree(), "paper-v1").props["aria-pressed"], true);
-  button(client.tree(), "Freeze").props.onClick();
+  assert.equal(button(client.tree(), "Paper v1").props["aria-pressed"], true);
+  await confirmFreeze(client);
   assert.equal(JSON.parse(client.requests[2].options.body).action, "freeze");
   client.respond(2, snapshot("session-a", { preset: "paper-v1", frozen: true }));
   await client.flush();
-  assert.match(textOf(client.tree()), /frozen/);
+  assert.match(textOf(all(client.tree(), (n) => n.props["aria-haspopup"] === "dialog")[0]), /frozen/);
   button(client.tree(), "Unfreeze").props.onClick();
   assert.equal(JSON.parse(client.requests[3].options.body).action, "unfreeze");
   client.respond(3, snapshot("session-a", { preset: "paper-v1" }));
@@ -324,12 +337,92 @@ test("popover shows all layers and performs preset, freeze and unfreeze actions"
   client.unmount();
 });
 
+test("opening or dismissing the freeze prompt never sends a mutation", async () => {
+  const client = await readyClient();
+  await openPanel(client);
+  for (const method of ["Cancel", "Escape", "outside"]) {
+    button(client.tree(), "Freeze").props.onClick();
+    await client.flush();
+    assert.ok(button(client.tree(), "Confirm freeze"));
+    if (method === "Cancel") button(client.tree(), "Cancel").props.onClick();
+    else if (method === "Escape") client.emit("document", "keydown", { key: "Escape" });
+    else client.emit("document", "pointerdown", { target: {} });
+    await client.flush();
+    if (method === "outside") await openPanel(client);
+    assert.equal(button(client.tree(), "Confirm freeze"), undefined);
+    assert.ok(button(client.tree(), "Freeze"));
+    assert.equal(client.requests.length, 1);
+  }
+  button(client.tree(), "Freeze").props.onClick();
+  await client.flush();
+  client.render(liveProps("session-b"));
+  client.respond(1, snapshot("session-b"));
+  await client.flush();
+  const panel = await openPanel(client);
+  assert.equal(button(panel, "Confirm freeze"), undefined);
+  assert.ok(client.requests.every(r => !r.options.body));
+  client.unmount();
+});
+
+test("Chinese dock labels keep the reading inline and send the original preset identifiers", async () => {
+  const client = await readyClient({ width: 350, language: "zh" });
+  const trigger = all(client.tree(), (n) => n.props["aria-haspopup"] === "dialog")[0];
+  assert.equal(textOf(trigger), "42K / 96K · −54K · 命中 75%");
+  assert.match(trigger.props.title, /当前用量 42K · 峰值 96K · 上下文窗口 128K/);
+  assert.equal(all(trigger, (n) => n.type === "svg" && n.props["aria-hidden"]).length, 1);
+  const panel = await openPanel(client);
+  assert.equal(panel.props["aria-label"], "会话压缩");
+  assert.equal(panel.props.tabIndex, -1);
+  assert.ok(textOf(panel).includes("处理次数13"));
+  for (const key of ["上下文窗口", "峰值", "预计节省", "缓存读取 / 统计输入", "L1 入站归档", "L2 本地小切", "L3 阶段折叠",
+    "原生压缩", "会话预设", "复用间隔", "预计回读概率", "暂停压缩"]) assert.ok(textOf(panel).includes(key), key);
+  assert.doesNotMatch(textOf(panel), /offload_q|Freeze|paper-v1|latest|experimental/);
+  const bars = all(panel, (n) => n.props.className === "lc-track");
+  assert.deepEqual(bars.map((n) => n.props.children[0].props.style.width), ["32.8125%"]);
+  button(panel, "论文版").props.onClick();
+  await client.flush();
+  assert.equal(JSON.parse(client.requests[1].options.body).preset, "paper-v1");
+  client.respond(1, { error: "Forbidden" }, 403);
+  await client.flush();
+  assert.match(textOf(client.tree()), /仅会话所有者可更改设置/);
+  button(client.tree(), "暂停压缩").props.onClick();
+  await client.flush();
+  assert.equal(client.requests.length, 2);
+  button(client.tree(), "确认暂停").props.onClick();
+  assert.equal(JSON.parse(client.requests[2].options.body).action, "freeze");
+  client.respond(2, snapshot("session-a", { frozen: true }));
+  await client.flush();
+  assert.ok(button(client.tree(), "恢复压缩"));
+  assert.match(textOf(client.tree()), /已暂停/);
+  client.unmount();
+});
+
+test("missing usage does not imply a zero hit rate or a full window", async () => {
+  const client = clientHarness();
+  client.render(liveProps());
+  client.respond(0, snapshot("session-a", { window: null, cacheHitRate: null,
+    cacheReadTokens: undefined, measuredPromptTokens: undefined, savedByLayer: undefined,
+    offloads: 0, cuts: 0, folds: 0, nativeCompactions: 0 }));
+  await client.flush();
+  const panel = await openPanel(client);
+  assert.equal(all(panel, (n) => n.props.className?.includes("lc-track")).length, 0);
+  assert.ok(textOf(panel).includes("Cache reads / measured input—"));
+  assert.deepEqual(all(panel, (n) => n.type === "td").map(textOf), ["0", "—", "0", "—", "0", "—", "0", "—"]);
+  client.tick();
+  client.respond(1, snapshot("session-a", { window: 20000, cacheHitRate: 0, cacheReadTokens: 0 }));
+  await client.flush();
+  const bars = all(client.tree(), (n) => n.props.className === "lc-track");
+  assert.deepEqual(bars.map((n) => n.props.children[0].props.style.width), ["100%"]);
+  assert.ok(textOf(client.tree()).includes("Cache reads / measured input0 / 120K"));
+  client.unmount();
+});
+
 test("late polls cannot undo actions and polling pauses while an action is pending", async () => {
   const client = await readyClient();
   client.tick();
   const polling = client.requests[1];
   await openPanel(client);
-  button(client.tree(), "experimental").props.onClick();
+  button(client.tree(), "Experimental").props.onClick();
   assert.equal(polling.options.signal.aborted, true);
   client.tick();
   assert.equal(client.requests.length, 3);
@@ -337,7 +430,7 @@ test("late polls cannot undo actions and polling pauses while an action is pendi
   await client.flush();
   client.respond(1, snapshot());
   await client.flush();
-  assert.equal(button(client.tree(), "experimental").props["aria-pressed"], true);
+  assert.equal(button(client.tree(), "Experimental").props["aria-pressed"], true);
   client.unmount();
 });
 
@@ -352,7 +445,7 @@ test("session changes abort pending reads and mutations and reject their late re
   await client.flush();
   assert.match(textOf(client.tree()), /8K \/ 96K/);
   await openPanel(client);
-  button(client.tree(), "Freeze").props.onClick();
+  await confirmFreeze(client);
   client.render(liveProps("session-c"));
   assert.equal(client.requests[2].options.signal.aborted, true);
   assert.equal(client.tree(), null);
@@ -360,7 +453,7 @@ test("session changes abort pending reads and mutations and reject their late re
   client.respond(3, snapshot("session-c", { activeTokens: 9000 }));
   await client.flush();
   assert.match(textOf(client.tree()), /9K \/ 96K/);
-  assert.doesNotMatch(textOf(client.tree()), /frozen/);
+  assert.doesNotMatch(textOf(all(client.tree(), (n) => n.props["aria-haspopup"] === "dialog")[0]), /frozen/);
   client.unmount();
 });
 
@@ -385,12 +478,12 @@ test("hidden documents pause polling and unavailable sessions hide the pill", as
 test("failed actions leave the last status visible and expose a recoverable error", async () => {
   const client = await readyClient();
   await openPanel(client);
-  button(client.tree(), "Freeze").props.onClick();
+  await confirmFreeze(client);
   client.respond(1, { error: "Try the action again" }, 500);
   await client.flush();
-  assert.equal(all(client.tree(), (node) => node.props.role === "alert").map(textOf).join(""), "Try the action again");
+  assert.equal(all(client.tree(), (node) => node.props.role === "alert").map(textOf).join(""), "Update failed. Try again.");
   assert.ok(button(client.tree(), "Freeze"));
-  button(client.tree(), "Freeze").props.onClick();
+  await confirmFreeze(client);
   client.respond(2, snapshot("session-a", { frozen: true }));
   await client.flush();
   assert.equal(all(client.tree(), (node) => node.props.role === "alert").length, 0);
