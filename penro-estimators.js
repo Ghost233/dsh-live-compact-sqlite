@@ -1,4 +1,4 @@
-// Derived from Penro Loop v1.1.0 by Xiangjin Xie (muzhi-xie/penro-loop).
+// Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 /**
  * Bounded Cold-Start & Online-Adaptive Estimators for Penro Loop paper-v1
@@ -36,6 +36,7 @@ export const POLICY_PRIORS = {
   PAYBACK_TAU_MULT: 3,
   ERROR_INGRESS_FLOOR_TOKENS: 8000,
   OFFLOAD_Q_MAX: 0.85, // upper bound on offload re-read probability
+  MAX_CARRY_STEPS: 128,
 
   INIT_COMPACT_OUT: 1000, // cold-start compaction output tokens
   COMPACT_OUT_MIN: 300, // lower bound on expected compaction output
@@ -235,7 +236,7 @@ export class SessionEstimators {
   /** Updates compaction output & ratios; ignores pure-delete (summaryTokens=0) so ratios never collapse to 0. */
   observeCompaction(obs) {
     if (this.experimental && this.intervalSteps > 0) {
-      this.carrySteps = 0.7 * this.carrySteps + 0.3 * Math.min(128, this.intervalSteps);
+      this.carrySteps = 0.7 * this.carrySteps + 0.3 * Math.min(POLICY_PRIORS.MAX_CARRY_STEPS, this.intervalSteps);
       this.intervalSteps = 0;
     }
     if (

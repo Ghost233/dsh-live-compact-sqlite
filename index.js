@@ -13,7 +13,8 @@
  * Above 650000, small cuts stop for the host gate.
  */
 import { appendOnlyReason } from "./penro-route.js";
-import { installHybrid, owns } from "./penro-host.js";
+import { installHybrid, installControls, owns } from "./penro-host.js";
+import { observePrompt, readControls } from "./penro-controls.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -365,6 +366,49 @@ const MID_TURN_MAX_CUTS = 6;
 const MID_TURN_REWRITE_LIMIT = 96000;
 const MID_TURN_PREFIX_FLOOR = 16000;
 const MID_TURN_REPEAT_GAIN = 20000;
+
+// The pre-step hook and the maintenance job have different lifetimes: an
+// aborted hook may return while its job is still finishing a replacement.
+// Track both across engine instances, retaining only committed watermarks.
+const stepReservations = {
+  prestep: new Map(),
+  "mid-turn": new Map(),
+  "turn-end": new Map(),
+};
+const MAX_STEP_RESERVATIONS = 128;
+
+function reserveStep(session, phase, seq) {
+  const claims = stepReservations[phase];
+  const key = session.id || session;
+  const previous = claims.get(key);
+  if (previous?.active || (previous && seq <= previous.seq)) return null;
+  const claim = {
+    active: true, seq, committed: false,
+    finish() {
+      if (!claim.active) return;
+      claim.active = false;
+      // Store only the sequence, never the closure over the previous claim.
+      if (claim.committed) claims.set(key, { seq });
+      else if (previous) claims.set(key, previous);
+      else claims.delete(key);
+      while (claims.size > MAX_STEP_RESERVATIONS) {
+        const idle = [...claims].find(([, entry]) => !entry.active);
+        if (!idle) break;
+        claims.delete(idle[0]);
+      }
+    },
+  };
+  claims.delete(key);
+  claims.set(key, claim);
+  return claim;
+}
+
+// Older hosts can supply a turn boundary without any step/end. Never
+// attribute such a turn to a step from the preceding turn.
+function turnMaintenanceSeq(events, session) {
+  const boundary = events.findLast(event => event?.type === "step/end" || event?.type === "turn/start");
+  return boundary?.seq ?? latestCompletedTurnEnd(events)?.seq ?? session.seq - 1;
+}
 
 // A single pre-step cut is charged the full suffix after the retained prefix
 // (the same basis as flushDrainStats). Include the framed card and host overhead.
@@ -2491,38 +2535,59 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         this.clearSessionTables();
         closeAllSqliteStores();
       });
+      const pairing = {
+        before: toolPairingBalancedBefore, after: toolPairingBalancedAfter,
+        genuineUser: (session, seq) => classifyUserEvent(session, seq).isGenuineUserBoundary,
+        createUserMessage, checkpoint: makeSpineCheckpoint, liveAgent: liveAgentOf,
+        isAgentLoopRequest, markAgentLoopRequest, visibleTodoUpdates, protectedTodoIndex,
+      };
       const bindHybrid = () => {
         if (this.disposed) return;
         this.removeHybrid?.();
         this.removeHybrid = undefined;
         try {
-          this.removeHybrid = installHybrid(this, {
-            before: toolPairingBalancedBefore, after: toolPairingBalancedAfter,
-            genuineUser: (session, seq) => classifyUserEvent(session, seq).isGenuineUserBoundary,
-            createUserMessage, checkpoint: makeSpineCheckpoint, liveAgent: liveAgentOf,
-            isAgentLoopRequest, markAgentLoopRequest, visibleTodoUpdates, protectedTodoIndex,
-          });
+          this.removeHybrid = installHybrid(this, pairing);
         } catch (error) {
           ctx.logger?.warn?.("Live Compact tools unavailable: " + error.message);
         }
       };
+      const bindControls = () => {
+        if (this.disposed) return;
+        this.removeControls?.();
+        this.removeControls = installControls(this, pairing);
+      };
+      let controlsQueued = false;
+      bindControls();
       bindHybrid();
       ctx.on("internal/service", name => {
         if (name === "tools" || name === "llm") bindHybrid();
+        // Service publishes itself from super(), before a CommandRuntime or
+        // WebServer subclass has initialized its own registration tables.
+        if (!controlsQueued && (name === "commands" || name === "webServer")) {
+          controlsQueued = true;
+          queueMicrotask(() => {
+            controlsQueued = false;
+            bindControls();
+          });
+        }
       });
       ctx.on("session/event", (session, event) => {
         try {
-          if (this.standDown?.()) return;
+          if (this.standDown?.()) {
+            this.sessionState.get(session.id)?.penro?.cancelCorrection();
+            return;
+          }
           this.noteEvent(session, event);
           const state = this.sessionState.get(session.id);
           observeUsage(state, session, event);
+          observePrompt(state, event);
           const penro = state?.penro;
           // Our checkpoint hooks apply the measured delta after append returns.
           // A synchronous session/event must not discard the provider baseline first.
           if (event.surfaceOp?.op === "replace" && !isCheckpointKind(event.data?.source?.kind))
             penro?.onSurfaceChanged?.();
           penro?.observe(event, session);
-          if (!hybridSettings(this.liveConfig).localCut) return;
+          if (state?.frozen || !hybridSettings(this.liveConfig).localCut) return;
           if (event?.type === "turn/end" && isCuttableTurnEnd(event)) {
             const state = this.sessionState.get(sessionKey({ session }));
             const liveAgent = liveAgentOf(state);
@@ -2548,7 +2613,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           job = new Promise((resolve) => {
             scheduleImmediate(() => {
               try {
-                if (this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
+                if (state?.frozen || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
                 const current = this.cachedCaptureFor(session, event);
                 if (!current || current.retryable) {
                   const record = this.captureOne(session, event);
@@ -2581,7 +2646,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (status !== "idle" || !hybridSettings(this.liveConfig).localCut) return;
         if (this.standDown?.()) return;
         const state = this.stateFor(agent);
-        if (state.turnEndScheduled) return;
+        if (state.frozen || state.turnEndScheduled) return;
         const events = agent.session.snapshotEvents();
         if (state.turnEndSeq <= state.lastMaintenanceTurnEndSeq && latestTurnCompleted(events)) {
           const completed = latestCompletedTurnEnd(events);
@@ -2605,7 +2670,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (!settings.localCut || process.env.SPINE_MID_TURN === "0" || !this.config.auto || !signal || signal.aborted ||
             agent.status !== "running" || this.standDown()) return admit();
         const state = this.stateFor(agent);
-        if (state.warming || state.stepCheck) return admit();
+        if (state.frozen || state.warming || state.stepCheck) return admit();
         const check = { signal, revision: agent.session.seq, cleared: false };
         state.stepCheck = check;
         try {
@@ -2789,6 +2854,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
     state = {
       key,
+      ...readControls(key, this.ctx?.logger),
       liveAgent: toLiveRef(agent),
       opPin: null,
       opPinCount: 0,
@@ -2823,6 +2889,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!hybridSettings(this.liveConfig).localCut) return false;
     if (this.standDown?.()) return;
     const state = this.stateFor(agent);
+    if (state.frozen) return false;
     const boundaryCompleted = Number.isInteger(state.turnEndSeq) && state.turnEndSeq >= 0;
     if (!latestTurnCompleted(events) && !boundaryCompleted) return;
     if (state.warming) {
@@ -2880,6 +2947,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!hybridSettings(this.liveConfig).localCut) return false;
     const { session } = agent;
     const state = this.stateFor(agent);
+    if (state.frozen) return false;
     if (signal.aborted || this.disposed || this.standDown() || agent.status !== "running" ||
         agent.inbox?.nextStep?.length || agent.inbox?.nextTurn?.length ||
         state.warming || state.maintenanceJob || state.retryScheduled || state.pendingMaintenance ||
@@ -2906,16 +2974,22 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!(totalTokens >= URGENT_TOKENS && totalTokens >= settings.minTokens &&
           totalTokens > settings.keepRoundTokens && totalTokens < settings.bigGate) ||
         !cutOk(toolPairingBalancedAfter, session, tool.seq)) return;
-    // Back off even after an unprofitable attempt. Failed writes never spend
-    // the successful-cut budget or consume the turn-end retry counter.
-    budget.charges = charges;
-    budget.spent = spent;
-    budget.step = step;
-    state.midTurnBudget = budget;
-    budget.nextStep = step + MID_TURN_STEP_GAP;
-    state.lastMidStepSeq = end.seq;
-    const timeout = AbortSignal.timeout(this.prestepWaitTimeoutMs ?? PRESTEP_WAIT_TIMEOUT_MS);
-    await this.runDriverMaintenance(agent, AbortSignal.any([signal, timeout]), turn, end.seq);
+    const admission = reserveStep(session, "prestep", end.seq);
+    if (!admission) return;
+    try {
+      // Back off even after an unprofitable attempt. Failed writes never spend
+      // the successful-cut budget or consume the turn-end retry counter.
+      budget.charges = charges;
+      budget.spent = spent;
+      budget.step = step;
+      state.midTurnBudget = budget;
+      budget.nextStep = step + MID_TURN_STEP_GAP;
+      state.lastMidStepSeq = end.seq;
+      const timeout = AbortSignal.timeout(this.prestepWaitTimeoutMs ?? PRESTEP_WAIT_TIMEOUT_MS);
+      admission.committed = await this.runDriverMaintenance(agent, AbortSignal.any([signal, timeout]), turn, end.seq);
+    } finally {
+      admission.finish();
+    }
   }
 
   async runTurnStoppingMaintenance(agent, signal, turn) {
@@ -2927,6 +3001,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const midTurn = stepEndSeq !== undefined;
     if (this.standDown?.() || signal?.aborted) return;
     const state = this.stateFor(agent);
+    if (state.frozen) return false;
     if (state.warming) {
       state.turnEndPending = true;
       return;
@@ -2945,10 +3020,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     let job;
     job = (async () => {
       await null;
-      let observation;
+      let observation, reservation;
       let outcome = false;
       try {
-        if (!hybridSettings(this.liveConfig).localCut) return false;
+        if (state.frozen || !hybridSettings(this.liveConfig).localCut) return false;
         const settings = readSettings(this.liveConfig);
         const events = agent.session.snapshotEvents();
         const start = latestTurnStart(events);
@@ -2959,6 +3034,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const stoppingSeq = stoppingEnd?.seq;
         if (midTurn && (agent.session.seq !== stepEndSeq + 1 || stoppingEnd ||
             start?.data?.turn !== turn)) return false;
+        reservation = reserveStep(agent.session, midTurn ? "mid-turn" : "turn-end",
+          stepEndSeq ?? turnMaintenanceSeq(events, agent.session));
+        if (!reservation) return false;
         observation = startMaintenanceStatus(state, turn ?? stoppingEnd?.data?.turn, stoppingSeq, stepEndSeq);
         if (Number.isInteger(stoppingSeq)) {
           state.turnEndSeq = Number.isInteger(state.turnEndSeq) ? Math.max(state.turnEndSeq, stoppingSeq) : stoppingSeq;
@@ -2985,7 +3063,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           ? turn : undefined;
         if (midTurn && (stoppingTurn === undefined || agent.session.seq !== stepEndSeq + 1 || catchup.failed)) return false;
         outcome = await this.finishTurn(agent, events, {
-          stepEndSeq,
+          stepEndSeq, reservation,
           maintenanceRetry: true,
           skipCapture: true,
           stoppingTurn,
@@ -2996,11 +3074,13 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           state.lastStoppingTurnStartSeq = stoppingStartSeq ?? -1;
         }
         if (!midTurn && stoppingTurn !== undefined) this.queueOutputRecovery(agent, signal, stoppingTurn, events);
+        return reservation.committed;
       } catch (error) {
         if (maintenanceAbort.signal.aborted) markObservationCancelled(observation, "maintenance-aborted");
         else setObservationReason(observation, (error instanceof Error ? error.message : String(error)) || "maintenance-error");
         throw error;
       } finally {
+        reservation?.finish();
         endMaintenanceStatus(observation, outcome, maintenanceAbort.signal);
         this.unpinLiveAgent(state);
         signal?.removeEventListener("abort", forwardAbort);
@@ -3020,7 +3100,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     })();
     state.maintenanceJob = job;
     this.pendingCuts.add(job);
-    if (!signal) await job;
+    if (!signal) return job;
     else {
       let abort;
       const aborted = new Promise((resolve) => {
@@ -3028,7 +3108,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (signal.aborted) resolve();
         else signal.addEventListener("abort", abort, { once: true });
       });
-      try { await Promise.race([job, aborted]); }
+      try { return await Promise.race([job, aborted]); }
       finally { signal.removeEventListener("abort", abort); }
     }
   }
@@ -3091,6 +3171,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!hybridSettings(this.liveConfig).localCut) return false;
     if (this.standDown?.()) return;
     const state = this.stateFor(agent);
+    if (state.frozen) return false;
     if (Number.isInteger(seq)) {
       if (seq >= state.turnEndSeq && boundaryEvent) state.turnEndEvent = boundaryEvent;
       state.turnEndSeq = Math.max(state.turnEndSeq, seq);
@@ -3099,7 +3180,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     state.turnEndScheduled = true;
     scheduleImmediate(async () => {
       state.turnEndScheduled = false;
-      if (this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
+      if (state.frozen || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
       // `turn/end` is the host's persisted turn boundary.  Some CLI agents
       // expose `whenIdle()` but never resolve it after disposal, and DSH does
       // not emit a matching `agent/status=idle`.  Waiting here would hold the
@@ -3191,7 +3272,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   scheduleCaptureCatchup(agent, events, settings, options = {}) {
-    if (!hybridSettings(this.liveConfig).localCut) return { finished: true, progressed: false, retryRequested: false };
+    if (this.sessionState?.get(sessionKey(agent))?.frozen || !hybridSettings(this.liveConfig).localCut) return { finished: true, progressed: false, retryRequested: false };
     this.pendingCatchups ||= new Map();
     this.pendingCatchupJobs ||= new Set();
     this.pendingCuts ||= new Set();
@@ -3255,7 +3336,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     scheduleImmediate(() => {
       task.scheduled = false;
       try {
-        if (task.finished || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
+        if (this.sessionState?.get(sessionKey(task.agent))?.frozen || task.finished || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
           this.finishCaptureCatchup(task);
           return;
         }
@@ -3373,6 +3454,11 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       return;
     }
     const state = this.stateFor(task.agent);
+    if (state.frozen) {
+      state.turnEndPending = false;
+      if (!state.maintenanceOwner) state.pendingMaintenance = state.warming = false;
+      return;
+    }
     if (!this.standDown?.() &&
         (task.captureBlocked || task.retryRequested || task.maintenanceRequested)) {
       // Keep the lifecycle visibly warming until the scheduled retry has
@@ -3408,7 +3494,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   scheduleMaintenanceRetry(agent) {
-    if (this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
+    if (this.sessionState?.get(sessionKey(agent))?.frozen || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
     const state = this.stateFor(agent);
     if (state.maintenanceOwner) {
       state.turnEndPending = true;
@@ -3420,7 +3506,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     state.retryScheduled = true;
     scheduleImmediate(() => {
       state.retryScheduled = false;
-      if (this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
+      if (this.sessionState?.get(sessionKey(agent))?.frozen || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
         state.pendingMaintenance = false;
         state.retryRequestedDuringJob = null;
         state.warming = false;
@@ -3484,6 +3570,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
     const settings = readSettings(this.liveConfig);
     const state = this.stateFor(agent);
+    if (state.frozen) return false;
     if (this.appendOnlyGuard(agent)) {
       setObservationReason(options.observation, "append-only");
       return false;
@@ -3498,10 +3585,17 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const signal = AbortSignal.any([timeoutSignal, state.maintenanceAbort.signal]);
     const abortReason = () => (timeoutSignal.aborted ? "timeout" : "maintenance-aborted");
     let observation = options.observation;
+    let reservation = options.reservation;
     let outcome = false;
     try {
       let maintenanceCompleted = false;
       const ev = events || agent.session.snapshotEvents();
+      // The persisted turn/end bridge and capture retries bypass the driver.
+      if (!reservation && (options.deferCapture || options.maintenanceRetry)) {
+        reservation = reserveStep(agent.session, midTurn ? "mid-turn" : "turn-end",
+          options.stepEndSeq ?? turnMaintenanceSeq(ev, agent.session));
+        if (!reservation) return false;
+      }
       if (!observation) {
         const boundary = latestCompletedTurnEnd(ev) || state.turnEndEvent;
         observation = startMaintenanceStatus(state, boundary?.data?.turn, boundary?.seq);
@@ -3567,7 +3661,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const runMaintenance = options.stoppingTurn !== undefined ? (job) => job() : agent.runMaintenance.bind(agent);
         await runMaintenance(async (agentSignal) => {
           enteredMaintenance = true;
-          if (!hybridSettings(this.liveConfig).localCut) return;
+          if (state.frozen || !hybridSettings(this.liveConfig).localCut) return;
           if (this.standDown?.()) {
             stoodDown = true;
             setObservationReason(observation, "stand-down");
@@ -3654,7 +3748,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             !effectiveTurnEndMinGain ? "pressure-or-unverified-route" :
             proxy ? "proxy-cache" : local ? "explicit-local" : "cloud";
           this.recordDecision(state, {
-            phase: "engine", cacheEconomicsActive, appendOnlyGuard: false,
+            phase: "engine", trigger: midTurn ? "mid-turn" : "turn-end",
+            stepEndSeq: options.stepEndSeq ?? reservation?.seq,
+            cacheEconomicsActive, appendOnlyGuard: false,
             configuredTurnEndMinGain, effectiveTurnEndMinGain, gainGuardReason,
             engine: resolved.engine,
             source: resolved.source,
@@ -3663,10 +3759,17 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             catalogReady: this.catalogCache.length > 0,
           });
           const drainNotes = [];
+          const skipPass = (reason) => this.recordDecision(state, {
+            phase: "cut-skip", reason, trigger: midTurn ? "mid-turn" : "turn-end",
+            stepEndSeq: options.stepEndSeq ?? reservation?.seq, drain,
+          });
           let maintenanceFailed = false;
           for (let pass = 0; pass < 8; pass += 1) {
             const measured = measurement;
-            if (drain && measured.totalTokens <= settings.keepRoundTokens) break;
+            if (drain && measured.totalTokens <= settings.keepRoundTokens) {
+              if (!pass) skipPass("keep-round-tokens");
+              break;
+            }
             let historicalRetryable = false;
             const turnEndMinGain = pass === 0 ? effectiveTurnEndMinGain : 0;
             const turnEnd = turnEndMinGain > 0 ? { minGain: turnEndMinGain, id: CompactionId(randomUUID()) } : null;
@@ -3722,6 +3825,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               // transiently unreadable historical round behind the floor,
               // even after the retry scheduling budget is exhausted.
               maintenanceFailed = true;
+              skipPass("historical-raw-retryable");
               setObservationReason(observation, "historical-raw-retryable");
               break;
             }
@@ -3747,7 +3851,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               break;
             }
             const tailBeyondKept = chunk.after - (chunk.keptTokens || 0);
-            if (!drain && tailBeyondKept > MAX_TAIL && measured.totalTokens < URGENT_TOKENS) break;
+            if (!drain && tailBeyondKept > MAX_TAIL && measured.totalTokens < URGENT_TOKENS) {
+              skipPass("tail-too-large");
+              break;
+            }
             const before = measured.totalTokens;
             const budget = midTurn ? state.midTurnBudget : null;
             if (midTurn) {
@@ -3769,7 +3876,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               state.approvedCard = chunk.card;
               const committed = await this.commitSelectedSpan(agent, chunk, op, {
                 drain, turn: options.stoppingTurn, totalTokens: before, stepEndSeq: options.stepEndSeq,
-                midTurnBudget: budget,
+                midTurnBudget: budget, reservation,
                 turnEnd,
               });
               if (committed === CUT_SKIPPED || !hybridSettings(this.liveConfig).localCut) break;
@@ -3895,6 +4002,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       else setObservationReason(observation, (error instanceof Error ? error.message : String(error)) || "maintenance-error");
       throw error;
     } finally {
+      if (!options.reservation) reservation?.finish();
       if (outcome !== true && outcome !== null && signal.aborted) {
         markObservationCancelled(observation, abortReason());
       }
@@ -3933,16 +4041,32 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   async commitSelectedSpan(agent, chunk, signal, options = {}) {
-    if (!hybridSettings(this.liveConfig).localCut) return false;
-    if (this.standDown?.()) return false;
-    signal?.throwIfAborted();
     const session = agent.session;
-    if (this.appendOnlyGuard?.(agent)) return false;
+    let state = this.sessionState?.get(sessionKey(agent));
+    const midTurn = options.stepEndSeq !== undefined;
+    const skip = (reason) => {
+      this.recordDecision?.(state ?? { key: sessionKey(agent) }, {
+        phase: "cut-skip", trigger: midTurn ? "mid-turn" : "turn-end",
+        stepEndSeq: options.stepEndSeq ?? options.reservation?.seq,
+        reason, drain: options.drain === true,
+      });
+      return false;
+    };
+    const blocked = () => {
+      if (state?.frozen) return "frozen";
+      if (!hybridSettings(this.liveConfig).localCut) return "local-cut-disabled";
+      if (this.standDown?.()) return "stand-down";
+      if (this.appendOnlyGuard?.(agent)) return "append-only";
+      if (shadowAccessFused()) return "shadow-fused";
+    };
+    const initialBlock = blocked();
+    if (initialBlock) return skip(initialBlock);
+    signal?.throwIfAborted();
     if (chunk.card?.ok !== true || !chunk.card.text) throw new Error("spine: approved card missing; leaving the span");
     const retaining = chunk.retainAfter !== undefined;
     const revision = options.stepEndSeq !== undefined ? options.stepEndSeq + 1 : retaining ? session.seq : undefined;
-    if (revision !== undefined && session.seq !== revision) return false;
-    if (options.stepEndSeq !== undefined && chunk.end >= options.stepEndSeq - 1) return false;
+    if (revision !== undefined && session.seq !== revision) return skip("seq-advanced");
+    if (options.stepEndSeq !== undefined && chunk.end >= options.stepEndSeq - 1) return skip("step-boundary");
     const assertCurrentSpan = (expected) => {
       const nodes = session.surface.nodes;
       const start = nodes.indexOf(chunk.start);
@@ -4119,7 +4243,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const destExistedBefore = Boolean(writtenShadowFile && (existsSync(writtenShadowFile) || existsSync(`${writtenShadowFile}.pending`)));
     const liveCompact = { card, pendingCut: true, backupWritten: false };
     let backupOwnedByCommit = false;
-    const state = typeof this.stateFor === "function" ? this.stateFor(agent) : null;
+    state ??= this.stateFor?.(agent);
     const compactionId = options.turnEnd?.id ?? CompactionId(randomUUID());
     const source = spineCheckpointSource(compactionId, card.rawPaths || [], card.shadowFile);
     const localPointers = source.backupName ? checkpointPointers(compactionId, messages) : null;
@@ -4142,7 +4266,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (writtenShadowFile) {
       pendingRegistered = registerLivePendingBackup(writtenShadowFile);
       if (!pendingRegistered) {
-        return false;
+        return skip("backup-pending");
       }
       if (state) {
         state.pendingLocalCutPaths ||= new Set();
@@ -4156,22 +4280,24 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       }, agent, signal);
       backupOwnedByCommit = liveCompact.backupWritten === true || (!destExistedBefore && Boolean(summarized));
       signal?.throwIfAborted();
-      if (this.appendOnlyGuard?.(agent) || !hybridSettings(this.liveConfig).localCut || this.standDown?.() || (revision !== undefined && session.seq !== revision) ||
-          (options.stepEndSeq !== undefined && (agent.status !== "running" ||
-            agent.inbox?.nextStep?.length || agent.inbox?.nextTurn?.length))) return false;
+      const postBlock = blocked();
+      if (postBlock) return skip(postBlock);
+      if (revision !== undefined && session.seq !== revision) return skip("seq-advanced");
+      if (midTurn && (agent.status !== "running" ||
+          agent.inbox?.nextStep?.length || agent.inbox?.nextTurn?.length)) return skip("step-interrupted");
       assertCurrentSpan(shadowedSeqs);
-      if (card?.needsBackup && writtenShadowFile && !existsSync(writtenShadowFile)) return false;
+      if (card?.needsBackup && writtenShadowFile && !existsSync(writtenShadowFile)) return skip("backup-missing");
       // Re-check every selected toolCallId AFTER await this.summarize() against
       // the CURRENT configured shadow root so a root switch, conflicting event,
       // or missing-file refusal during the save cancels BOTH ordinary and
       // historical cuts before appending a checkpoint.
       const configuredDirPost = sessionDir(shadowDirectory(), session.id || DEFAULT_KEY);
-      if (writtenShadowFile && dirname(writtenShadowFile) !== configuredDirPost) return false;
-      if ((card?.rawPaths || []).some((rawPath) => rawPath && dirname(rawPath) !== configuredDirPost)) return false;
+      if (writtenShadowFile && dirname(writtenShadowFile) !== configuredDirPost) return skip("shadow-root-changed");
+      if ((card?.rawPaths || []).some((rawPath) => rawPath && dirname(rawPath) !== configuredDirPost)) return skip("shadow-root-changed");
       if (selectedRawChecks.size) {
         const postSurfaceTexts = typeof this.surfaceTextsById === "function" ? this.surfaceTextsById(session) : new Map();
         for (const [id, earlier] of selectedRawChecks) {
-          if (this.permanentRawRefusalFor?.(session, id)) return false;
+          if (this.permanentRawRefusalFor?.(session, id)) return skip("raw-refused");
           const currentCached = this.rawSeen?.get(this.rawKey(session, id));
           if (currentCached && !currentCached.ok) {
             if (currentCached.retryable === true) {
@@ -4179,16 +4305,16 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               missing.retryable = true;
               throw missing;
             }
-            return false;
+            return skip("raw-unavailable");
           }
-          if (earlier?.path && earlier.path !== join(configuredDirPost, rawName(id))) return false;
-          if (typeof this.matchesTrustedRawIdentity === "function" && !this.matchesTrustedRawIdentity(session, id, earlier)) return false;
+          if (earlier?.path && earlier.path !== join(configuredDirPost, rawName(id))) return skip("raw-path-changed");
+          if (typeof this.matchesTrustedRawIdentity === "function" && !this.matchesTrustedRawIdentity(session, id, earlier)) return skip("raw-identity-changed");
           const postSurfaceState = this.inspectVisibleSurface?.(id, earlier, postSurfaceTexts, session) || "ok";
           if (postSurfaceState === "contradicted") {
             const refused = { ok: false, reason: "duplicate-tool-call-id", toolCallId: id, retryable: false };
             this.notePermanentRawRefusal?.(session, id, refused);
             this.rawSeen?.set(this.rawKey(session, id), refused);
-            return false;
+            return skip("duplicate-tool-call-id");
           }
           if (postSurfaceState === "unverified") {
             const retrySeq = shadowedSeqs.find((seq) => {
@@ -4230,7 +4356,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             throw missing;
           }
           if (!current.ok || current.path !== earlier.path ||
-              current.sha256 !== earlier.sha256 || current.bytes !== earlier.bytes) return false;
+              current.sha256 !== earlier.sha256 || current.bytes !== earlier.bytes) return skip("raw-changed");
         }
       }
       const pointers = summarized.provider === "local" && summarized.model === "spine-extract" ? localPointers : null;
@@ -4252,7 +4378,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       // With no reliable base cost we cannot establish that the cut shrinks.
       if (!budget && (!Number.isFinite(framedTokens) || framedTokens <= 0)) {
         this.ctx.logger?.warn?.("spine cut skipped: invalid checkpoint token estimate");
-        return false;
+        return skip("invalid-token-estimate");
       }
       if (process.env.SPINE_CARD_USAGE === "1" && chunk.pointerOnly !== true && Array.isArray(summary) &&
           !exceedsBudget(framedTokens)) {
@@ -4307,7 +4433,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const estimatedSaved = chunk.tokens - Number(framedTokens || 0);
         if (estimatedSaved < minimumSaved) {
           this.ctx.logger?.warn?.(`spine drain stopped: estimated saving ${estimatedSaved} < rewrite guard ${minimumSaved}`);
-          return false;
+          return skip("rewrite-guard");
         }
       }
       // DSH 0.3 invalidates all system sections on every official summary.
@@ -4331,7 +4457,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       try {
         const beforeSurfaceTokens = Number.isFinite(options.totalTokens) ? options.totalTokens
           : deterministic && state?.penro ? this.ctx.tokenMeter.measure(session).totalTokens : undefined;
-        if (this.appendOnlyGuard?.(agent)) return false;
+        const finalBlock = blocked();
+        if (finalBlock) return skip(finalBlock);
+        if (revision !== undefined && session.seq !== revision) return skip("seq-advanced");
         const startEvent = localPrune ? null : session.append("compaction/start", lifecycle);
         started = !localPrune;
         const priceEvent = localPrune ? session.append("compaction/prune", price) : session.append("compaction/summary", {
@@ -4347,13 +4475,20 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           sourceEventSeqs: localPrune ? [priceEvent.seq, ...shadowedSeqs] : [startEvent.seq, priceEvent.seq, ...shadowedSeqs],
         });
         replaced = true;
+        if (options.reservation) options.reservation.committed = true;
         try {
           if (deterministic) {
+            if (state) {
+              state.localCutCount = (state.localCutCount ?? 0) + 1;
+              state.cutSavedTokens = (state.cutSavedTokens ?? 0) + Math.max(0, chunk.tokens - (framedTokens ?? 0));
+              if (Number.isFinite(beforeSurfaceTokens)) state.peakTokens = Math.max(state.peakTokens ?? 0, beforeSurfaceTokens);
+            }
             state?.penro?.onLocalPrune?.({
               beforeTokens: beforeSurfaceTokens, afterTokens: this.ctx.tokenMeter.measure(session).totalTokens,
               chunkStart: chunk.start, chunkEnd: chunk.end, removedTokens: chunk.tokens, summaryTokens: framedTokens,
             }, session);
           } else {
+            if (state) state.nativeCompactions = (state.nativeCompactions ?? 0) + 1;
             state?.penro?.onNativeCompacted?.(session);
           }
         } catch {
@@ -4396,7 +4531,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         }
         if (!replaced) throw error;
         this.ctx.logger?.warn?.(`spine compaction persistence unknown after replacement: ${message}`);
-        return false;
+        return skip("persistence-unknown");
       }
     } finally {
       if (writtenShadowFile) {
@@ -4474,7 +4609,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         : await super.compactRange(start, end, agent, options, signal);
     } finally {
       if (generation !== session.surface.contentGeneration) {
-        this.sessionState.get(session.id)?.penro?.onNativeCompacted?.(session);
+        const state = this.sessionState.get(session.id);
+        if (state) state.nativeCompactions = (state.nativeCompactions ?? 0) + 1;
+        state?.penro?.onNativeCompacted?.(session);
       }
     }
   }
@@ -6091,6 +6228,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   clearSessionTables() {
     this.disposed = true;
     this.removeHybrid?.();
+    this.removeControls?.();
     for (const task of this.pendingCatchups.values()) {
       if (task?.retryTimer) {
         clearTimeout(task.retryTimer);

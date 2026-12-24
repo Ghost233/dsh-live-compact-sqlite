@@ -1,5 +1,22 @@
 # 版本变更
 
+## v1.3.0 (2026-12-24)
+
+对齐 Penro Loop v1.2.0 的完整 Tier 1 功能，参见 [arXiv:2612.27532](https://arxiv.org/abs/2612.27532)。
+
+| 预设 | 默认倍率 | 行为 |
+| --- | --- | --- |
+| `latest`（默认，别名 `vnext`） | DeepSeek Flash 使用 `lambda = 2` | 可调活跃工作触发倍率，合并不相邻的纯摘要时可合计净收益。 |
+| `paper-v1` | 固定 `lambda = 1` | 活跃工作触发倍率固定为 2，各段分别校验净收益。 |
+| `experimental` | 沿用 `latest` | `correction` 在末尾追加事实纠正，`override` 允许原位改写后长度不减。`archive-miss` 反馈会衰减，安静轮次恢复复用间隔 τ。 |
+
+- 折叠支持 `text: null`，先归档再省略原文。合并不相邻的摘要时保留中间工作和原文指针。
+- DSH Web 输入栏新增状态胶囊和浮动面板。会话中可通过 **Freeze** 或 `/live-compact freeze` 暂停压缩，仍可回读。用 `/live-compact unfreeze` 恢复。冻结和预设按会话保存。检测到独立 penro-loop 时自动让位。
+- DSH 0.4 插件详情页 `plugins.bundle.config` 与 `plugins.row.config` 共用设置草稿。高级设置分为归档与折叠、小切限制与冷却、大压缩与重试三组（#147）。
+- `read-targets` 按 Windows 和 POSIX 语法识别实际输入路径。`structure-view` 使用 `@@json-layout` 保留长 JSON 的排版。非空且全部为纯读的 PTC `run_code` 沿用 12,000 token 保护下限。
+- 支持 `SPINE_ENGINE_MODE` 作为 `SPINE_ENGINE` 的兼容别名，显式 `engineMode` 优先（#143）。
+- 多个引擎按会话、轮中或轮末阶段和步骤去重。提交前退出写入 `cut-skip` 原因，首次 Shadow 权限熔断记录 `shadow-fuse` 阶段和错误码（#144、#145）。
+
 ## 1.2.4 (2026-12-24)
 
 - 修复 #141。兼容 DSH 0.3.0-rc.5 和 0.4.0-alpha.1，按宿主支持的字段处理重试设置，保留旧版两个独立的重试预算。

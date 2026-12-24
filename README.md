@@ -1,6 +1,6 @@
 > **个人分支 · dsh-live-compact-sqlite**
 >
-> 本仓库 Fork 自 [Tranquillitatis-Lab / dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)，初始基线为上游 1.2.0（提交 `95caa83`），当前已合并同步上游 **1.2.4**（提交 `4800a97`）。感谢 **MerkyorLynn** 与所有上游贡献者——Live Compact“边做边压、保留前缀、原文可回读”的设计非常契合我的使用习惯，本分支无意替代上游，只为解决我个人项目中的特定卡顿。
+> 本仓库 Fork 自 [Tranquillitatis-Lab / dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)，初始基线为上游 1.2.0（提交 `95caa83`），当前已合并同步上游 **1.3.0**（提交 `7d8e09b`）。感谢 **MerkyorLynn** 与所有上游贡献者——Live Compact“边做边压、保留前缀、原文可回读”的设计非常契合我的使用习惯，本分支无意替代上游，只为解决我个人项目中的特定卡顿。
 >
 > **为什么做这个分支（个人项目个案，非上游普遍缺陷）**
 >
@@ -19,11 +19,11 @@
 >
 > **个人版安装与版本**
 >
-> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.2.9`** 已同步上游 `1.2.4`，同步宿主兼容、推理块保护和阶段折叠修复），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
+> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.3.0`** 已同步上游 `1.3.0`，新增会话冻结、Web 状态胶囊及 Penro Loop 1.2.0 支持），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
 >
-> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.2.9/dsh-live-compact-10.2.9.tgz
+> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.3.0/dsh-live-compact-10.3.0.tgz
 > - **Station 桌面端**：下载 `.tgz` 在插件设置中离线安装，或在插件管理中将 `dsh-live-compact` 依赖指定为上述 URL。
-> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.2.9/dsh-live-compact-10.2.9.tgz`
+> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.3.0/dsh-live-compact-10.3.0.tgz`
 >
 > 安装后无需任何配置，默认使用 SQLite。
 >
@@ -36,7 +36,7 @@
 >    ```
 >    （若使用默认位置，macOS/Linux 归档根目录通常为 `~/.dsh/compaction-spine/shadow`，安装了插件依赖后也可直接从安装包目录运行该脚本。）
 > 3. 备份原 `shadow` 目录（连同其中的 `backups/` 个人备份包），将导出目录的内容放回原 `shadow` 位置（或通过 `SPINE_SHADOW_DIR` 指定导出目录）。
-> 4. 卸载个人版，按下方上游官方说明安装 `dsh-live-compact@1.2.4`。切换后请核对旧卡片回读、补录游标与容量轮转。
+> 4. 卸载个人版，按下方上游官方说明安装 `dsh-live-compact@1.3.0`。切换后请核对旧卡片回读、补录游标与容量轮转。
 >
 > ---
 >
@@ -53,15 +53,15 @@ Live Compact 是 DSH 的上下文压缩插件。它先备份原文，再在本�
 
 **方式一：DSH 应用内直接添加（桌面端 / Web 网页端推荐）**
 
-左侧边栏 → **插件** → 右上角 **添加插件** → 输入 `dsh-live-compact@1.2.4` → **安装** → **立即启用**（安装或升级后建议重启一次 DSH 以接管已有会话；请勿与 `billion-context`、`dsh-compaction-weave` 等其他压缩插件同时启用）。
+左侧边栏 → **插件** → 右上角 **添加插件** → 输入 `dsh-live-compact@1.3.0` → **安装** → **立即启用**（安装或升级后建议重启一次 DSH 以接管已有会话；检测到 `penro-loop`、`billion-context`、`dsh-lcm` 或 `dsh-compaction-weave` 正在加载或运行时，Live Compact 自动让位）。
 
 **方式二：命令行安装**
 
 `headless` 和 `web` 是独立的 profile，按需运行对应命令。两端都用就各装一次。
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.2.4
-dsh plugin --profile web add dsh-live-compact@1.2.4
+dsh plugin --profile headless add dsh-live-compact@1.3.0
+dsh plugin --profile web add dsh-live-compact@1.3.0
 ```
 
 支持 DSH `>=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-rc.2 <=0.3.0 || >=0.4.0-alpha.1 <=0.4.0`。
@@ -73,13 +73,60 @@ dsh plugin --profile web add dsh-live-compact@1.2.4
 **全局 CLI（可选）** 可查看版本、用 `stats` 和 `stats --review` 检查小切、用 `economics` 分析用量，或用 `repair-v4` 修复旧会话。
 
 ```sh
-npm install -g dsh-live-compact@1.2.4
+npm install -g dsh-live-compact@1.3.0
 dsh-live-compact --version
 ```
 
 [小切开关建议](#localcut) · [修复 #104 旧会话](#修复-104-旧会话) · [按需安装 1.1.15](#按需安装-1115) · [版本变更](CHANGELOG.md)
 
-> **姐妹项目**：如果你在使用 **Pi（`@earendil-works/pi-coding-agent`）**，请前往 [MerkyorLynn/pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact)（`v0.1.8`）。两者共享同一套“本地就地小切、不调模型、保前缀缓存、切前备份”路线，详见下方 [姐妹项目](#姐妹项目)。
+> **姐妹项目**：如果你在使用 **Pi（`@earendil-works/pi-coding-agent`）**，请前往 [MerkyorLynn/pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact)（`v0.3.0`）。两者共享同一套“本地就地小切、不调模型、保前缀缓存、切前备份”路线，详见下方 [姐妹项目](#姐妹项目)。
+
+## v1.3.0 · Penro Loop v1.2.0 Tier 1 与会话控制
+
+本版对齐 [Penro Loop v1.2.0](https://github.com/muzhi-xie/penro-loop) 的完整 Tier 1 功能。策略背景见 [arXiv:2612.27532](https://arxiv.org/abs/2612.27532)。成本倍率 λ 越高，折叠前要求的预期收益越高。
+
+| `penroPreset` | 成本与活跃工作保护 | 折叠和回读行为 |
+| --- | --- | --- |
+| `latest`（默认，别名 `vnext`） | DeepSeek Flash 默认 `lambda = 2`，包括带日期和 `[1m]` 后缀的版本。活跃工作触发倍率默认 2，可调。 | 合并不相邻的纯摘要时可合计净收益。`find` 达到 20 条匹配会提示缩小范围。 |
+| `paper-v1` | 固定 `lambda = 1`，活跃工作触发倍率固定为 2。 | 各段分别校验净收益。`find` 超过 20 条匹配会报错。 |
+| `experimental` | 沿用 `latest` 的默认倍率。 | 增加 `correction` 和 `override`。`archive-miss` 反馈随时间衰减，安静轮次恢复复用间隔 τ。按压缩间隔跟踪最多 256 项归档。 |
+
+### 在会话中切换策略或冻结压缩
+
+点击 DSH Web 输入栏的 **Live Compact** 状态胶囊，浮动面板会显示当前和峰值 token、估算净节省量、KV 缓存命中率、三层压缩次数、原生压缩次数、复用间隔 τ 和回读概率 `offload_q`。计数从本次引擎接管会话开始，缓存率按宿主提供的缓存读取量占总输入量计算。没有用量记录时显示空值。面板仅在宿主支持 `conversation.composer.dock` 时显示，状态和操作接口都要求会话所有者身份。
+
+| 会话命令 | 作用 |
+| --- | --- |
+| `/live-compact status` | 查看当前策略、冻结状态和计数。 |
+| `/live-compact preset latest` | 切换当前会话的预设。也可将 `latest` 换成 `paper-v1` 或 `experimental`。 |
+| `/live-compact freeze` | 等同于面板中的 **Freeze**。保留已有卡片和摘要，暂停新的入站归档、本地小切、折叠提示和提交。仍可回查原文，宿主原生压缩保持可用。 |
+| `/live-compact unfreeze` | 在当前表面上恢复处理。 |
+
+命令需要宿主提供命令服务。面板与命令共用一份会话状态。冻结和预设覆盖保存在该会话的 Shadow 目录，重新加载后继续生效。预设按会话覆盖、插件设置 `penroPreset`、`SPINE_PENRO_PRESET`、`PENRO_PRESET`、默认值 `latest` 的顺序解析。设置页的 `activeWorkHysteresis` 接受正数，默认 2。
+
+在 DSH 0.4 打开「插件 → 我的 → dsh-live-compact → 设置」。插件详情页 `plugins.bundle.config` 与组件入口 `plugins.row.config` 共用同一份草稿（#147）。高级设置按入站归档与阶段折叠、小切限制与冷却、大压缩与重试分组。`penroPreset` 和 `activeWorkHysteresis` 都在第一组。
+
+### 删除和合并不相邻的摘要
+
+收到折叠提示后，单独调用 `live_compact_context`。以下示例把前一条摘要的有效事实归入后一段，并保留两段之间的工作。实际 ID 取自本轮提示。
+
+```json
+{"action":"replace","changes":[{"start_id":"x000001","text":null},{"start_id":"x000005","end_id":"r000009","text":"已核对两次导出，保留第二次的文件清单。待验证恢复流程。"}]}
+```
+
+`fold` 和 `replace` 使用同一套参数。`text: null` 会先归档原文，再留下 `<live_compact_deleted/>` 和 `[shadow:fold:<id>]`。`structure-view` 对长 JSON 用 `@@json-layout` 保存排版信息，用 `@@continued` 拆分长行。可通过 `read` 分页回查。默认和实验策略下，`find` 达到 20 条匹配时会返回 `truncated: true` 和缩小搜索范围的提示。
+
+仅实验策略允许在单条摘要变更中使用 `correction: true`，在工具成功返回后将事实纠正追加到末尾，原摘要不变。该操作可单独进行，无需等待折叠提示。对已授权的单条摘要使用 `override: true` 可在原位改写，即使新内容没有缩短。
+
+`read-targets` 识别 POSIX、Windows 盘符路径、相对路径和 UNC 路径。复用统计只计成功读取的输入文件，排除搜索表达式、脚本和输出重定向。仅当 PTC `run_code` 有子调用且全部为 `read`、`read_file`、`view` 或 `fs_read` 时，才沿用直接读取的 12,000 token 保护下限。
+
+### 路由和决策日志
+
+`SPINE_ENGINE_MODE` 是 `SPINE_ENGINE` 的兼容别名（#143）。配置项 `engineMode` 优先，其次是 `SPINE_ENGINE`，最后才读取别名。
+
+同一进程的多个引擎按会话、阶段和已完成步骤去重（#144、#145）。轮中和轮末独立判断。正在执行或已提交的同一步不会重复写 `phase=engine`，未提交的失败仍可重试。排查时在 `spine-decisions.jsonl` 中查看 `cut-skip` 的 `reason`。例如，`seq-advanced` 表示会话已推进，`step-boundary` 表示切段触及受保护的步骤，`shadow-fused` 表示备份权限保护已触发。首次熔断会尝试写入一条 `shadow-fuse`，只记录失败阶段和错误码。日志目录不可写时无法落盘，插件仍保留原文。
+
+Penro Loop 原作者为 Xiangjin Xie（向近）。改编部分按 Apache-2.0 分发，见 [NOTICE](NOTICE) 和 [LICENSE-PENRO](LICENSE-PENRO)。下方实测均标注原测试版本。
 
 ## 1.2.4 · 代理缓存、推理保护和超长会话
 
@@ -93,7 +140,7 @@ dsh-live-compact --version
 
 ## 1.2.0 · Live Compact × Penro Loop 三层动态缓存经济学融合
 
-**特别感谢 Xiangjin Xie（向近，[@muzhi-xie](https://github.com/muzhi-xie)）** 创作的 [Penro Loop](https://github.com/muzhi-xie/penro-loop) 和论文 [*Penro Loop: The Endless Ascent Inside a Finite Context Window*](https://arxiv.org/abs/2612.27532)。本版将 Penro Loop 1.1.0 的缓存成本模型、在线估计器和折叠策略移植为 ESM。改编部分按 Apache-2.0 分发，见 [NOTICE](NOTICE) 和 [LICENSE-PENRO](LICENSE-PENRO)。
+**特别感谢 Xiangjin Xie（向近，[@muzhi-xie](https://github.com/muzhi-xie)）** 创作的 [Penro Loop](https://github.com/muzhi-xie/penro-loop) 和论文 [*Penro Loop: The Endless Ascent Inside a Finite Context Window*](https://arxiv.org/abs/2612.27532)。1.2.0 将 Penro Loop 1.1.0 的缓存成本模型、在线估计器和折叠策略移植为 ESM。改编部分按 Apache-2.0 分发，见 [NOTICE](NOTICE) 和 [LICENSE-PENRO](LICENSE-PENRO)。
 
 **2026-12-22** · [四模型前后端 416 场全矩阵实测报告](docs/benchmark-dsh-1.2.0.md) · [结构化数据](docs/benchmark-dsh-1.2.0.json) · [小切开关建议](#localcut)
 
@@ -183,7 +230,7 @@ V4 分叉回读：`read` 仍用原来的目标，不接受父会话路径或编�
 
 ### 新会话和独立子代理的首轮前缀（可选）
 
-同一工作区里，子代理的任务常常各不相同，但工作区指令和技能目录相同。在「高级设置」将「首轮前缀优化」填为 `true`，或在 `compaction-spine` 配置中设置 `firstStepPrefix: true`。默认关闭，独立于本地小切。已加载的预设需重新加载才能取得新的根设置。
+同一工作区里，子代理的任务常常各不相同，但工作区指令和技能目录相同。在「常用」将「首轮前缀优化」选为「开启」并保存，或在 `compaction-spine` 配置中设置 `firstStepPrefix: true`。默认关闭，独立于本地小切。已加载的预设需重新加载才能取得新的根设置。
 
 开启后，插件只在空白会话的第一步将已获准的工作区指令和完整技能目录移到任务前，任务、运行环境和时间保持原有相对顺序。**这个顺序也会写入新会话历史**。继承历史的分叉、多条输入、未知注入、指令增量、目录更新或缺少必要来源信息时保留原顺序。关闭后不重写已有记录。
 
@@ -207,7 +254,7 @@ V4 分叉回读：`read` 仍用原来的目标，不接受父会话路径或编�
 
 启动前也可设 `SPINE_LOCAL_CUT=0`。另两个开关对应 `SPINE_INGRESS_OFFLOAD` 和 `SPINE_STAGE_FOLD`。显式布尔配置优先，环境变量接受 `0/false/off/no` 和 `1/true/on/yes`，忽略大小写及首尾空白。仅设置 `SPINE_MID_TURN=0` 仍允许轮末小切。
 
-`ingressOffload` 和 `stageFold` 默认开启，可分别关闭。`ingressMinTokens` 默认值为 0，正整数可提高动态归档下限。配置项优先于 `SPINE_INGRESS_MIN_TOKENS`。`foldConservatism` 支持 `auto`、`standard`、`light` 和正数倍率。自动模式下 Flash 等轻量模型的成本倍率为 2，提示中附带保真要求。各档活跃任务的滞后系数均为 2。未提供精确费率时，Step-5 和 HY4-Flash 分别借用 Step-3.7-Flash 和 HY4-Preview 的参考值，仅用于策略估算。`dsh-live-compact stats --json` 显示各层累计计数。
+`ingressOffload` 和 `stageFold` 默认开启，可分别关闭。`ingressMinTokens` 默认值为 0，正整数可提高动态归档下限。配置项优先于 `SPINE_INGRESS_MIN_TOKENS`。`foldConservatism` 支持 `auto`、`standard`、`light` 和正数倍率。自动模式下 Flash 等轻量模型的成本倍率为 2，提示中附带保真要求。活跃工作触发倍率由 `activeWorkHysteresis` 控制，`paper-v1` 固定为 2。未提供精确费率时，Step-5 和 HY4-Flash 分别借用 Step-3.7-Flash 和 HY4-Preview 的参考值，仅用于策略估算。`dsh-live-compact stats --json` 显示各层累计计数。
 
 ### 修复 #104 旧会话
 
@@ -226,8 +273,8 @@ dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 各自宿主实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <=0.4.0`，headless / 网页端 / 桌面端) | `v1.2.4` | 默认融合动态归档、本地小切和阶段折叠，支持 `repair-v4` 修复旧会话 | `dsh plugin --profile headless add dsh-live-compact@1.2.4` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
-| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.1.8` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
+| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <=0.4.0`，headless / 网页端 / 桌面端) | `v1.3.0` | 默认融合动态归档、本地小切和阶段折叠，支持 `repair-v4` 修复旧会话 | `dsh plugin --profile headless add dsh-live-compact@1.3.0` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
+| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.3.0` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 0.1.8 历史实测，整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
 
 > DSH 每组含四模型的 80 场前端构建和 24 场后端排障。Pi 使用三模型 WebUniverse 固定 20 题，每组连续运行并持久化会话。任务集和会话方式不同，绝对通过率不宜跨宿主比较。
 
@@ -354,7 +401,7 @@ STEP-5 较 1.1.22 多用 2,209.3 秒，其中首个计时流块到助手消息�
 
 ## 云端和本地怎么切
 
-`engineMode` 优先于 `SPINE_ENGINE`，未指定时自动按当前服务的地址判断。请求头通常只有 provider 名。配置里的 `baseURL` 优先，没有再看官方 DeepSeek 和内置目录。公网地址按云端切，回环和内网按本地。读不到地址仍按本地。`SPINE_ENGINE=local` 或 `cloud` 可以强制指定。这不改官方大门的 headroom。
+`engineMode` 优先于 `SPINE_ENGINE` 和兼容别名 `SPINE_ENGINE_MODE`，未指定时自动按当前服务的地址判断。请求头通常只有 provider 名。配置里的 `baseURL` 优先，没有再看官方 DeepSeek 和内置目录。公网地址按云端切，回环和内网按本地。读不到地址仍按本地。`SPINE_ENGINE=local` 或 `cloud` 可以强制指定。这不改官方大门的 headroom。
 
 云端和本地分开切。官方 DeepSeek 按公网地址切。服务商名含 strata，或地址是本机、私网、读不到，按本地切，不越过最后一条用户消息。
 
@@ -390,7 +437,7 @@ Issue #19 里下一轮输入回到 21 万到 24 万、前缀被打掉的那一�
 
 默认停切线是 65 万 token。轮中小切要求预计净减量覆盖预计重写量，并受频率和累计预算限制。轮末维护可以连切，重写量按第一刀后需重写的后缀减去后续各刀净减量估算，下限为零，每次维护只记一次。
 
-轮末批次净减下限（可选）：高级设置 `turnEndMinGain`，默认 `0` 沿用原调度。正整数（例如 `2000`）在轮末第一刀之前生效，本地和代理也遵守显式设置。`chunkMin` 看原段大小；这里复用已有候选规划，扣除各张卡片的提示与原文指针，累计互不重叠的预计净减，整批只计一次后缀重写。只有预计净减为正、低于设定值且预计重写更大时才考虑等下次正常维护。第一刀很小、后续还有足够收益的批次仍可执行。后续每一刀仍按实际会话重新选段、校验。
+轮末批次净减下限（可选）：高级设置 → 小切限制与冷却 `turnEndMinGain`，默认 `0` 沿用原调度。正整数（例如 `2000`）在轮末第一刀之前生效，本地和代理也遵守显式设置。`chunkMin` 看原段大小；这里复用已有候选规划，扣除各张卡片的提示与原文指针，累计互不重叠的预计净减，整批只计一次后缀重写。只有预计净减为正、低于设定值且预计重写更大时才考虑等下次正常维护。第一刀很小、后续还有足够收益的批次仍可执行。后续每一刀仍按实际会话重新选段、校验。
 
 如果一个较窄的长读候选和普通计划都能达到 `keepRoundTokens` 停止线，且长读候选位于原候选内、保留更多前缀并减少重写，可优先选择它。开启 `SPINE_CARD_USAGE=1` 时保留原排序。部分重叠、还有无法定价的尾段时不猜测收益。
 
@@ -466,7 +513,9 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 
 ## 环境变量
 
-常用压缩参数可以在 DSH 插件设置里改，保留原有环境变量用法。想改小切的起点，用下面的设置界面改 `minTokens`（老的 `SPINE_MIN_TOKENS` 仍然有效）。
+在 DSH 0.4 中进入「插件 → 我的 → dsh-live-compact → 设置」。组件 `compaction-spine` 的入口继续保留，两个入口共用草稿和配置。顶部预览入站归档、本地小切和阶段折叠的开关状态。「常用」从运行模式和预设接管开始，首轮前缀优化位于该区末尾。修改下拉选项时，已保存值和待保存值显示在对应选项旁。展开「查看运行策略与审查命令」可看详细策略。重载预设后再用空白会话验证，缓存命中以服务端用量为准。
+
+高级设置分为「入站归档与阶段折叠」「小切限制与冷却」「大压缩与重试」。收起分组后仍能看到无效值提示。常用压缩参数可以直接修改，保留原有环境变量用法。想改小切的起点，用下面的设置界面改 `minTokens`（老的 `SPINE_MIN_TOKENS` 仍然有效）。
 
 | 变量 | 默认值 | 作用 |
 |---|---:|---|
@@ -489,7 +538,9 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 | `SPINE_SHADOW_MAX_BYTES` | 268435456 | 正数直接作为备份字节上限，优先于 `SPINE_SHADOW_MAX_MB`。 |
 | `SPINE_SHADOW_MAX_MB` | 256 | 未设置正数字节上限时，按 MB 设置备份上限。 |
 | `SPINE_APPEND_ONLY_GUARD` | `auto` | `auto`、`on`、`off`，显式配置优先。 |
-| `SPINE_ENGINE` | 自动识别 | 设为 `cloud` 或 `local` 可强制切法，其他值忽略。 |
+| `SPINE_PENRO_PRESET` / `PENRO_PRESET` | latest | 前者优先。可选 latest、paper-v1 或 experimental。 |
+| `SPINE_ACTIVE_WORK_HYSTERESIS` | 2 | 活跃工作触发倍率，必须大于 0。 |
+| `SPINE_ENGINE` / `SPINE_ENGINE_MODE` | 自动识别 | 前者优先。 设为 `cloud` 或 `local` 可强制切法，其他值忽略。 |
 | `SPINE_THUNDER` | 关闭 | 设为 `1` 才走雷霆。端侧不要开。 |
 | `SPINE_THUNDER_MODEL` | `flash` | 设为 `27b` 且前缀超过 8 万时，每次官方压缩都少发。端侧不要设。 |
 | `SPINE_ENGINE_FAIL` | 无 | **仅供测试**：用 `import`、`construct`、`after-super` 注入引擎故障。 |
@@ -497,7 +548,7 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 
 **额度耗尽后换模型**　切换到仍有额度的模型后，可在会话空闲时执行 `/compact`，也可以直接继续提问。Live Compact 在 DSH 切换检查或会话中读到新选择时，官方大压缩会跟随新模型。若已配置专用摘要模型，默认仍按目标模型的 `modelPolicies` 和全局摘要配置执行。
 
-如需覆盖专用摘要模型，在插件的「高级设置」中将「大压缩强制跟随当前模型」填为 `true` 并保存，也可在 Live Compact 的配置中设置 `forceCurrentModel: true`。默认值为 `false`。开启后，后续官方大压缩始终使用当前会话的模型。换供应商时，待摘要的历史会发送给新供应商。已有预设使用加载时的配置，修改根设置后需重新加载相应预设。
+如需覆盖专用摘要模型，在插件的「高级设置 → 大压缩与重试」中将「大压缩强制跟随当前模型」选为「开启」并保存，也可在 Live Compact 的配置中设置 `forceCurrentModel: true`。默认值为 `false`。开启后，后续官方大压缩始终使用当前会话的模型。换供应商时，待摘要的历史会发送给新供应商。已有预设使用加载时的配置，修改根设置后需重新加载相应预设。
 
 这个功能只适用于已由 Live Compact 接管的引擎。插件不会自行挑选可用账号，也不会在新模型失败后自动重试旧模型。若新模型的上下文窗口容不下待摘要内容，仍可能压缩失败。未向宿主提交模型选择的客户端无法仅凭界面上的模型名切换摘要路由。本地小切仍不调用模型。
 

@@ -126,7 +126,8 @@ if (upstream) {
   settingsNumberField = context.numberField;
 }
 
-function harness({ writable = true, accept = true, defaults: defaultOverrides = {}, base = {}, user = {} } = {}) {
+function harness({ writable = true, accept = true, defaults: defaultOverrides = {}, base = {}, user = {},
+  bundleSlot = true, served = true, selectedSlot = "plugins.row.config" } = {}) {
   // Hybrid fields have no schema default: a fresh Host snapshot leaves them undefined.
   const defaults = { takeoverPresets: true, forceCurrentModel: false, minTokens: 20000, pointerTokens: 40000, keepRounds: 3,
     chunkMin: 1000, chunkMax: 32000, keepRoundTokens: 32000, bigGate: 650000,
@@ -155,14 +156,16 @@ function harness({ writable = true, accept = true, defaults: defaultOverrides = 
   function SettingsValueField() {}
   const primitives = { SettingsFormModel, settingsNumberField, SettingsForm, SettingsValueField };
   const effects = [];
+  const entries = new Map();
   let bundle;
-  let entry;
-  let Page;
   const dictionaries = {};
   const ctx = {
     configForms: {
       get: (ns) => { assert.equal(ns, "compaction-spine"); return scope; },
-      whileServed: (names, register) => { assert.deepEqual(Array.from(names), ["compaction-spine"]); return register(new Set(names)); },
+      whileServed: (names, register) => {
+        assert.deepEqual(Array.from(names), ["compaction-spine"]);
+        return served ? register(new Set(names)) : () => {};
+      },
     },
     locale: {
       bind: (ns) => (key) => dictionaries[ns]?.zh[key] ?? key,
@@ -170,8 +173,11 @@ function harness({ writable = true, accept = true, defaults: defaultOverrides = 
     },
     effect: (run) => { effects.push(run()); },
     slots: {
-      inject: (name, register) => { assert.equal(name, "plugins.row.config"); return register(); },
-      register: (options, component) => { entry = options; Page = component; return () => {}; },
+      inject: (name, register) => name === "conversation.composer.dock" || (name === "plugins.bundle.config" && !bundleSlot) ? () => {} : register(),
+      register: (options, component) => {
+        entries.set(options.name, { options, component });
+        return () => entries.delete(options.name);
+      },
     },
   };
   const React = { createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }) };
@@ -184,7 +190,8 @@ function harness({ writable = true, accept = true, defaults: defaultOverrides = 
   } } };
   vm.runInNewContext(readFileSync(new URL("../client.js", import.meta.url), "utf8"), { window });
   bundle.apply(ctx);
-  const face = entry.inject();
+  const { options: entry, component: Page } = entries.get(selectedSlot) ?? {};
+  const face = entry?.inject();
   const render = (view = "page", locale = "zh") => Page({ ...face, view,
     t: (key) => dictionaries.liveCompact[locale][key] ?? key,
     useLiveCompact: (select) => select(face.hooks.liveCompact.getSnapshot()) });
@@ -217,14 +224,14 @@ function harness({ writable = true, accept = true, defaults: defaultOverrides = 
     render().props.onSave();
     if (!store.getSnapshot().saving) { unsubscribe(); resolve(); }
   });
-  return { entry, render, fields, nodes, face, writes, save, snapshot: () => snapshot,
+  return { entry, entries, render, fields, nodes, face, writes, save, snapshot: () => snapshot,
     dispose: () => { for (const dispose of effects.reverse()) dispose(); }, listeners };
 }
 
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 24);
+  assert.equal(ui.fields().length, 26);
   const floor = ui.fields().find(field => field.id === "live-compact-turnEndMinGain");
   assert.equal(floor.numeric, true);
   assert.equal(floor.text, "");
@@ -232,8 +239,8 @@ test("native slot exposes takeover, common and advanced fields", () => {
     assert.ok(ui.fields().some(field => field.id === "live-compact-" + name), name);
   }
   assert.equal(ui.fields().find(field => field.id === "live-compact-firstStepPrefix").label, "首轮前缀优化");
-  assert.equal(ui.fields()[0].text, "true");
-  assert.equal(ui.fields()[0].disabled, false);
+  assert.equal(ui.fields().find(field => field.id === "live-compact-takeoverPresets").text, "true");
+  assert.equal(ui.fields().find(field => field.id === "live-compact-takeoverPresets").disabled, false);
   assert.equal(typeof ui.render("summary"), "string");
   ui.dispose();
 });
@@ -279,8 +286,8 @@ test("typing and numeric stepping echo through the model without a crash", () =>
   const ui = harness();
   const texts = ["25000", "25001", "25000", "", "20000", "21000"];
   for (const text of texts) {
-    ui.fields()[2].onEdit(text);
-    assert.equal(ui.fields()[2].text, text);
+    ui.fields().find(field => field.id === "live-compact-minTokens").onEdit(text);
+    assert.equal(ui.fields().find(field => field.id === "live-compact-minTokens").text, text);
   }
   assert.equal(ui.face.hooks.liveCompact.getSnapshot().dirty, true);
   assert.equal(ui.writes.length, 0, "typing must not write settings");
@@ -289,12 +296,12 @@ test("typing and numeric stepping echo through the model without a crash", () =>
 
 test("discard drops the draft and reset stages an unset", async () => {
   const ui = harness();
-  ui.fields()[2].onEdit("25000");
+  ui.fields().find(field => field.id === "live-compact-minTokens").onEdit("25000");
   ui.render().props.onDiscard();
-  assert.equal(ui.fields()[2].text, "20000");
-  ui.fields()[2].onEdit("25000");
+  assert.equal(ui.fields().find(field => field.id === "live-compact-minTokens").text, "20000");
+  ui.fields().find(field => field.id === "live-compact-minTokens").onEdit("25000");
   await ui.save();
-  ui.fields()[2].onReset();
+  ui.fields().find(field => field.id === "live-compact-minTokens").onReset();
   await ui.save();
   assert.deepEqual(ui.writes.at(-1).ops, [{ op: "unset", path: ["minTokens"] }]);
   assert.equal(ui.snapshot().value.minTokens, 20000);
@@ -303,7 +310,7 @@ test("discard drops the draft and reset stages an unset", async () => {
 
 test("save writes numeric ops at the starting revision and refreshes the page", async () => {
   const ui = harness();
-  ui.fields()[2].onEdit("25000");
+  ui.fields().find(field => field.id === "live-compact-minTokens").onEdit("25000");
   ui.fields().find((field) => field.id.endsWith("thresholdRatio")).onEdit("0.75");
   const pending = ui.save();
   assert.equal(ui.render().props.state.saving, true);
@@ -314,24 +321,24 @@ test("save writes numeric ops at the starting revision and refreshes the page", 
   ] }]);
   assert.equal(ui.render().props.state.saving, false);
   assert.equal(ui.render().props.state.dirty, false);
-  assert.equal(ui.fields()[2].text, "25000");
+  assert.equal(ui.fields().find(field => field.id === "live-compact-minTokens").text, "25000");
   ui.dispose();
 });
 
 test("host refusal preserves drafts and exposes save failure", async () => {
   const ui = harness({ accept: false });
-  ui.fields()[2].onEdit("25000");
+  ui.fields().find(field => field.id === "live-compact-minTokens").onEdit("25000");
   await ui.save();
   assert.equal(ui.render().props.state.failed, true);
-  assert.equal(ui.fields()[2].text, "25000");
+  assert.equal(ui.fields().find(field => field.id === "live-compact-minTokens").text, "25000");
   ui.dispose();
 });
 
 test("preset takeover field stages a JSON allowlist", async () => {
   const ui = harness();
-  assert.equal(ui.fields()[0].text, "true");
-  ui.fields()[0].onEdit('["standard"]');
-  assert.equal(ui.fields()[0].text, '["standard"]');
+  assert.equal(ui.fields().find(field => field.id === "live-compact-takeoverPresets").text, "true");
+  ui.fields().find(field => field.id === "live-compact-takeoverPresets").onEdit('["standard"]');
+  assert.equal(ui.fields().find(field => field.id === "live-compact-takeoverPresets").text, '["standard"]');
   assert.equal(ui.writes.length, 0);
   await ui.save();
   assert.deepEqual(ui.writes[0], { revision: 7, ops: [
@@ -379,7 +386,7 @@ test("localCut scenario guidance follows its field in both locales", () => {
     assert.equal(hint.type, "p");
     assert.match(hint.children[0], hybrid);
     assert.match(hint.children[0], pure);
-    assert.equal(children[index + 2].props.id, "live-compact-minTokens");
+    assert.equal(children[index + 2].children[0].children[0].props.id, "live-compact-minTokens");
   }
   ui.dispose();
 });
@@ -552,8 +559,8 @@ function textContent(node) {
 test("the leading status banner and every field are localized", () => {
   const ui = harness();
   for (const [locale, loaded, mode, ready, slim] of [
-    ["zh", /🟢 Live Compact v1\.2\.4 已加载/, /当前模式预览: 三层融合/, /GPT-6\.2\+ append-only 已就绪/, /自动 pre-slim 已开启/],
-    ["en", /🟢 Live Compact v1\.2\.4 loaded/, /Current mode preview: 3-layer fusion/, /GPT-6\.2\+ append-only ready/, /auto pre-slim enabled/],
+    ["zh", /🟢 Live Compact v1\.3\.0 已加载/, /当前模式预览: 三层融合/, /GPT-6\.2\+ append-only 已就绪/, /自动 pre-slim 已开启/],
+    ["en", /🟢 Live Compact v1\.3\.0 loaded/, /Current mode preview: 3-layer fusion/, /GPT-6\.2\+ append-only ready/, /auto pre-slim enabled/],
   ]) {
     const page = ui.render("page", locale);
     assert.equal(page.children[0].props.id, "live-compact-status");
@@ -791,5 +798,155 @@ test("explicitly disabled append-only protection is labeled disabled in both loc
   assert.match(textContent(ui.render("page", "en").children[0]), /append-only forced on/);
   change(selectOf(ui, "appendOnlyReasoningGuard"), "auto");
   assert.match(textContent(ui.render("page", "en").children[0]), /GPT-6\.2\+ \/ Responses \/ signed thinking/);
+  ui.dispose();
+});
+
+test("Penro settings accept typed presets, decimal hysteresis and reset", async () => {
+  const ui = harness();
+  assert.deepEqual(Array.from(selectOf(ui, "penroPreset").children, item => item.props.value),
+    ["", "latest", "paper-v1", "experimental"]);
+  change(selectOf(ui, "penroPreset"), "experimental");
+  const multiplier = () => fieldOf(ui, "activeWorkHysteresis");
+  for (const value of ["0", "-1", "Infinity", "NaN"]) {
+    multiplier().onEdit(value);
+    assert.equal(multiplier().invalid, true);
+  }
+  multiplier().onEdit("2.25");
+  await ui.save();
+  assert.equal(ui.snapshot().user.activeWorkHysteresis, 2.25);
+  assert.equal(ui.snapshot().user.penroPreset, "experimental");
+  multiplier().onReset();
+  change(selectOf(ui, "penroPreset"), "");
+  await ui.save();
+  assert.equal(ui.snapshot().user.activeWorkHysteresis, undefined);
+  assert.equal(ui.snapshot().user.penroPreset, undefined);
+  ui.dispose();
+});
+
+function changeText(ui, name = "firstStepPrefix", locale = "zh") {
+  const node = ui.nodes("div", locale).find(n => n.props.id === "live-compact-" + name + "-change");
+  function collect(x) {
+    if (typeof x === "string") return x;
+    return (x?.children ?? []).map(collect).join("");
+  }
+  return collect(node);
+}
+
+test("bundle and component pages have one edit session and display the saved prefix separately", async () => {
+  const ui = harness({ selectedSlot: "plugins.bundle.config" });
+  const row = ui.entries.get("plugins.row.config");
+  assert.equal(ui.entry.key, "dsh-live-compact");
+  assert.equal(row.options.key, "dsh-live-compact#compaction-spine");
+  assert.equal(row.component, ui.entries.get(ui.entry.name).component);
+  assert.equal(row.options.inject().hooks.liveCompact, ui.face.hooks.liveCompact);
+  assert.equal(ui.fields().length, 26);
+  assert.equal(new Set(ui.fields().map(f => f.id)).size, 26);
+  assert.deepEqual(ui.writes, []);
+  assert.equal(changeText(ui), "");
+  const select = () => ui.nodes("select").find(n => n.props.id === "live-compact-firstStepPrefix");
+  assert.equal(select().props.value, "");
+  select().props.onChange({ target: { value: "true" } });
+  assert.match(changeText(ui), /已保存.*继承.*关闭.*待保存.*开启/);
+  assert.match(changeText(ui, "firstStepPrefix", "en"), /Pending.*On/);
+  assert.deepEqual(ui.writes, []);
+  await ui.save();
+  assert.deepEqual(ui.writes[0], { revision: 7, ops: [{ op: "set", path: ["firstStepPrefix"], value: true }] });
+  assert.equal(select().props.value, "true");
+  assert.doesNotMatch(changeText(ui), /待保存/);
+  assert.equal(row.options.inject().hooks.liveCompact.getSnapshot().firstStepPrefix.text, "true");
+  select().props.onChange({ target: { value: "" } });
+  assert.match(changeText(ui), /开启.*待保存.*继承/);
+  await ui.save();
+  assert.deepEqual(ui.writes[1], { revision: 8, ops: [{ op: "unset", path: ["firstStepPrefix"] }] });
+  assert.doesNotMatch(changeText(ui), /待保存/);
+  ui.dispose();
+  assert.equal(ui.entries.size, 0);
+  assert.equal(ui.listeners.size, 0);
+});
+
+test("a legacy component entry survives a missing bundle slot, and both depend on the form", () => {
+  const old = harness({ bundleSlot: false });
+  assert.deepEqual([...old.entries.keys()], ["plugins.row.config"]);
+  assert.equal(old.fields().length, 26);
+  old.dispose();
+  const absent = harness({ served: false });
+  assert.equal(absent.entries.size, 0);
+  absent.dispose();
+});
+
+test("failed saves preserve the draft and discard restores explicit false over inherited true", async () => {
+  const ui = harness({ selectedSlot: "plugins.bundle.config", accept: false, base: { firstStepPrefix: true }, user: { firstStepPrefix: false } });
+  assert.equal(selectOf(ui, "firstStepPrefix").props.value, "false");
+  ui.fields().find(f => f.id === "live-compact-firstStepPrefix").onReset();
+  await ui.save();
+  assert.match(changeText(ui), /已保存.*关闭.*待保存.*继承.*开启/);
+  ui.render().props.onDiscard();
+  assert.doesNotMatch(changeText(ui), /待保存/);
+  assert.equal(selectOf(ui, "firstStepPrefix").props.value, "false");
+  ui.dispose();
+});
+
+test("first-step control is visible without expansion and collapsed groups flag invalid drafts", () => {
+  const ui = harness({ selectedSlot: "plugins.bundle.config" });
+  const groups = ui.nodes("details").filter(n => n.props.id);
+  assert.deepEqual(groups.map(g => g.props.id), ["archive", "limits", "summary"].map(id => "live-compact-group-" + id));
+  const archive = groups[0].children[1].children.map(node => node.props.id);
+  assert.ok(archive.includes("live-compact-penroPreset"));
+  assert.ok(archive.includes("live-compact-activeWorkHysteresis"));
+  assert.ok(ui.render().children.some(n => n?.props?.id === "live-compact-firstStepPrefix"));
+  ui.fields().find(f => f.id === "live-compact-thresholdRatio").onEdit("2");
+  assert.equal(ui.nodes("span").filter(n => n.props.role === "alert").length, 1);
+  ui.render().props.onDiscard();
+  assert.equal(ui.nodes("span").filter(n => n.props.role === "alert").length, 0);
+  ui.dispose();
+});
+
+test("settings preview distinguishes a pending draft, a failed save and the saved value", async () => {
+  const ui = harness({ selectedSlot: "plugins.bundle.config", accept: false });
+  const banner = () => textContent(ui.render().children[0]).replace(/\s+/g, " ");
+  assert.deepEqual(ui.fields().slice(0, 8).map(f => f.id.replace("live-compact-", "")),
+    ["engineMode", "takeoverPresets", "localCut", "minTokens", "keepRounds", "pointerTokens", "appendOnlyReasoningGuard", "firstStepPrefix"]);
+  assert.doesNotMatch(banner(), /首轮前缀/);
+  assert.match(banner(), /入站归档 · 开启/);
+  assert.doesNotMatch(banner(), /有未保存的改动/);
+  ui.fields().find(f => f.id === "live-compact-ingressOffload").onEdit("false");
+  assert.match(banner(), /入站归档 · 关闭/);
+  assert.match(changeText(ui, "ingressOffload"), /已保存.*继承.*开启.*待保存.*关闭/);
+  assert.match(banner(), /有未保存的改动/);
+  await ui.save();
+  assert.match(banner(), /保存失败/);
+  ui.render().props.onDiscard();
+  assert.match(banner(), /入站归档 · 开启/);
+  ui.dispose();
+});
+
+test("groups are visible in both languages and reset controls identify their own setting", () => {
+  const ui = harness({ selectedSlot: "plugins.bundle.config", user: { firstStepPrefix: true, localCut: false } });
+  for (const locale of ["zh", "en"]) {
+    const groups = ui.nodes("details", locale).filter(node => node.props.id);
+    assert.equal(groups.length, 3);
+    assert.equal(new Set(groups.map(node => node.props.id)).size, 3);
+    const resets = ui.nodes("button", locale).filter(node => node.props["aria-label"]);
+    assert.equal(new Set(resets.map(node => node.props["aria-label"])).size, 2);
+    assert.equal(ui.nodes("select", locale).every(node => node.props["aria-describedby"]), true);
+  }
+  ui.dispose();
+});
+
+test("all selection changes stay beside their controls and clear on discard", () => {
+  const ui = harness({ selectedSlot: "plugins.bundle.config", user: { engineMode: "local", foldConservatism: 1.5 } });
+  for (const [name, value, expected] of [
+    ["engineMode", "cloud", /纯本地.*云端缓存计费/],
+    ["foldConservatism", "custom:2.5", /1\.5.*2\.5/],
+    ["firstStepPrefix", "false", /继承.*关闭.*待保存.*关闭/],
+  ]) {
+    ui.fields().find(f => f.id === "live-compact-" + name).onEdit(value);
+    assert.match(changeText(ui, name), expected);
+    assert.ok(selectOf(ui, name).props["aria-describedby"].includes("live-compact-" + name + "-change"));
+  }
+  assert.doesNotMatch(textContent(ui.render().children[0]), /首轮前缀/);
+  assert.equal(changeText(ui, "localCut"), "");
+  ui.render().props.onDiscard();
+  assert.equal(ui.nodes("div").filter(n => n.props.className === "lc-change").length, 0);
   ui.dispose();
 });

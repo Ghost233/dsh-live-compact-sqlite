@@ -1,4 +1,4 @@
-// Derived from Penro Loop v1.1.0 by Xiangjin Xie (muzhi-xie/penro-loop).
+// Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 /**
  * Penro Loop paper-v1 Unified Expected-Value Context Policy Core (Low-Coupling 3-Layer Module)
@@ -741,7 +741,8 @@ export * from "./penro-presets.js";
 export function resolveModelConservatism(model, override = "auto") {
   const light =
     override === "light" ||
-    (override === "auto" && /\b(?:flash|lite|mini|haiku|nano|small|step-5)\b/i.test(model ?? ""));
+    (override === "auto" && (/\b(?:flash|lite|mini|haiku|nano|small|step-5)\b/i.test(model ?? "") ||
+      /deepseek/i.test(model ?? "") && /flash/i.test(model ?? "")));
   const lambda = Number.isFinite(override) && override > 0 ? override : light ? 2 : 1;
   return {
     lambda,

@@ -255,6 +255,7 @@ check("p0-1 windows DACL replacement failure closes the write", () => {
       assert.equal(statSync(target).mode & 0o777, 0o755);
     }
   } finally {
+    resetShadowAccessState();
     rmSync(target, { recursive: true, force: true });
   }
 });
@@ -318,6 +319,7 @@ check("p0-1 whoami failure does not fall back to chmod", () => {
       assert.equal(statSync(target).mode & 0o777, 0o755);
     }
   } finally {
+    resetShadowAccessState();
     rmSync(target, { recursive: true, force: true });
   }
 });

@@ -4,7 +4,7 @@ import { configSnapshot, engineConfig, normalizeRetryConfig, stockRetryKeys } fr
 
 const OURS = "dsh-live-compact";
 const PRESET_IDS = new Set(["standard", "ptc", "minimal", "cordis", "preset-standard", "preset-ptc", "preset-minimal", "preset-cordis"]);
-const COMPETING_COMPRESSORS = new Set(["bili-native", "billion-context", "dsh-compaction-weave"]);
+const COMPETING_COMPRESSORS = new Set(["bili-native", "billion-context", "dsh-compaction-weave", "dsh-lcm", "penro-loop"]);
 const COMPETING_FIBER_STATES = new Set([1, 2]); // Cordis 4.1: LOADING=1, ACTIVE=2.
 const standDownNotices = new WeakMap();
 export const GATE_SERVICE = "liveCompactPresetGate";

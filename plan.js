@@ -838,7 +838,7 @@ export function resolveProviderBaseURL({
 
 export function resolveEngine({ provider = "", baseURL = "", engineMode, env = process.env } = {}) {
   if (engineMode === "cloud" || engineMode === "local") return { engine: engineMode, source: "config" };
-  const override = engineMode === "auto" ? "" : String(env.SPINE_ENGINE || "").trim().toLowerCase();
+  const override = engineMode === "auto" ? "" : String(env.SPINE_ENGINE || env.SPINE_ENGINE_MODE || "").trim().toLowerCase();
   if (override === "local" || override === "cloud") return { engine: override, source: "env" };
   if (/strata/i.test(String(provider || ""))) return { engine: "local", source: "provider" };
   if (provider === "deepseek-account" && baseURL) {

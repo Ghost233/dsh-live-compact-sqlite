@@ -548,7 +548,7 @@ test("localCut volatile save, disable and reset gate real cuts on one engine", a
 });
 
 test("native UI enum settings preserve absence, validate values and stay outside stock config", () => {
-  const choices = { engineMode: ["auto", "cloud", "local"], appendOnlyReasoningGuard: ["auto", "on", "off"] };
+  const choices = { penroPreset: ["latest", "vnext", "paper-v1", "experimental"], engineMode: ["auto", "cloud", "local"], appendOnlyReasoningGuard: ["auto", "on", "off"] };
   for (const [name, values] of Object.entries(choices)) {
     assert.equal(Entry.Config({})[name].get(), undefined, name);
     assert.equal(Entry.Config.dict[name].meta.volatile, true, name);
@@ -593,4 +593,12 @@ test("UI retry values preserve both native controls and prefer a single native f
 test("the actual UI schema accepts minimum cut threshold one and rejects zero or fractions", () => {
   for (const minTokens of [0, -1, 1.5]) assert.throws(() => Entry.Config({ minTokens }), /minTokens/);
   assert.equal(readSettings(Entry.Config({ minTokens: 1 }), {}).minTokens, 1);
+});
+
+test("activeWorkHysteresis is a positive volatile plugin-only number", () => {
+  assert.equal(Entry.Config.dict.activeWorkHysteresis.meta.volatile, true);
+  for (const value of [0, -1]) assert.throws(() => Entry.Config({ activeWorkHysteresis: value }));
+  const config = Entry.Config({ activeWorkHysteresis: 0.75 });
+  assert.equal(hybridSettings(config).activeWorkHysteresis, 0.75);
+  assert.equal(Object.hasOwn(engineConfig(config), "activeWorkHysteresis"), false);
 });

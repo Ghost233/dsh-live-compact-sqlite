@@ -8,25 +8,20 @@ import { validArchiveId } from "./penro-ids.js";
 import { shadowDirectory } from "./shadow.js";
 import { backgroundJobReceipt, exitCodeOf } from "./plan.js";
 import { POLICY_PRIORS, computeBashIngressThreshold, shouldOffloadMeasuredIngress } from "./penro-policy.js";
+import { collectReadTargets, readTargets, ptcDispatches } from "./penro-read-targets.js";
 
 const excluded = new Set([
   "live_compact_context", "edit", "write", "todo_write", "subagent_run", "job_kill", "job_list",
 ]);
 const reads = new Set(["read", "read_file", "view", "fs_read", "str_replace_editor"]);
+const ptcReads = new Set(["read", "read_file", "view", "fs_read"]);
+const MAX_TRACKED_OFFLOADS = 256;
 const diagnostic = /error\b|exception\b|\b(?:fail(?:ed)?|fatal|panic:|traceback|TS\d+|HTTP [45]\d\d)/i;
 
-function touchesVault(args) {
+function touchesVault(name, args) {
   const root = resolve(shadowDirectory());
-  const input = JSON.stringify(args ?? {})
-    .replaceAll("\\\\", "/")
-    .toLowerCase();
-  if (
-    input.includes(root.replaceAll("\\", "/").toLowerCase()) ||
-    /compaction-spine[\\/]shadow|spine-shadow/.test(input)
-  )
-    return true;
-  for (const path of [args?.path, args?.file_path, args?.file, args?.directory]) {
-    if (typeof path !== "string") continue;
+  if (readTargets(name, args, root).length) return true;
+  for (const path of collectReadTargets(name, args, root)) {
     let full = resolve(path);
     try {
       full = realpathSync(full);
@@ -90,15 +85,18 @@ function shellExitMarker(name, result, text) {
 }
 
 export function offload(engine, exec, result, controller, settings) {
+  if (controller.state?.frozen) return;
   const { name, callId, agent } = exec;
-  const read = reads.has(name);
+  const dispatches = name === "run_code" ? ptcDispatches(agent?.session, callId) : [];
+  const read = reads.has(name) || (dispatches.length > 0 && dispatches.every((event) => ptcReads.has(event.data.name)));
   if (
     controller.sealed(exec) ||
     !settings.ingressOffload ||
     !validArchiveId("ingress", callId) ||
     excluded.has(name) ||
     (name === "str_replace_editor" && exec.arguments?.command !== "view") ||
-    touchesVault(exec.arguments) ||
+    touchesVault(name, exec.arguments) ||
+    dispatches.some((event) => touchesVault(event.data.name, event.data.arguments)) ||
     exec.signal?.aborted
   )
     return;
@@ -164,6 +162,10 @@ export function offload(engine, exec, result, controller, settings) {
     throw error;
   }
   controller.pending.set(target, policy.settings.preset === "experimental" ? policy.registerOffload() : controller.steps);
+  // Eviction drops only the reference; its recorded trial remains unchanged.
+  if (policy.settings.preset === "experimental")
+    while (controller.pending.size > MAX_TRACKED_OFFLOADS)
+      controller.pending.delete(controller.pending.keys().next().value);
   controller.log("ingress-offload", { target, ingressSavedTokens: total - cost });
   return {
     kind: "accept",

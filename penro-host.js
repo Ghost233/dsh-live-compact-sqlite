@@ -1,7 +1,9 @@
-// Derived from Penro Loop v1.1.0 by Xiangjin Xie (muzhi-xie/penro-loop).
+// Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 import { hybridSettings } from "./settings.js";
 import { MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
+import { changeControls, controlStatus } from "./penro-controls.js";
+import { registerLiveCompactDock } from "./penro-dock.js";
 import { offload } from "./penro-ingress.js";
 
 const registries = new WeakMap(),
@@ -29,7 +31,12 @@ const parameters = {
         type: "object",
         required: ["start_id", "text"],
         additionalProperties: false,
-        properties: { start_id: string, end_id: string, text: string },
+        properties: {
+          start_id: string, end_id: string,
+          text: { anyOf: [{ type: "string", minLength: 1 }, { type: "null" }] },
+          correction: { type: "boolean", description: "Experimental only. Append a factual correction to one summary at the tail." },
+          override: { type: "boolean", description: "Experimental only. Allow a non-shrinking in-place rewrite of a summary." },
+        },
       },
     },
   },
@@ -54,7 +61,7 @@ function register(tools, engines, pairing) {
     name: "live_compact_context",
     host: "independent",
     description:
-      `Read exact archived lines from Live Compact shadow items (action='read', target='ingress:<id>'|'cut:<id>'|'fold:<id>'|'<toolCallId>', optional offset/limit/query), search completed context groups (action='find', queries=[...]), or fold completed multi-stage history ranges (action='fold', changes=[{start_id, end_id?, text}], 1–${MAX_FOLD_CHANGES} changes) ONLY when a <live_compact_notice> is present.`,
+      `Read exact archived lines from Live Compact shadow items (action='read', target='ingress:<id>'|'cut:<id>'|'fold:<id>'|'<toolCallId>', optional offset/limit/query), search completed context groups (action='find', queries=[...]), or fold completed multi-stage history ranges (action='fold' or 'replace', changes=[{start_id, end_id?, text}], 1–${MAX_FOLD_CHANGES} changes) ONLY when a <live_compact_notice> is present. Call alone. Use text:null to archive and delete a span. To merge non-adjacent summaries, delete the earlier summary and supply reconciled text for the later span in the same call. Only a single experimental append-only factual correction may proceed without a notice.`,
     parameters,
     isConcurrencySafe: () => false,
     output: { schema: { type: "string" }, render: (_args, text) => [{ type: "text", text }] },
@@ -138,7 +145,7 @@ function wrap(llm, engines, pairing) {
         if (!agent || !owns(engine, agent)) continue;
         try {
           const controller = sessionController(engine, agent, pairing);
-          if (engine.appendOnlyGuard(agent, options) || !hybridSettings(engine.liveConfig).stageFold) {
+          if (state.frozen || engine.appendOnlyGuard(agent, options) || !hybridSettings(engine.liveConfig).stageFold) {
             controller.invalidateGrant();
             controller.configure(agent, options);
             break;
@@ -227,4 +234,63 @@ export function installHybrid(engine, pairing) {
     unwrap?.();
     remove();
   };
+}
+
+const commandHubs = new WeakMap(), webHubs = new WeakMap();
+const hint = "status | preset latest|paper-v1|experimental | freeze | unfreeze";
+
+// A service can be shared by multiple preset revisions. Never use the first
+// engine's config, or accept a web session ID as an archive directory.
+function controlsFor(engines, pairing) {
+  function run(sessionId, request, invokingAgent) {
+    if (!sessionId) return null;
+    for (const engine of engines) {
+      const agent = invokingAgent ?? pairing.liveAgent(engine.sessionState.get(sessionId))
+        ?? engine.hostService("agents")?.get?.(sessionId);
+      if (agent?.session?.id !== sessionId || !owns(engine, agent)) continue;
+      const controller = sessionController(engine, agent, pairing);
+      if (request) changeControls(controller.state, agent, request.action, request.preset);
+      return controlStatus(engine, agent, controller);
+    }
+    return null;
+  }
+  return {
+    getStatus: id => run(id),
+    action: body => run(body.sessionId, body),
+    handler({ agent, rawInput }) {
+      const [action, preset, extra] = (String(rawInput ?? "").trim() || "status").split(/\s+/);
+      if (extra || (action === "preset"
+        ? !["latest", "vnext", "experimental", "paper-v1"].includes(preset)
+        : preset || !["status", "freeze", "unfreeze"].includes(action)))
+        return { kind: "error", text: "Usage: /live-compact " + hint };
+      try {
+        const status = run(agent?.session?.id, action === "status" ? null : { action, preset }, agent);
+        return status
+          ? { kind: "success", text: "Live Compact " + JSON.stringify(status) }
+          : { kind: "error", text: "No active Live Compact session" };
+      } catch {
+        return { kind: "error", text: "Live Compact could not access session controls" };
+      }
+    },
+  };
+}
+
+export function installControls(engine, pairing) {
+  const cleanup = [];
+  function bind(name, table, install) {
+    try {
+      const service = engine.hostService(name);
+      if (typeof service?.register !== "function") return;
+      cleanup.push(join(table, service, engine, (host, engines) =>
+        install(host, controlsFor(engines, pairing)) ?? (() => {})));
+    } catch {
+      engine.ctx.logger?.warn?.("Live Compact controls unavailable for " + name);
+    }
+  }
+  bind("commands", commandHubs, (commands, controls) => commands.register({
+    name: "live-compact", description: "Live Compact session status, preset and freeze controls",
+    input: { hint }, handler: controls.handler,
+  }));
+  bind("webServer", webHubs, (webServer, controls) => registerLiveCompactDock({ webServer }, controls));
+  return () => { for (const dispose of cleanup) dispose(); };
 }
