@@ -175,10 +175,10 @@ function lookup(session, target, resultSeq) {
   const [, kind, id, catalog] = match;
   if (!validArchiveId(kind ?? "ingress", id)) denied();
   if (catalog && kind !== "fold") denied();
-  if (kind === "fold" && id === "index" && !catalog) return visibleIndex(session);
+  if (kind === "fold" && id === "index" && !catalog) return { text: visibleIndex(session) };
   if (kind === "ingress" || kind === "fold") {
     const data = loadArchive(session, kind + ":" + id);
-    return catalog ? data.record.catalog : data.text;
+    return catalog ? { text: data.record.catalog } : { text: data.text, source: target };
   }
   const root = shadowDirectory(),
     dir = sessionDir(root, session.id);
@@ -194,7 +194,7 @@ function lookup(session, target, resultSeq) {
     const body = readPrivate(root, dir, join(dir, source.backupName));
     const header = "# spine-session " + session.id + "\n";
     if (!body.startsWith(header)) denied();
-    return body.slice(header.length);
+    return { text: body.slice(header.length), source: target };
   }
   const matches = events.filter((e) => e.type === "tool/result" && e.data.message.toolCallId === id);
   if (matches.length > 1 && resultSeq === undefined) {
@@ -212,15 +212,15 @@ function lookup(session, target, resultSeq) {
     const { record, text } = loadArchive(session, ingress);
     // Old records had no preview binding. Never guess between repeated IDs.
     if (record.previewSha256 === undefined) {
-      if (matches.length === 1) return text;
+      if (matches.length === 1) return { text, source: ingress };
     } else if (
       matches.find((e) => e.seq >= record.resultFrom) === event &&
       record.previewSha256 === digest(original)
-    ) return text;
+    ) return { text, source: ingress };
   }
   // A raw file is immutable per ID. A second result may only have its own
   // visible session text; never substitute another step's raw or a pruned event.
-  if (matches.length > 1 && session.surface.nodes.includes(event.seq)) return original;
+  if (matches.length > 1 && session.surface.nodes.includes(event.seq)) return { text: original };
   if (!fs.lstatSync(root).isDirectory() || !fs.lstatSync(dir).isDirectory()) denied();
   const expectedDirIdentity = directoryIdentity(dir);
   if (!expectedDirIdentity) denied();
@@ -236,10 +236,10 @@ function lookup(session, target, resultSeq) {
   });
   if (!raw.ok || raw.text !== original) denied();
   if (session[inheritedEvent] && original.includes(`[shadow:${ingress}]\n[Live Compact ingress preview:`)) denied();
-  return raw.text;
+  return { text: raw.text, source: "raw:" + event.seq };
 }
 
-export function readArchive(session, args, estimate, origin) {
+export function readArchive(session, args, estimate, origin, onContent) {
   if (origin) {
     if (origin.target !== args.target) denied();
     const { id, event } = origin;
@@ -256,7 +256,8 @@ export function readArchive(session, args, estimate, origin) {
   const offset = args.offset ?? Number(first ?? 1);
   if (!key || ![offset, limit, column].every(Number.isSafeInteger) || offset < 1 || limit < 1 || column < 0)
     denied();
-  const lines = lookup(session, key, resultSeq).split("\n");
+  const { text, source } = lookup(session, key, resultSeq);
+  const lines = text.split("\n");
   const end = Math.min(lines.length, Number(last ?? first ?? lines.length));
   if (offset > end || (first && offset < Number(first))) denied();
   const result = { target, totalLines: lines.length, offset, nextOffset: null, lines: [] };
@@ -283,5 +284,8 @@ export function readArchive(session, args, estimate, origin) {
       break;
     }
   }
+  // Report the verified source, not the spelling of its alias. Empty searches
+  // and navigation pages are not evidence of discarded work being needed.
+  if (source && result.lines.some(row => row.text.length)) onContent?.(source);
   return result;
 }

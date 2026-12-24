@@ -219,6 +219,7 @@ function inheritedCopy(session, target) {
 
 export class PenroSessionController {
   pending = new Map();
+  recalledThisTurn = new Set();
   sealedOuterIds = new Set();
   steps = 0;
   lastRead = new Map();
@@ -277,6 +278,7 @@ export class PenroSessionController {
       this.cancelCorrection();
       this.invalidateGrant();
       this.pending.clear();
+      this.recalledThisTurn.clear();
       this.lastRead.clear();
       this.readSteps.clear();
       this.lastOutputTokens = undefined;
@@ -349,7 +351,13 @@ export class PenroSessionController {
     if (this.policy.settings.preset === "experimental") this.policy.registerReread(registeredAt);
     else this.policy.onOffloadOutcome(true);
   }
-  recordArchiveMiss() {
+  recordArchiveMiss(source) {
+    if (source && this.policy.settings.preset === "latest") {
+      // Do not amplify feedback when a long archive needs multiple pages.
+      // Saturate instead of evicting: an evicted page could count twice.
+      if (this.recalledThisTurn.has(source) || this.recalledThisTurn.size >= 256) return;
+      this.recalledThisTurn.add(source);
+    }
     if (this.policy.onReuseObserved(this.policy.getReuseTau(), true) !== false)
       this.state.archiveMissCount = (this.state.archiveMissCount ?? 0) + 1;
   }
@@ -438,6 +446,7 @@ export class PenroSessionController {
     }
   }
   observe(event, session) {
+    if (event.type === "turn/start") this.recalledThisTurn.clear();
     if (this.state.frozen) {
       this.cancelCorrection();
       this.invalidateGrant();
@@ -664,11 +673,11 @@ export class PenroSessionController {
     if (args.action === "read") {
       const base = archiveTarget(args.target)?.key ?? "";
       if (base === "fold:index") return readArchive(session, args, this.estimate);
-      let origin, page;
+      let origin, page, source;
       try {
         if (session.inheritedEventCount > 0)
           origin = await inheritedSource(this.engine, session, args.target, exec.signal);
-        page = readArchive(session, args, this.estimate, origin);
+        page = readArchive(session, args, this.estimate, origin, key => { source = key; });
       } catch (error) {
         exec.signal?.throwIfAborted();
         if (error.code === "ENOENT") {
@@ -678,9 +687,14 @@ export class PenroSessionController {
         if (!origin) throw error;
         throw Error("Inherited archive unavailable: missing or unverifiable original, or invalid read range");
       }
-      const ingressKey = base.startsWith("ingress:") ? base : "ingress:" + base;
-      if (base.startsWith("ingress:") || this.pending.has(ingressKey)) this.recordReread(ingressKey);
-      else this.recordArchiveMiss();
+      if (this.policy.settings.preset === "latest") {
+        if (source?.startsWith("ingress:")) this.recordReread(source);
+        else if (source) this.recordArchiveMiss(source);
+      } else {
+        const ingressKey = base.startsWith("ingress:") ? base : "ingress:" + base;
+        if (base.startsWith("ingress:") || this.pending.has(ingressKey)) this.recordReread(ingressKey);
+        else this.recordArchiveMiss();
+      }
       this.log("recall", { target: args.target });
       return page;
     }
