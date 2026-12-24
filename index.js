@@ -14,7 +14,8 @@
  */
 import { appendOnlyReason } from "./penro-route.js";
 import { installHybrid, installControls, owns } from "./penro-host.js";
-import { observePrompt, readControls } from "./penro-controls.js";
+import { readControls } from "./penro-controls.js";
+import { bindStats, observePrompt } from "./penro-history.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -2839,6 +2840,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const key = sessionKey(agent);
     let state = this.sessionState.get(key);
     if (state) {
+      bindStats(state, agent.session);
       state.liveAgent = toLiveRef(agent);
       this.sessionState.delete(key);
       this.sessionState.set(key, state);
@@ -2873,6 +2875,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       cardRawPaths: [],
       cardRawPathsStructured: false,
     };
+    bindStats(state, agent.session);
     this.sessionState.set(key, state);
     this.enforceSessionLimits(key);
     return state;

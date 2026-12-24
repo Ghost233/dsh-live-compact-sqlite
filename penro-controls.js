@@ -7,6 +7,8 @@ import { directoryIdentity, ensureShadowDirIdentity, sessionDir, shadowDirectory
   shadowFileIdentity, tightenCreatedShadow } from "./shadow.js";
 import { hybridSettings } from "./settings.js";
 import { resolvePreset } from "./penro-presets.js";
+import { restoreStats } from "./penro-history.js";
+export { observePrompt } from "./penro-history.js";
 
 function location(key) {
   const root = shadowDirectory();
@@ -77,21 +79,12 @@ export function changeControls(state, agent, action, value) {
   if (action === "preset") state.penro?.refreshPreset(agent);
 }
 
-export function observePrompt(state, event) {
-  if (!state || event.type !== "assistant/message" || event.data?.interrupted) return;
-  const u = event.data?.usage;
-  if (!u) return;
-  const prompt = (u.inputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
-  if (!Number.isSafeInteger(prompt) || prompt <= 0) return;
-  state.peakTokens = Math.max(state.peakTokens ?? 0, prompt);
-  if (Number.isSafeInteger(u.cacheReadTokens) && u.cacheReadTokens >= 0 && u.cacheReadTokens <= prompt) {
-    state.cacheReads = (state.cacheReads ?? 0) + u.cacheReadTokens;
-    state.promptTokens = (state.promptTokens ?? 0) + prompt;
-  }
-}
-
-export function controlStatus(engine, agent, controller, { dock = false } = {}) {
+export async function controlStatus(engine, agent, controller, { dock = false } = {}) {
   const state = controller.state;
+  const session = agent.session;
+  const sessionTotals = await restoreStats(state, session, engine.ctx.tokenMeter, engine.ctx.logger);
+  if (agent.session !== session || engine.sessionState.get(state.key) !== state ||
+      state.statsPrefix?.session.deref() !== session) return null;
   const savedByLayer = {
     offloads: state.ingressSavedTokens ?? 0, cuts: state.cutSavedTokens ?? 0, folds: state.foldSavedTokens ?? 0,
   };
@@ -103,7 +96,7 @@ export function controlStatus(engine, agent, controller, { dock = false } = {}) 
     savedTokens: savedByLayer.offloads + savedByLayer.cuts + savedByLayer.folds,
     cacheHitRate: state.promptTokens ? state.cacheReads / state.promptTokens : null,
     ...(dock ? {
-      savedByLayer,
+      sessionTotals, savedByLayer,
       cacheReadTokens: state.promptTokens ? state.cacheReads : null,
       measuredPromptTokens: state.promptTokens || null,
     } : {}),

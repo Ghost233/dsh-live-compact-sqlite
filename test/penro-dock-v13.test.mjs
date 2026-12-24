@@ -8,6 +8,7 @@ import { registerLiveCompactDock } from "../penro-dock.js";
 const OWNER = { principal: { kind: "owner" } };
 const API = "/api/live-compact/";
 const snapshot = (sessionId = "session-a", extra = {}) => ({ sessionId, preset: "latest", frozen: false,
+  sessionTotals: true,
   activeTokens: 42000, peakTokens: 96000, savedTokens: 54000, cacheHitRate: 0.75,
   cacheReadTokens: 90000, measuredPromptTokens: 120000, savedByLayer: { offloads: 30000, cuts: 8000, folds: 16000 },
   offloads: 7, cuts: 3, folds: 2, nativeCompactions: 1, tau: 10, offload_q: 0.125, window: 128000, ...extra });
@@ -374,6 +375,7 @@ test("Chinese dock labels keep the reading inline and send the original preset i
   assert.equal(panel.props["aria-label"], "会话压缩");
   assert.equal(panel.props.tabIndex, -1);
   assert.ok(textOf(panel).includes("处理次数13"));
+  assert.ok(textOf(panel).includes("本会话累计"));
   for (const key of ["上下文窗口", "峰值", "预计节省", "缓存读取 / 统计输入", "L1 入站归档", "L2 本地小切", "L3 阶段折叠",
     "原生压缩", "会话预设", "复用间隔", "预计回读概率", "暂停压缩"]) assert.ok(textOf(panel).includes(key), key);
   assert.doesNotMatch(textOf(panel), /offload_q|Freeze|paper-v1|latest|experimental/);
@@ -401,12 +403,14 @@ test("missing usage does not imply a zero hit rate or a full window", async () =
   const client = clientHarness();
   client.render(liveProps());
   client.respond(0, snapshot("session-a", { window: null, cacheHitRate: null,
+    sessionTotals: undefined,
     cacheReadTokens: undefined, measuredPromptTokens: undefined, savedByLayer: undefined,
     offloads: 0, cuts: 0, folds: 0, nativeCompactions: 0 }));
   await client.flush();
   const panel = await openPanel(client);
   assert.equal(all(panel, (n) => n.props.className?.includes("lc-track")).length, 0);
   assert.ok(textOf(panel).includes("Cache reads / measured input—"));
+  assert.ok(textOf(panel).includes("Since takeover"));
   assert.deepEqual(all(panel, (n) => n.type === "td").map(textOf), ["0", "—", "0", "—", "0", "—", "0", "—"]);
   client.tick();
   client.respond(1, snapshot("session-a", { window: 20000, cacheHitRate: 0, cacheReadTokens: 0 }));

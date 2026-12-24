@@ -257,14 +257,14 @@ function controlsFor(engines, pairing) {
   return {
     getStatus: id => run(id),
     action: body => run(body.sessionId, body),
-    handler({ agent, rawInput }) {
+    async handler({ agent, rawInput }) {
       const [action, preset, extra] = (String(rawInput ?? "").trim() || "status").split(/\s+/);
       if (extra || (action === "preset"
         ? !["latest", "vnext", "experimental", "paper-v1"].includes(preset)
         : preset || !["status", "freeze", "unfreeze"].includes(action)))
         return { kind: "error", text: "Usage: /live-compact " + hint };
       try {
-        const status = run(agent?.session?.id, action === "status" ? null : { action, preset }, agent);
+        const status = await run(agent?.session?.id, action === "status" ? null : { action, preset }, agent);
         return status
           ? { kind: "success", text: "Live Compact " + JSON.stringify(status) }
           : { kind: "error", text: "No active Live Compact session" };

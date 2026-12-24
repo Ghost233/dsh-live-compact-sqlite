@@ -5,6 +5,7 @@ import { SessionEstimators, resolveModelConservatism } from "../penro-policy.js"
 import { policySettings, resolvePreset } from "../penro-presets.js";
 import { readable, recoverBody } from "../penro-structure-view.js";
 import { archive, loadArchive } from "../penro-vault.js";
+import { bindStats, restoreStats } from "../penro-history.js";
 import { outerCall, persist, setup } from "./helpers/hybrid.mjs";
 
 const urgent = { contextWindow: 3000 };
@@ -153,6 +154,11 @@ test("v13: null deletion keeps a minimal tombstone, prune and verbatim archive",
   assert.equal(c.state.foldDeleteCount, 1);
   assert.ok(c.state.foldSavedTokens > 0);
   assert.ok(c.state.peakTokens >= c.state.foldSavedTokens);
+  const replay = { key: x.session.id };
+  bindStats(replay, x.session);
+  assert.ok(await restoreStats(replay, x.session, x.meter));
+  assert.equal(replay.stageFoldCount, 1);
+  assert.equal(replay.foldSavedTokens, c.state.foldSavedTokens);
   const saved = await persist(x);
   await saved.reopen();
 });
@@ -277,6 +283,11 @@ test("v13: experimental correction appends after its result and preserves source
   assert.ok(x.session.surface.nodes.includes(source.seq));
   assert.equal(x.session.eventAt(x.session.surface.nodes.at(-2)).type, "tool/result");
   assert.equal(c.state.foldCorrectionCount, 1);
+  const replay = { key: x.session.id };
+  bindStats(replay, x.session);
+  assert.ok(await restoreStats(replay, x.session, x.meter));
+  assert.equal(replay.stageFoldCount, 1);
+  assert.equal(replay.foldSavedTokens, 0);
   const saved = await persist(x);
   await saved.reopen();
 });
