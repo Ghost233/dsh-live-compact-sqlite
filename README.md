@@ -1,10 +1,14 @@
 # 边做边压 Live Compact
 
+<p align="center">
+  <img src="docs/penro-v120-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.0 Capability Matrix" width="100%">
+</p>
+
 Live Compact 是 DSH 的上下文压缩插件。它先备份原文，再在本地归档过长的工具结果、缩短旧输出，保留切点之前的缓存前缀。备份失败时保留原文。只有在阶段折叠更划算或上下文窗口紧张时，插件才提示模型整理摘要。
 
 > 使用官方 **OpenAI Codex CLI 或 Desktop GUI**？推荐安装 [codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact)，可在原生压缩后按行找回日志。
 >
-> `npx codex-live-compact@0.1.0 install`
+> `npx -y codex-live-compact@latest install`
 
 ## 安装
 
