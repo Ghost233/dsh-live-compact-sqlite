@@ -63,12 +63,14 @@ function registerLiveCompactPill(ctx, require) {
     .lc-dock-trigger { min-width: 0; max-width: 100%; padding: 1px 8px; white-space: nowrap;
       color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; }
     .lc-dock-trigger > span { min-width: 0; overflow: hidden; text-overflow: ellipsis }
-    .lc-dock-trigger[aria-expanded=true], .lc-dock-panel button:hover, .lc-dock-panel summary:hover {
+    .lc-dock-trigger[aria-expanded=true] {
       background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary);
     }
-    @media (hover: hover) { .lc-dock-trigger:hover {
-      background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary);
-    } }
+    @media (hover: hover) and (pointer: fine) {
+      .lc-dock-trigger:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary) }
+      .lc-dock-panel button:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary) }
+      .lc-dock-panel summary:hover { color: var(--dsw-alias-label-primary) }
+    }
     .lc-dock-trigger[data-frozen=true] { color: var(--dsw-alias-state-warn-primary) }
     .lc-dock-panel {
       --lc-muted: var(--dsw-alias-label-secondary);
@@ -109,7 +111,8 @@ function registerLiveCompactPill(ctx, require) {
     .lc-dock-panel button[aria-pressed=true] { color: var(--lc-fg); font-weight: 500;
       background: var(--dsw-alias-bg-layer-2); box-shadow: 0 0 0 1px var(--lc-line) }
     .lc-dock-panel summary { display: flex; align-items: center; gap: 4px; color: var(--lc-muted); cursor: pointer;
-      min-height: 28px; margin-left: -4px; padding: 4px; border-radius: 4px; list-style: none }
+      min-height: 28px; margin-left: -4px; padding: 4px; border-radius: 4px; list-style: none;
+      background: transparent; -webkit-tap-highlight-color: transparent }
     .lc-dock-panel summary::-webkit-details-marker { display: none }
     .lc-dock-panel details[open] summary { margin-bottom: 6px }
     .lc-dock-panel details[open] summary svg { transform: rotate(90deg) }
