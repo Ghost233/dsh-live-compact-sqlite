@@ -22,11 +22,11 @@ test("#162 Gemini aliases use family estimates only when host pricing is absent"
   }
 });
 
-async function batch(t, { provider = "antigravity", config, usage, interrupted, window = 1000000, tail = 6500 } = {}) {
+async function batch(t, { provider = "antigravity", config, usage, interrupted, window = 1000000, tail = 6500, prior = 11000, growth = 0 } = {}) {
   const x = await setup(t, config);
   delete x.engine.engineFor;
   Object.assign(x.agent.options, { provider, model: "gemini-helium", maxTokens: 8192 });
-  x.begin("prior context\n".repeat(11000));
+  x.begin("prior context\n".repeat(prior));
   x.round("small", "ok\n".repeat(1500));
   for (let i = 0; i < 3; i++) x.round("recent" + i, "recent data\n".repeat(tail));
   x.end();
@@ -34,6 +34,7 @@ async function batch(t, { provider = "antigravity", config, usage, interrupted, 
   x.session.requestContext = () => ({ ...x.agent.options, contextWindow: window });
   const events = x.session.snapshotEvents().map(e => e.type === "assistant/message"
     ? { ...e, data: { ...e.data, usage, interrupted } } : e);
+  x.engine.stateFor(x.agent).turnBase = x.meter.measure(x.session).totalTokens - growth;
   const before = [...x.session.surface.nodes], rows = [];
   t.mock.method(x.engine, "recordDecision", (_, row) => rows.push(row));
   const writes = t.mock.method(x.engine, "saveShadowBodyAsync");
@@ -79,4 +80,14 @@ test("#162 explicit floor including zero and pressure take precedence over autom
   assert.ok((await batch(t, { config: { turnEndMinGain: 2000 } })).skip);
   assert.ok((await batch(t, { window: 85000 })).committed);
   assert.ok((await batch(t, { config: { thresholdRatio: 0.08 } })).committed);
+});
+
+test("#162 without a route budget only non-urgent cached turns defer", async t => {
+  const small = { window: null, prior: 3000, tail: 2600, growth: 4000 };
+  const { skip } = await batch(t, small);
+  assert.ok(skip && skip.totalTokens < 48000);
+  assert.ok((await batch(t, { window: null })).committed);
+  assert.ok((await batch(t, { ...small, provider: "custom", usage: { cacheWriteTokens: 1 } })).skip);
+  const forced = await batch(t, { ...small, config: { engineMode: "local" } });
+  assert.equal(forced.engine.maxRewriteRatio, 0);
 });
