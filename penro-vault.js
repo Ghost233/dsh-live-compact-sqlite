@@ -282,7 +282,7 @@ function lookup(session, target, resultSeq) {
   return raw.text;
 }
 
-export function readArchive(session, args, estimate, origin) {
+export function readArchive(session, args, estimate, origin, options = {}) {
   if (origin) {
     if (origin.target !== args.target) denied();
     const { id, event } = origin;
@@ -304,27 +304,99 @@ export function readArchive(session, args, estimate, origin) {
   if (offset > end || (first && offset < Number(first))) denied();
   const result = { target, totalLines: lines.length, offset, nextOffset: null, lines: [] };
   const fits = () => estimate(JSON.stringify(result)) <= 3900;
+  const limitRows = Math.min(500, limit);
+  if (!options?.preciseQuery) {
+    for (let i = offset - 1; i < end; i++) {
+      if (query && !lines[i].includes(query)) continue;
+      if (result.lines.length >= limitRows) {
+        result.nextOffset = i + 1;
+        break;
+      }
+      const start = i === offset - 1 ? column : 0;
+      const row = { line: i + 1, text: lines[i].slice(start, start + 16000) };
+      result.lines.push(row);
+      if (start + row.text.length < lines[i].length || !fits()) {
+        result.nextOffset = i + 1;
+        if (result.lines.length > 1) {
+          result.lines.pop();
+          break;
+        }
+        while (!fits() && row.text.length) row.text = row.text.slice(0, Math.floor(row.text.length / 2));
+        if (!row.text.isWellFormed()) row.text = row.text.slice(0, -1);
+        if (!row.text) denied();
+        result.nextColumn = start + row.text.length;
+        break;
+      }
+    }
+    return result;
+  }
   for (let i = offset - 1; i < end; i++) {
-    if (query && !lines[i].includes(query)) continue;
-    if (result.lines.length >= Math.min(500, limit)) {
+    const line = lines[i];
+    const hit = query ? line.indexOf(query) : -1;
+    if (query && hit < 0) continue;
+    if (result.lines.length >= limitRows) {
       result.nextOffset = i + 1;
       break;
     }
-    const start = i === offset - 1 ? column : 0;
-    const row = { line: i + 1, text: lines[i].slice(start, start + 16000) };
+    const continuing = i === offset - 1 && column > 0;
+    const anchored = Boolean(query) && !continuing;
+    const start = anchored
+      ? snapStart(line, Math.max(0, hit - 256))
+      : i === offset - 1 ? (query ? snapStart(line, column) : column) : 0;
+    const sliceEnd = snapEnd(line, start, Math.min(line.length, start + 16000));
+    const row = query
+      ? { line: i + 1, column: start, text: line.slice(start, sliceEnd) }
+      : { line: i + 1, text: line.slice(start, sliceEnd) };
     result.lines.push(row);
-    if (start + row.text.length < lines[i].length || !fits()) {
-      result.nextOffset = i + 1;
+    if (start + row.text.length < line.length || !fits()) {
       if (result.lines.length > 1) {
         result.lines.pop();
+        result.nextOffset = i + 1;
         break;
       }
-      while (!fits() && row.text.length) row.text = row.text.slice(0, Math.floor(row.text.length / 2));
-      if (!row.text.isWellFormed()) row.text = row.text.slice(0, -1);
-      if (!row.text) denied();
-      result.nextColumn = start + row.text.length;
-      break;
+      if (!fits()) {
+        if (anchored) trimAnchoredRow(row, query, fits);
+        else {
+          while (!fits() && row.text.length) row.text = row.text.slice(0, Math.floor(row.text.length / 2));
+          row.text = line.slice(start, snapEnd(line, start, start + row.text.length));
+          if (!row.text) denied();
+        }
+      }
+      const nextCol = (query ? row.column : start) + row.text.length;
+      if (nextCol < line.length) {
+        result.nextOffset = i + 1;
+        result.nextColumn = nextCol;
+        break;
+      }
     }
   }
   return result;
+}
+
+const isHighSurrogate = (text, index) => { const u = text.charCodeAt(index); return u >= 0xd800 && u <= 0xdbff; };
+const isLowSurrogate = (text, index) => { const u = text.charCodeAt(index); return u >= 0xdc00 && u <= 0xdfff; };
+const snapStart = (text, index) =>
+  index > 0 && index < text.length && isLowSurrogate(text, index) && isHighSurrogate(text, index - 1) ? index - 1 : index;
+const snapEnd = (text, start, end) =>
+  end > start && end < text.length && isHighSurrogate(text, end - 1) && isLowSurrogate(text, end) ? end - 1 : end;
+
+function trimAnchoredRow(row, query, fits) {
+  while (!fits()) {
+    const current = row.text.length;
+    const hit = row.text.indexOf(query);
+    const floor = hit >= 0 ? Math.max(1, hit + query.length) : 1;
+    let next = Math.floor(current / 2);
+    if (hit > 0 && next < floor) {
+      let shift = Math.ceil(hit / 2);
+      if (shift < hit && isLowSurrogate(row.text, shift) && isHighSurrogate(row.text, shift - 1)) shift++;
+      row.text = row.text.slice(shift);
+      row.column += shift;
+      continue;
+    }
+    if (hit >= 0 && current > floor && next < floor) next = floor;
+    if (next < 1) denied();
+    const end = snapEnd(row.text, 0, next);
+    if (end < 1) denied();
+    row.text = row.text.slice(0, end);
+  }
 }

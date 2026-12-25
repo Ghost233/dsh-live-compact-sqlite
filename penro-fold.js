@@ -663,12 +663,14 @@ export class PenroSessionController {
     if (this.sealed(exec)) throw Error("Fold must be called alone");
     if (args.action === "read") {
       const base = archiveTarget(args.target)?.key ?? "";
-      if (base === "fold:index") return readArchive(session, args, this.estimate);
+      const { preciseQuery } = hybridSettings(this.engine.liveConfig);
+      const readOptions = preciseQuery ? { preciseQuery: true } : undefined;
+      if (base === "fold:index") return readArchive(session, args, this.estimate, undefined, readOptions);
       let origin, page;
       try {
         if (session.inheritedEventCount > 0)
           origin = await inheritedSource(this.engine, session, args.target, exec.signal);
-        page = readArchive(session, args, this.estimate, origin);
+        page = readArchive(session, args, this.estimate, origin, readOptions);
       } catch (error) {
         exec.signal?.throwIfAborted();
         if (error.code === "ENOENT") {

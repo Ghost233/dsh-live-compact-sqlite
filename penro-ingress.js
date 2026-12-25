@@ -16,7 +16,37 @@ const excluded = new Set([
 const reads = new Set(["read", "read_file", "view", "fs_read", "str_replace_editor"]);
 const ptcReads = new Set(["read", "read_file", "view", "fs_read"]);
 const MAX_TRACKED_OFFLOADS = 256;
-const diagnostic = /error\b|exception\b|\b(?:fail(?:ed)?|fatal|panic:|traceback|TS\d+|HTTP [45]\d\d)/i;
+const stockDiagnostic = /error\b|exception\b|\b(?:fail(?:ed)?|fatal|panic:|traceback|TS\d+|HTTP [45]\d\d)/i;
+const ansi = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const stripAnsi = (text) => (text.includes("\x1b") ? text.replace(ansi, "") : text);
+const diagnosticHint = /error|exception|fail|fatal|panic:|traceback|TS\d+|ERR!|HTTP(?:\/[\d.]+)?\s+[45]\d\d|crit|emerg|✖|not ok|^\s*E\s{2,}/i;
+const strongDiagnostics = [
+  /\b(?:[A-Z][A-Za-z0-9_]*)?(?:Error|Exception):/g,
+  /\berror\s+TS\d+\b/gi,
+  /\bTS\d+:/g,
+  /\bnpm\s+(?:ERR!|error\b)/g,
+  /\b(?:ERROR|FATAL|CRITICAL|EMERG)\b/g,
+  /\[(?:error|fatal|emerg|crit)\]/gi,
+  /(?<![A-Za-z0-9_$.])(?:error|fatal|panic):/gi,
+  /\bTraceback\s*\(/gi,
+  /\bHTTP(?:\/[\d.]+)?\s+[45]\d\d\b/gi,
+  /\b[1-9]\d*\s+failed\b/gi,
+  /^\s*(?:FAILED\s+\S|✖\s|not ok\s+\d+|E\s{2,}\S)/g,
+];
+const weakDiagnostics = [
+  /(?<![A-Za-z0-9_$.])errors?\b/gi,
+  /\b(?:[A-Z][A-Za-z0-9_]*)?(?:Error|Exception)\b/g,
+  /\bexception\b/gi,
+  /\bfail(?:ed|ure|ures)?\b/gi,
+  /\bfatal\b/gi,
+  /\bTS\d+\b/g,
+];
+const zeroBefore = /(?:^|[^\w])(?:0(?:\.0+)?|no)\s+(?:tests?\s+|items?\s+)?$/i;
+const zeroAfter = /^["']?\s*(?:[:=]\s*)?(?:0(?:\.0+)?(?=\s*(?:$|[,;}\])|]))|(?:false|null|undefined|none|nil)(?=\s*(?:$|[,;}\])]))|(?:""|'')(?=\s*(?:$|[,;}\])])))/i;
+const genericKeyword = /^(?:errors?|fail(?:ed|ure|ures)?):?$/;
+const codePrefix = /^(?:\d+\s*[:|]?\s+|[+-]\s+)/;
+const sourceLine = /^(?:(?:if|for|while|switch|catch)\s*\(|except\*?(?:\s*:|\s*\(|\s+[A-Za-z_][\w.]*(?:\s+as\s+[A-Za-z_]\w*)?\s*:)|else(?:\s+if\s*\(|\s*\{)|(?:try|finally|do)\s*\{|(?:const|let|var)\s+[A-Za-z_$]|(?:async\s+)?function\b|class\s+[A-Za-z_$]|throw\s+new\b|return\s+(?:[A-Za-z_$([{!'"`]|$)|(?:import|export)\s+(?:default\b|type\b|\{|\*|[A-Za-z_$][\w$]*\s+(?:from|=))|raise\s+[A-Za-z_]|def\s+[A-Za-z_]\w*\s*\(|[{}]|\/\/|\/\*|\*\s|(?:console|assert)\.[A-Za-z_$][\w$]*\s*\()/;
+const exceptionHandlerBefore = /(?:(?:^(?:[+-]|\d+\s*[:|]?)|\\n[+-]?|[;:|])\s*except\*?(?:\s+(?:(?:[A-Za-z_][\w.]*\s+as\s+)|(?:[A-Za-z_][\w.]*\.)?)|\s*\([^)\n]{0,60}(?:\)\s*as\s+)?)|\bcatch\s*\([^)\n]{0,60})$/;
 
 function touchesVault(name, args) {
   const root = resolve(shadowDirectory());
@@ -55,13 +85,13 @@ function structured(text, lines) {
   } catch {}
 }
 
-function excerpt(lines) {
+function stockExcerpt(lines) {
   const head = lines.slice(0, 30).join("\n").slice(0, 1500);
   const tail = lines.slice(-35).join("\n").slice(-1750);
-  const error = lines.findIndex((line) => diagnostic.test(line));
+  const error = lines.findIndex((line) => stockDiagnostic.test(line));
   const parts = [head];
   if (error >= 0) {
-    const at = lines[error].search(diagnostic);
+    const at = lines[error].search(stockDiagnostic);
     parts.push(`[first error @ line ${error + 1}] ${lines[error].slice(Math.max(0, at - 150), at + 450)}`);
   }
   parts.push(
@@ -69,6 +99,101 @@ function excerpt(lines) {
     tail,
   );
   return parts.join("\n");
+}
+
+function preciseExcerpt(lines) {
+  const head = sliceSafe(lines.slice(0, 30).map(stripAnsi).join("\n"), 0, 1500);
+  const tailJoined = lines.slice(-35).map(stripAnsi).join("\n");
+  const tail = tailJoined.length > 1750 ? sliceSafe(tailJoined, tailJoined.length - 1750, tailJoined.length) : tailJoined;
+  let firstWeak = null;
+  let firstStrong = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = stripAnsi(lines[i]);
+    if (!diagnosticHint.test(line)) continue;
+    const strong = matchDiagnostics(line, strongDiagnostics);
+    if (strong) {
+      firstStrong = { line: i, ...strong };
+      break;
+    }
+    if (!firstWeak) {
+      const weak = matchDiagnostics(line, weakDiagnostics);
+      if (weak) firstWeak = { line: i, ...weak };
+    }
+  }
+  const hit = firstStrong
+    ? { ...firstStrong, first: !firstWeak }
+    : firstWeak
+      ? { ...firstWeak, first: true }
+      : null;
+  const parts = [head];
+  if (hit) {
+    const line = stripAnsi(lines[hit.line]);
+    const start = Math.max(0, hit.index - 150);
+    const end = Math.min(line.length, hit.index + hit.length + 450);
+    const label = hit.first ? "first error" : "diagnostic";
+    const snippet = `${start > 0 ? "… " : ""}${sliceSafe(line, start, end)}${end < line.length ? " …" : ""}`;
+    parts.push(`[${label} @ line ${hit.line + 1}] ${snippet}`);
+  }
+  parts.push(
+    lines.length > 65 ? `[omitted lines 31–${lines.length - 35}, edges may be clipped]` : "[middle omitted]",
+    tail,
+  );
+  return parts.join("\n");
+}
+
+function sliceSafe(text, start, end) {
+  if (start > 0 && start < text.length) {
+    const unit = text.charCodeAt(start);
+    if (unit >= 0xdc00 && unit <= 0xdfff && text.charCodeAt(start - 1) >= 0xd800 && text.charCodeAt(start - 1) <= 0xdbff) start--;
+  }
+  if (end > start && end < text.length) {
+    const unit = text.charCodeAt(end - 1);
+    if (unit >= 0xd800 && unit <= 0xdbff && text.charCodeAt(end) >= 0xdc00 && text.charCodeAt(end) <= 0xdfff) end--;
+  }
+  return text.slice(start, end);
+}
+
+function tokenAround(line, start, end) {
+  const stop = /[\s"'`()[\]{}<>,;]/;
+  let left = start, right = end;
+  while (left > 0 && !stop.test(line[left - 1])) left--;
+  while (right < line.length && !stop.test(line[right])) right++;
+  return line.slice(left, right);
+}
+
+function pathLike(token) {
+  const bare = token.replace(/[,:;.?!]+$/, "");
+  return /[\\/]/.test(token) || /\.[A-Za-z][A-Za-z0-9]{0,7}$/.test(bare);
+}
+
+function isSourceLine(line) {
+  const trimmed = line.trimStart();
+  if (sourceLine.test(trimmed)) return true;
+  const stripped = trimmed.replace(codePrefix, "");
+  return stripped !== trimmed && sourceLine.test(stripped);
+}
+
+function matchDiagnostics(line, patterns) {
+  if (isSourceLine(line)) return null;
+  let best = null;
+  for (const pattern of patterns) {
+    pattern.lastIndex = 0;
+    for (const match of line.matchAll(pattern)) {
+      const index = match.index;
+      const text = match[0];
+      const length = text.length;
+      const beforeStart = Math.max(0, index - 80);
+      const beforeWindow = (beforeStart > 0 ? "a" : "") + line.slice(beforeStart, index);
+      if (exceptionHandlerBefore.test(beforeWindow)) continue;
+      if (zeroBefore.test(line.slice(0, index))) continue;
+      if (genericKeyword.test(text) && zeroAfter.test(line.slice(index + length))) continue;
+      if (!/[\s[\]]/.test(text) && !/(?:Error|Exception|error|fatal|panic):$/.test(text) && pathLike(tokenAround(line, index, index + length)))
+        continue;
+      if (!best || index < best.index || (index === best.index && length > best.length))
+        best = { index, length };
+    }
+  }
+  return best;
 }
 
 // The host retains isError when content is replaced, but successful tool dispatch
@@ -122,7 +247,8 @@ export function offload(engine, exec, result, controller, settings) {
   const receipt = !result.isError && (!result.value?.kind || result.value.kind === "promoted")
     ? backgroundJobReceipt(text, name) : undefined;
   const marker = receipt ? "\n" + receipt.marker : shellExitMarker(name, result, text);
-  let body = (!result.isError && structured(text, lines)) || excerpt(lines);
+  let body = (!result.isError && structured(text, lines)) ||
+    (settings.precisePreview ? preciseExcerpt(lines) : stockExcerpt(lines));
   // Keep the terminal status last, even when the tail was clipped or summarized.
   if (marker) {
     const trimmed = body.trimEnd();

@@ -265,21 +265,23 @@ test("shared capacity is optional, editable, and resettable in either settings s
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 27);
+  assert.equal(ui.fields().length, 29);
   const floor = ui.fields().find(field => field.id === "live-compact-turnEndMinGain");
   assert.equal(floor.numeric, true);
   assert.equal(floor.text, "");
-  for (const name of ["firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "maxOverflowRetries"]) {
+  for (const name of ["firstStepPrefix", "precisePreview", "preciseQuery", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "maxOverflowRetries"]) {
     assert.ok(ui.fields().some(field => field.id === "live-compact-" + name), name);
   }
   assert.equal(ui.fields().find(field => field.id === "live-compact-firstStepPrefix").label, "首轮前缀优化");
+  assert.equal(ui.fields().find(field => field.id === "live-compact-precisePreview").label, "精准入站预览");
+  assert.equal(ui.fields().find(field => field.id === "live-compact-preciseQuery").label, "长行关键词按列回读");
   assert.equal(ui.fields().find(field => field.id === "live-compact-takeoverPresets").text, "true");
   assert.equal(ui.fields().find(field => field.id === "live-compact-takeoverPresets").disabled, false);
   assert.equal(typeof ui.render("summary"), "string");
   ui.dispose();
 });
 
-const HYBRID_FIELDS = ["localCut", "firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism"];
+const HYBRID_FIELDS = ["localCut", "firstStepPrefix", "precisePreview", "preciseQuery", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism"];
 
 test("unconfigured hybrid fields stay empty without overrides or validation errors", async () => {
   const ui = harness();
@@ -295,6 +297,8 @@ test("unconfigured hybrid fields stay empty without overrides or validation erro
     assert.match(ui.fields().find(entry => entry.id === `live-compact-${name}`).options[0].label, /实际默认：true/);
   }
   assert.match(ui.fields().find(entry => entry.id === "live-compact-firstStepPrefix").options[0].label, /实际默认：false/);
+  assert.match(ui.fields().find(entry => entry.id === "live-compact-precisePreview").options[0].label, /实际默认：false/);
+  assert.match(ui.fields().find(entry => entry.id === "live-compact-preciseQuery").options[0].label, /实际默认：false/);
   assert.match(ui.fields().find(entry => entry.id === "live-compact-foldConservatism").options[0].label, /实际默认：auto/);
   assert.equal(ui.render().props.state.dirty, false);
   assert.equal(ui.render().props.state.invalid, false);
@@ -425,7 +429,7 @@ test("localCut scenario guidance follows its field in both locales", () => {
   ui.dispose();
 });
 
-for (const name of ["localCut", "firstStepPrefix", "ingressOffload", "stageFold", "forceCurrentModel"]) {
+for (const name of ["localCut", "firstStepPrefix", "precisePreview", "preciseQuery", "ingressOffload", "stageFold", "forceCurrentModel"]) {
   test(`${name} validates boolean edits, saves both values, and resets to an unset`, async () => {
     const ui = harness({ defaults: { forceCurrentModel: undefined } });
     const field = () => ui.fields().find(entry => entry.id === `live-compact-${name}`);
@@ -531,7 +535,7 @@ test("ingressMinTokens validates numeric drafts, saves zero and positive values,
 });
 
 test("empty edits clear every hybrid override without converting blanks into values", async () => {
-  const user = { localCut: false, firstStepPrefix: true, ingressOffload: false, ingressMinTokens: 0,
+  const user = { localCut: false, firstStepPrefix: true, precisePreview: true, preciseQuery: true, ingressOffload: false, ingressMinTokens: 0,
     stageFold: false, foldConservatism: "auto", forceCurrentModel: true };
   const ui = harness({ defaults: { forceCurrentModel: undefined }, user });
   for (const name of Object.keys(user)) {
@@ -553,9 +557,9 @@ test("empty edits clear every hybrid override without converting blanks into val
 });
 
 test("reset re-inherits composition values without retaining user overrides", async () => {
-  const base = { localCut: true, firstStepPrefix: true, ingressOffload: false, ingressMinTokens: 512,
+  const base = { localCut: true, firstStepPrefix: true, precisePreview: true, preciseQuery: true, ingressOffload: false, ingressMinTokens: 512,
     stageFold: true, foldConservatism: 2 };
-  const user = { localCut: false, firstStepPrefix: false, ingressOffload: true, ingressMinTokens: 1024,
+  const user = { localCut: false, firstStepPrefix: false, precisePreview: false, preciseQuery: false, ingressOffload: true, ingressMinTokens: 1024,
     stageFold: false, foldConservatism: "light" };
   const ui = harness({ base, user });
   for (const name of HYBRID_FIELDS) {
@@ -641,7 +645,7 @@ test("native select edits update all mode previews before saving and discard res
 });
 
 test("each boolean has three native choices and can force its inherited value explicitly", async () => {
-  for (const [name, inherited] of Object.entries({ localCut: true, firstStepPrefix: false, ingressOffload: true, stageFold: true, forceCurrentModel: false })) {
+  for (const [name, inherited] of Object.entries({ localCut: true, firstStepPrefix: false, precisePreview: false, preciseQuery: false, ingressOffload: true, stageFold: true, forceCurrentModel: false })) {
     const ui = harness({ base: { [name]: inherited } });
     assert.deepEqual(Array.from(selectOf(ui, name).children, option => option.props.value), ["", "true", "false"], name);
     assert.equal(selectOf(ui, name).props.value, "", name);
@@ -873,8 +877,8 @@ test("bundle and component pages have one edit session and display the saved pre
   assert.equal(row.options.key, "dsh-live-compact#compaction-spine");
   assert.equal(row.component, ui.entries.get(ui.entry.name).component);
   assert.equal(row.options.inject().hooks.liveCompact, ui.face.hooks.liveCompact);
-  assert.equal(ui.fields().length, 27);
-  assert.equal(new Set(ui.fields().map(f => f.id)).size, 27);
+  assert.equal(ui.fields().length, 29);
+  assert.equal(new Set(ui.fields().map(f => f.id)).size, 29);
   assert.deepEqual(ui.writes, []);
   assert.equal(changeText(ui), "");
   const select = () => ui.nodes("select").find(n => n.props.id === "live-compact-firstStepPrefix");
@@ -901,7 +905,7 @@ test("bundle and component pages have one edit session and display the saved pre
 test("a legacy component entry survives a missing bundle slot, and both depend on the form", () => {
   const old = harness({ bundleSlot: false });
   assert.deepEqual([...old.entries.keys()], ["plugins.row.config"]);
-  assert.equal(old.fields().length, 27);
+  assert.equal(old.fields().length, 29);
   old.dispose();
   const absent = harness({ served: false });
   assert.equal(absent.entries.size, 0);

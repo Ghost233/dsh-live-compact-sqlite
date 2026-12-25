@@ -76,6 +76,7 @@ const ENGINE_ENV = Object.freeze({
 export const HYBRID_DEFAULTS = Object.freeze({
   penroPreset: "latest", activeWorkHysteresis: 2,
   firstStepPrefix: false,
+  precisePreview: false, preciseQuery: false,
   localCut: true, ingressOffload: true, ingressMinTokens: 0, stageFold: true, foldConservatism: "auto",
 });
 
@@ -108,6 +109,8 @@ export function hybridSettings(config = {}, env = process.env) {
     penroPreset: ["paper-v1", "experimental"].includes(preset) ? preset : HYBRID_DEFAULTS.penroPreset,
     activeWorkHysteresis: hysteresis > 0 ? hysteresis : HYBRID_DEFAULTS.activeWorkHysteresis,
     firstStepPrefix: bool(config.firstStepPrefix, env?.SPINE_FIRST_STEP_PREFIX, HYBRID_DEFAULTS.firstStepPrefix),
+    precisePreview: bool(config.precisePreview, env?.SPINE_PRECISE_PREVIEW, HYBRID_DEFAULTS.precisePreview),
+    preciseQuery: bool(config.preciseQuery, env?.SPINE_PRECISE_QUERY, HYBRID_DEFAULTS.preciseQuery),
     localCut: bool(config.localCut, env?.SPINE_LOCAL_CUT, true),
     ingressOffload: bool(config.ingressOffload, env?.SPINE_INGRESS_OFFLOAD, true),
     ingressMinTokens: Number.isSafeInteger(floor) && floor >= 0 ? floor : HYBRID_DEFAULTS.ingressMinTokens,
@@ -226,6 +229,8 @@ export function configSchema(z, stockSchema) {
       .description("强制官方大压缩跟随当前会话所选模型，覆盖专用摘要模型。开启后历史内容可能发送至新供应商。")
       .volatile(),
     firstStepPrefix: z.boolean().description("首轮前缀优化（默认关闭）。新会话和独立子代理优先写入工作区指令和技能目录，会改变首轮消息的保存顺序。").volatile(),
+    precisePreview: z.boolean().description("精准入站预览（默认关闭）。开启后过滤源码、文件路径、零计数与异常捕获噪音，去 ANSI 并优先展示真实诊断；关闭即还原上游原版预览规则。").volatile(),
+    preciseQuery: z.boolean().description("长行关键词按列回读（默认关闭）。开启后按关键词回读超长行时首屏直接定位命中列并返回 column 偏移，不影响无查询或显式列回读；关闭即还原上游原版从第 0 列分页。").volatile(),
     localCut: z.boolean().description("启用本地确定性小切。默认 true（三层融合）适合前端调试、高频命令和测试循环，默认从 20K token 起在本地修剪旧工具轮，无需模型摘要。跨多轮重构、排障或调研需要保留更多原文时，设为 false（原生 Penro Loop），停用轮中和轮末小切，保留动态归档和阶段折叠。").volatile(),
     ingressOffload: z.boolean().description("在工具结果进入上下文前归档大型文本。").volatile(),
     ingressMinTokens: count(0).description("工具结果动态归档的附加下限；0（默认）表示完全由 Penro 信息流缓存经济学动态计算。").volatile(),

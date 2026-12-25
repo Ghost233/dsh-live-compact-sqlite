@@ -236,9 +236,10 @@ window.__ModuleLoader__.load({
       { id: "summary", keys: ["thresholdRatio", "headroomTokens", "retainTokens", "compactionRetries", "maxOverflowRetries", "forceCurrentModel"] },
     ];
     const KEYS = ["engineMode", "localCut", ...CUT_THRESHOLDS, "appendOnlyReasoningGuard", "firstStepPrefix", "shadowMaxMiB",
+      "precisePreview", "preciseQuery",
       ...GROUPS.flatMap((group) => group.keys)];
     const BOOLEAN_DEFAULTS = {
-      localCut: true, firstStepPrefix: false, ingressOffload: true, stageFold: true, forceCurrentModel: false,
+      localCut: true, firstStepPrefix: false, precisePreview: false, preciseQuery: false, ingressOffload: true, stageFold: true, forceCurrentModel: false,
     };
     const SELECT_DEFAULTS = { ...BOOLEAN_DEFAULTS, engineMode: "auto", appendOnlyReasoningGuard: "auto", penroPreset: "latest", foldConservatism: "auto" };
     const OPTIONS = {
@@ -313,6 +314,8 @@ window.__ModuleLoader__.load({
     const COPY = {
       localCut: [["启用本地确定性小切", "在本地裁剪较早的工具结果，无需调用摘要模型。"], ["Enable deterministic local cuts", "Trim older tool results locally without a summary request."]],
       firstStepPrefix: [["首轮前缀优化", "默认关闭。重载预设后，仅调整新会话和独立子代理的首轮指令顺序。缓存命中取决于服务商。"], ["First-step prefix optimization", "Off by default. After preset reload, reorders first-step instructions for new sessions and independent subagents only. Cache hits depend on the provider."]],
+      precisePreview: [["精准入站预览", "默认关闭（沿用上游原版预览规则）。开启后过滤源码、路径、零计数与异常捕获噪音，去 ANSI 并优先展示真实诊断；关闭后还原原版行为（已挂载预设需重载生效）。"], ["Precise ingress preview", "Off by default (keeps upstream preview rules). When enabled, filters source, path, zero-count and exception-handler noise, strips ANSI and prioritizes concrete diagnostics; turn off to restore upstream behavior (reload mounted presets to apply)."]],
+      preciseQuery: [["长行关键词按列回读", "默认关闭（沿用上游从第 0 列分页）。开启后按关键词回读超长行时首屏直接定位命中列并返回 column 偏移；关闭后还原原版行为（已挂载预设需重载生效）。"], ["Anchored long-line query", "Off by default (keeps upstream column-0 pagination). When enabled, query reads jump directly to the first matching column on long lines and return column offsets; turn off to restore upstream behavior (reload mounted presets to apply)."]],
       ingressOffload: [["大结果入站归档", "独立控制大工具结果的入站归档。"], ["Archive large results on ingress", "Controls archival of large tool results independently."]],
       ingressMinTokens: [["工具结果归档附加下限", "默认 0，由 Penro 动态计算。"], ["Additional ingress token floor", "Default 0 lets Penro calculate the threshold dynamically."]],
       penroPreset: [["Penro 预设", "默认 latest。会话预设优先于此设置。"], ["Penro preset", "Defaults to latest. A session override takes precedence."]],
@@ -614,6 +617,8 @@ window.__ModuleLoader__.load({
       renderField("firstStepPrefix"),
       h(CapacityStatus, { t, revision: state.capacityRevision }),
       renderField("shadowMaxMiB"),
+      renderField("precisePreview"),
+      renderField("preciseQuery"),
       h("h4", { style: { margin: "12px 0 0" } }, t("advanced")), ...advanced);
     }
 

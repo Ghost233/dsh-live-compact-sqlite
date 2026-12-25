@@ -15,7 +15,7 @@ import Gate, { rewritePresetConfig } from "../gate.js";
 import { DEFAULTS, ENV, engineConfig, hybridSettings, readSettings } from "../settings.js";
 
 // Only these plugin test variables are read or changed. Never use a real profile.
-const envKeys = ["SPINE_LOCAL_CUT", "SPINE_STAGE_FOLD", "SPINE_INGRESS_OFFLOAD", ...Object.values(ENV), "SPINE_THRESHOLD_RATIO", "SPINE_HEADROOM_TOKENS", "SPINE_RETAIN_TOKENS",
+const envKeys = ["SPINE_LOCAL_CUT", "SPINE_STAGE_FOLD", "SPINE_INGRESS_OFFLOAD", "SPINE_PRECISE_PREVIEW", "SPINE_PRECISE_QUERY", ...Object.values(ENV), "SPINE_THRESHOLD_RATIO", "SPINE_HEADROOM_TOKENS", "SPINE_RETAIN_TOKENS",
   "SPINE_ENGINE_FAIL", "SPINE_STOCK_FAIL", "SPINE_SHADOW_DIR", "SPINE_THUNDER"];
 const savedEnv = new Map(envKeys.map((key) => [key, process.env[key]]));
 for (const key of envKeys) delete process.env[key];
@@ -620,4 +620,37 @@ test("activeWorkHysteresis is a positive volatile plugin-only number", () => {
   const config = Entry.Config({ activeWorkHysteresis: 0.75 });
   assert.equal(hybridSettings(config).activeWorkHysteresis, 0.75);
   assert.equal(Object.hasOwn(engineConfig(config), "activeWorkHysteresis"), false);
+});
+
+test("precisePreview and preciseQuery default false, respect volatile booleans before env, and stay plugin-local", () => {
+  for (const [name, key] of Object.entries({ precisePreview: "SPINE_PRECISE_PREVIEW", preciseQuery: "SPINE_PRECISE_QUERY" })) {
+    const config = Entry.Config({});
+    assert.equal(Entry.Config.dict[name].meta.volatile, true, name);
+    for (const value of [" 0 ", "FALSE", "Off", " no ", "invalid", undefined])
+      assert.equal(hybridSettings(config, { [key]: value })[name], false, `${name}:${value}`);
+    for (const value of [" 1 ", "TRUE", "On", " yes "])
+      assert.equal(hybridSettings(config, { [key]: value })[name], true, `${name}:${value}`);
+    for (const v of [true, false]) {
+      const explicit = Entry.Config({ [name]: v });
+      assert.equal(hybridSettings(explicit, { [key]: String(!v) })[name], v, `${name}:${v}`);
+      assert.equal(Object.hasOwn(engineConfig(explicit), name), false, name);
+    }
+  }
+});
+
+test("precisePreview and preciseQuery survive live updates and forward to future preset loads", async (t) => {
+  const h = host(t);
+  const root = h.engine({ precisePreview: true, preciseQuery: true });
+  assert.equal(Object.hasOwn(root.engine.config, "precisePreview"), false);
+  assert.equal(Object.hasOwn(root.engine.config, "preciseQuery"), false);
+  const first = h.preset();
+  assert.equal(first.config.precisePreview, true);
+  assert.equal(first.config.preciseQuery, true);
+  await updateFiberConfig(root, { precisePreview: false });
+  await updateFiberConfig(root, { preciseQuery: false });
+  const next = h.preset();
+  assert.equal(next.config.precisePreview, false);
+  assert.equal(next.config.preciseQuery, false);
+  assert.equal(first.config.precisePreview, true);
+  assert.equal(first.config.preciseQuery, true);
 });
