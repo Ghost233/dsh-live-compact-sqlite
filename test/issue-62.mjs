@@ -3,7 +3,8 @@ import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { captureToolResult, PRUNE_MARKER } from "../raw.js";
+import { captureToolResult, hasPruneMarker, prunedTextContradictsOriginal, PRUNE_MARKER } from "../raw.js";
+import { backupClaimOk } from "../plan.js";
 import Spine from "../index.js";
 import { releaseRootStockCompaction } from "../shell.js";
 import { STOCK_ENGINE } from "../adapter.js";
@@ -21,8 +22,31 @@ test("#62 starts the shadow worker through an eval import bootstrap", () => {
 
 test("#62 already-pruned capture is unrecoverable and does not retry", () => {
   const dir = mkdtempSync(join(tmpdir(), "spine-already-pruned-"));
-  const result = captureToolResult({ dir, toolCallId: "call-pruned", text: `x ${PRUNE_MARKER}` });
+  const result = captureToolResult({ dir, toolCallId: "call-pruned", text: `x\n${PRUNE_MARKER}\ny` });
   assert.deepEqual(result, { ok: false, reason: "already-pruned", toolCallId: "call-pruned", unrecoverable: true });
+});
+
+test("#163 a quoted prune marker is not a host prune", () => {
+  assert.equal(hasPruneMarker(PRUNE_MARKER), true);
+  assert.equal(hasPruneMarker(`const doc = "${PRUNE_MARKER}";`), false);
+  assert.equal(hasPruneMarker(`const doc = "\\n\\n${PRUNE_MARKER}\\n\\n";`), false);
+  assert.equal(hasPruneMarker(`head\n${PRUNE_MARKER}\ntail`), true);
+  assert.equal(prunedTextContradictsOriginal(`const doc = "${PRUNE_MARKER}";`, "unrelated"), false);
+});
+
+test("#163 a tool result that quotes the prune marker still gets a raw backup", () => {
+  const dir = mkdtempSync(join(tmpdir(), "spine-quoted-prune-"));
+  const text = `const doc = "\\n\\n${PRUNE_MARKER}\\n\\n";`;
+  const result = captureToolResult({ dir, toolCallId: "call-quoted", text });
+  assert.equal(result.ok, true);
+  assert.equal(readFileSync(result.path, "utf8"), text);
+});
+
+test("#163 backupClaimOk ignores quoted markers and reports host-pruned results", () => {
+  const quoted = { content: [{ type: "text", text: `const doc = "${PRUNE_MARKER}";` }] };
+  const pruned = { content: [{ type: "text", text: `head\n${PRUNE_MARKER}\ntail` }] };
+  assert.equal(backupClaimOk([quoted]), true);
+  assert.equal(backupClaimOk([pruned]), false);
 });
 
 test("#62 advances past an already-pruned result and captures later results", () => {

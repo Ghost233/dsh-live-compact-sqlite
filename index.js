@@ -27,7 +27,7 @@ import { observeBatch, observeUsage } from "./penro-economics.js";
 import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext } from "./adapter.js";
 import { DEFAULTS, engineConfig, forceCurrentModel, hybridSettings, normalizeRetryConfig, readSettings, routeSettings } from "./settings.js";
 import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
-import { captureOwnedToolResult, contentHash, PRUNE_MARKER, prunedTextContradictsOriginal, rawExcerptText, rawName, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
+import { captureOwnedToolResult, contentHash, hasPruneMarker, prunedTextContradictsOriginal, rawExcerptText, rawName, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
 import {
   ensureShadowDir,
   ensureShadowDirIdentity,
@@ -1030,7 +1030,7 @@ function pruneReplacementProvenance(session, event, record) {
       return "contradicted";
     }
     const priorText = String(messageText(prior.data?.message) ?? "");
-    if (!priorText.includes(PRUNE_MARKER)) {
+    if (!hasPruneMarker(priorText)) {
       return Buffer.byteLength(priorText, "utf8") === record.bytes && contentHash(priorText) === record.sha256
         ? "matched"
         : "contradicted";
@@ -4172,7 +4172,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const checked = raw?.ok ? verifiedRaw(raw) : { ok: false };
         if (id && checked.ok) {
           const eventStr = String(eventBody ?? "");
-          const hasMarker = eventStr.includes(PRUNE_MARKER);
+          const hasMarker = hasPruneMarker(eventStr);
           if (!hasMarker) {
             const eventBytes = Buffer.byteLength(eventStr, "utf8");
             if (eventBytes !== checked.bytes || contentHash(eventStr) !== checked.sha256) {
@@ -4195,24 +4195,30 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           }
         }
         if (!id || !checked.ok) {
-          if (id && checked.retryable === true) {
-            raw = {
-              ...raw,
-              ok: false,
-              reason: checked.reason || "unreadable-file",
-              aclVerified: false,
-              retryable: true,
-            };
-            this.rawSeen.set(this.rawKey(session, id), raw);
-            this.noteCaptureResult(session, event, raw);
+          // A host-pruned result was already stripped before capture. Its raw
+          // text cannot be recovered, so the card records 无完整备份 and the
+          // cut may proceed without a raw path instead of failing forever.
+          if (!(id && raw?.unrecoverable === true)) {
+            if (id && checked.retryable === true) {
+              raw = {
+                ...raw,
+                ok: false,
+                reason: checked.reason || "unreadable-file",
+                aclVerified: false,
+                retryable: true,
+              };
+              this.rawSeen.set(this.rawKey(session, id), raw);
+              this.noteCaptureResult(session, event, raw);
+            }
+            const missing = new Error(`spine: raw backup missing before cut: ${id || "unknown"}`);
+            missing.retryable = raw == null || raw.retryable === true || checked.retryable === true;
+            throw missing;
           }
-          const missing = new Error(`spine: raw backup missing before cut: ${id || "unknown"}`);
-          missing.retryable = raw == null || raw.retryable === true || checked.retryable === true;
-          throw missing;
+        } else {
+          if (raw?.path) spanRawPaths.push(raw.path);
+          selectedRawChecks.set(id, raw);
+          backups?.set(id, raw);
         }
-        if (raw?.path) spanRawPaths.push(raw.path);
-        selectedRawChecks.set(id, raw);
-        backups?.set(id, raw);
       }
       messages.push({
         role: eventRole(session, seq),
@@ -5015,7 +5021,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     for (const entry of entries) {
       const text = typeof entry === "string" ? entry : entry.text;
       const event = typeof entry === "object" ? entry.event : null;
-      if (text.includes(PRUNE_MARKER)) {
+          if (hasPruneMarker(text)) {
         const prov = pruneReplacementProvenance(session, event, record);
         if (prov === "contradicted") return "contradicted";
         const legitReplace = !duplicateVisible && prov === "matched";
@@ -5095,7 +5101,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   trustedIdentityMismatch(session, id, text) {
     const trusted = this.trustedRawIdentities?.get(this.rawKey(session, id));
     if (!trusted) return false;
-    if (String(text ?? "").includes(PRUNE_MARKER)) return false;
+    if (hasPruneMarker(String(text ?? ""))) return false;
     const bytes = Buffer.byteLength(String(text ?? ""), "utf8");
     const sha256 = contentHash(String(text ?? ""));
     return trusted.bytes !== bytes || trusted.sha256 !== sha256;
@@ -5147,7 +5153,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
     if (!cached || cached.retryable === true) return cached || null;
     if (cached.unrecoverable) {
-      if (String(text).includes(PRUNE_MARKER)) return cached;
+      if (hasPruneMarker(String(text))) return cached;
       const refused = { ok: false, reason: "duplicate-tool-call-id", toolCallId: id, retryable: false };
       this.notePermanentRawRefusal(session, id, refused);
       this.rawSeen.set(key, refused);
@@ -5166,7 +5172,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!Number.isInteger(cached.bytes) || typeof cached.sha256 !== "string") return cached;
     this.noteTrustedRawIdentity(session, id, cached);
     const textStr = String(text ?? "");
-    if (textStr.includes(PRUNE_MARKER)) {
+    if (hasPruneMarker(textStr)) {
       const prov = pruneReplacementProvenance(session, event, cached);
       if (prov === "contradicted") {
         const refused = { ok: false, reason: "duplicate-tool-call-id", toolCallId: id, retryable: false };
@@ -5431,7 +5437,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const id = event.data?.message?.toolCallId;
         if (id) {
           const text = String(messageText(event.data?.message) ?? "");
-          const isPruned = text.includes(PRUNE_MARKER);
+          const isPruned = hasPruneMarker(text);
           if (!seen.has(id)) {
             seen.add(id);
             if (!isPruned) seenBodies.set(id, { bytes: Buffer.byteLength(text, "utf8"), sha256: contentHash(text), text });
@@ -5536,7 +5542,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const id = event.data?.message?.toolCallId;
         if (id) {
           const text = String(messageText(event.data?.message) ?? "");
-          const isPruned = text.includes(PRUNE_MARKER);
+          const isPruned = hasPruneMarker(text);
           if (!seen.has(id)) {
             seen.add(id);
             if (!isPruned) seenBodies.set(id, { bytes: Buffer.byteLength(text, "utf8"), sha256: contentHash(text), text });
@@ -6259,7 +6265,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       const raw = id ? this.rawSeen.get(`${key}\0${id}`) : null;
       const verified = id && raw && this.matchesTrustedRawIdentity(key, id, raw) ? raw : null;
       const restored = id ? restoreToolText(message, verified) : message;
-      if (messageText(restored).includes(PRUNE_MARKER)) claimOk = false;
+      if (hasPruneMarker(messageText(restored))) claimOk = false;
       chunks.push(shadowSections(restored));
     }
     return { body: chunks.join("\n\n"), claimOk };

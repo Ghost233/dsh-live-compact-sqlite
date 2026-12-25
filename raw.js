@@ -34,14 +34,16 @@ import {
   writeShadowOwner,
   withShadowRoot,
 } from "./shadow.js";
+import { hasPruneMarker, pruneMarkerPositions, PRUNE_MARKER } from "./prune-marker.js";
 
-export const PRUNE_MARKER = "[... tool result middle pruned ...]";
+export { hasPruneMarker, PRUNE_MARKER } from "./prune-marker.js";
 
 export function prunedTextContradictsOriginal(prunedText, originalText) {
   if (typeof prunedText !== "string" || typeof originalText !== "string") return false;
-  const firstIdx = prunedText.indexOf(PRUNE_MARKER);
-  if (firstIdx < 0) return false;
-  const lastIdx = prunedText.lastIndexOf(PRUNE_MARKER);
+  const positions = pruneMarkerPositions(prunedText);
+  if (positions.length === 0) return false;
+  const firstIdx = positions[0];
+  const lastIdx = positions[positions.length - 1];
   const head = prunedText.slice(0, firstIdx).replace(/\r?\n+$/, "");
   const tail = prunedText.slice(lastIdx + PRUNE_MARKER.length).replace(/^\r?\n+/, "");
   if (originalText.length === 0) return true;
@@ -155,7 +157,7 @@ function readExistingSafe(file, toolCallId, { includeText = false } = {}) {
     } catch (error) {
       return { ok: false, reason: "unreadable-file", toolCallId, retryable: transientCaptureError(error) };
     }
-    if (stored.length !== meta.bytes || contentHash(stored) !== meta.sha256 || stored.includes(PRUNE_MARKER)) {
+    if (stored.length !== meta.bytes || contentHash(stored) !== meta.sha256 || hasPruneMarker(stored.toString("utf8"))) {
       return { ok: false, reason: "hash-mismatch", toolCallId };
     }
     return {
@@ -478,7 +480,7 @@ export function verifyRawText(record, text) {
     return { ok: false, toolCallId: id };
   }
   const preBytes = Buffer.from(text, "utf8");
-  if (contentHash(preBytes) === record.sha256 && preBytes.length === record.bytes && !text.includes(PRUNE_MARKER)) {
+  if (contentHash(preBytes) === record.sha256 && preBytes.length === record.bytes && !hasPruneMarker(text)) {
     return {
       ok: true,
       text,
@@ -527,7 +529,7 @@ export function verifiedRaw(record, readFile = readFileSync) {
   }
   const bytes = typeof stored === "string" ? Buffer.from(stored, "utf8") : stored;
   const text = typeof stored === "string" ? stored : stored.toString("utf8");
-  if (contentHash(bytes) !== record.sha256 || bytes.length !== record.bytes || text.includes(PRUNE_MARKER)) {
+  if (contentHash(bytes) !== record.sha256 || bytes.length !== record.bytes || hasPruneMarker(text)) {
     return { ok: false, toolCallId: id };
   }
   return {
@@ -546,7 +548,7 @@ export function rawExcerptText(surface, record) {
   if (checked?.ok) return { text: checked.text, raw: checked };
   const surfaceText = String(surface ?? "");
   const id = record?.toolCallId || "";
-  if (record && surfaceText.includes(PRUNE_MARKER)) return { text: "", raw: id ? { ok: false, toolCallId: id } : undefined };
+  if (record && hasPruneMarker(surfaceText)) return { text: "", raw: id ? { ok: false, toolCallId: id } : undefined };
   if (record) return { text: surfaceText, raw: { ok: false, toolCallId: id } };
   return { text: surfaceText, raw: undefined };
 }
@@ -558,7 +560,7 @@ export function rawExcerptText(surface, record) {
 export function captureToolResult(options) {
   const { dir, toolCallId, access = {}, root = shadowRootForDir(dir) } = options;
   if (!toolCallId) return { ok: false, reason: "missing-id", toolCallId: "" };
-  if (!existsSync(join(dir, rawName(toolCallId))) && String(options.text ?? "").includes(PRUNE_MARKER)) {
+  if (!existsSync(join(dir, rawName(toolCallId))) && hasPruneMarker(String(options.text ?? ""))) {
     return { ok: false, reason: "already-pruned", toolCallId, unrecoverable: true };
   }
   try {
@@ -600,7 +602,7 @@ function captureToolResultLocked({
   const bytes = Buffer.from(body, "utf8");
   const hash = contentHash(bytes);
 
-  if (!existsSync(file) && body.includes(PRUNE_MARKER)) {
+  if (!existsSync(file) && hasPruneMarker(body)) {
     return { ok: false, reason: "already-pruned", toolCallId, unrecoverable: true };
   }
 
@@ -619,7 +621,7 @@ function captureToolResultLocked({
   let recoveryClaim = null;
 
   const verifyExistingAgainstBody = (existing) => {
-    if (body.includes(PRUNE_MARKER)) {
+    if (hasPruneMarker(body)) {
       const rawProv = typeof allowPruned === "function" ? allowPruned(existing) : "unknown";
       const prov = rawProv === true ? "matched" : rawProv === false ? "unknown" : rawProv;
       if (prov === "contradicted") {
@@ -655,7 +657,7 @@ function captureToolResultLocked({
       // key released in finally.
       if (pathDefinitelyAbsent(metaPath)) {
         const owned = isShadowRootOwned();
-        if (!body.includes(PRUNE_MARKER) && !isLiveInProcessPendingBackup(file)) {
+        if (!hasPruneMarker(body) && !isLiveInProcessPendingBackup(file)) {
           let preId = "";
           try {
             const pre = lstatSync(file, { bigint: true });
@@ -888,7 +890,7 @@ function captureToolResultLocked({
       return existing;
     }
 
-    if (body.includes(PRUNE_MARKER)) {
+    if (hasPruneMarker(body)) {
       return { ok: false, reason: "already-pruned", toolCallId, unrecoverable: true };
     }
 

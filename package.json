@@ -29,6 +29,7 @@
     "gate.js",
     "plan.js",
     "raw.js",
+    "prune-marker.js",
     "shadow.js",
     "shadow-save-worker.mjs",
     "shadow-search.js",
