@@ -124,6 +124,23 @@ Penro Loop 原作者为 Xiangjin Xie（向近）。改编部分按 Apache-2.0 �
 - **阶段折叠**。同一轮内折叠被拒两次后，本轮不再提示或接受折叠。归档空间不足或归档不可用时，首次失败就暂停。连续失败还会触发跨轮冷却。可继续执行任务、用 `read` 和 `find` 回查，自动压缩仍然有效。只允许折叠提示中列出的范围。宿主插入的工具任务和子代理状态通知不会使授权失效，新的用户消息仍会使授权失效。
 - **升级 DSH**。在已验证的 0.2 和 0.3 版本中，`compactionRetries` 控制压缩后仍超阈值的额外尝试次数，`maxOverflowRetries` 控制模型请求超窗后的恢复次数。0.4.0-alpha.1 只保留后者，默认 1。升级时显式保存的旧键会映射到新键，两者同时存在时以新键为准。
 
+### 试验：明确支持无状态完整重放的 Responses 路由
+
+默认仍保护 GPT-6.2+、o3、o4 等 Responses 路由。如果适配器及上游**每次都接受完整重建的消息历史**，并且不依赖之前的响应、会话状态或推理回放，可以在插件配置中逐条声明。仅凭模型名、`store: false`、服务重启或 DSH 新建请求序列，无法确认这项能力。
+
+```yaml
+appendOnlyReasoningGuard: auto
+statelessResponsesRoutes:
+  - provider: my-stateless-bridge
+    model: project/gpt-6.3
+```
+
+`provider` 和 `model` 填实际注册的完整 ID，精确匹配，不支持通配。声明默认空，`on` 仍强制保护。删除对应项或改为 `[]` 可撤销声明。
+
+插件只对已核对的当前请求开放普通 L2 小切和 L3 阶段折叠，仍要满足各层开关、收益、授权和会话条件。请求头、当前选择与路由须一致。助手历史只接受同一路由的普通文本与工具调用；存在推理块、签名、适配器私有 `replayState`、续接标识或无法核实的历史时仍会保护。提交前复查新增消息，替换后须等新请求重新确认。
+
+这不会把有状态接口变成无状态接口。持续携带回放数据的适配器不适用，仍可使用 L1、原文回读和宿主边界压缩。
+
 ## 1.2.0 · Live Compact × Penro Loop 三层动态缓存经济学融合
 
 **特别感谢 Xiangjin Xie（向近，[@muzhi-xie](https://github.com/muzhi-xie)）** 创作的 [Penro Loop](https://github.com/muzhi-xie/penro-loop) 和论文 [*Penro Loop: The Endless Ascent Inside a Finite Context Window*](https://arxiv.org/abs/2612.27532)。1.2.0 将 Penro Loop 1.1.0 的缓存成本模型、在线估计器和折叠策略移植为 ESM。改编部分按 Apache-2.0 分发，见 [NOTICE](NOTICE) 和 [LICENSE-PENRO](LICENSE-PENRO)。
