@@ -32,7 +32,8 @@ const parameters = {
         required: ["start_id", "text"],
         additionalProperties: false,
         properties: {
-          start_id: string, end_id: string,
+          start_id: { ...string, description: 'First group ID. For notice A..B pass {"start_id":"A","end_id":"B"}. For a single ID omit end_id.' },
+          end_id: { ...string, description: 'Last group ID, inclusive. For A..B pass {"start_id":"A","end_id":"B"}. Omit end_id for a single entry.' },
           text: { anyOf: [{ type: "string", minLength: 1 }, { type: "null" }] },
           correction: { type: "boolean", description: "Experimental only. Append a factual correction to one summary at the tail." },
           override: { type: "boolean", description: "Experimental only. Allow a non-shrinking in-place rewrite of a summary." },
