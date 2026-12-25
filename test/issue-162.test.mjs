@@ -8,10 +8,16 @@ test("#162 bridge families use cloud economics without a URL, respecting explici
   for (const provider of ["antigravity", "Antigravity-cli", "workbuddy", "workbuddy-global", "workbuddy2"]) {
     assert.deepEqual(resolveEngine({ provider, env: {} }), { engine: "cloud", source: "provider" });
     assert.equal(resolveEngine({ provider, engineMode: "local", cacheObserved: true }).engine, "local");
-    assert.equal(resolveEngine({ provider, baseURL: "http://localhost", env: {} }).engine, "local");
+    assert.equal(resolveEngine({ provider, baseURL: "bridge://127.0.0.1", env: {} }).engine, "cloud");
+    for (const baseURL of ["http://localhost", "HTTPS://127.0.0.1", "127.0.0.1:9000"]) {
+      assert.equal(resolveEngine({ provider, baseURL, cacheObserved: true, env: {} }).engine, "local");
+    }
   }
   assert.equal(resolveEngine({ provider: "custom", env: {} }).engine, "local");
-  assert.equal(resolveEngine({ provider: "custom", cacheObserved: true, env: {} }).engine, "cloud");
+  for (const baseURL of ["", "custom+ipc://127.0.0.1"]) {
+    assert.deepEqual(resolveEngine({ provider: "custom", baseURL, cacheObserved: true, env: {} }),
+      { engine: "cloud", source: "observed-cache" });
+  }
 });
 
 test("#162 Gemini aliases use family estimates only when host pricing is absent", () => {

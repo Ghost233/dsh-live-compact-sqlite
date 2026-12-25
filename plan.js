@@ -852,7 +852,10 @@ export function resolveEngine({ provider = "", baseURL = "", engineMode, cacheOb
       return { engine: "local", source: "invalid-address" };
     }
   }
-  const host = hostOf(baseURL);
+  // A bridge URI can point to a local transport even when inference is
+  // remote. Only HTTP endpoints and legacy bare hosts identify the server.
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(String(baseURL).trim())?.[1];
+  const host = scheme && !/^https?$/i.test(scheme) ? "" : hostOf(baseURL);
   if (!host) {
     if (provider === "deepseek-account") return baseURL
       ? { engine: "local", source: "invalid-address" }
