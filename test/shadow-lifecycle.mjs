@@ -546,6 +546,13 @@ async function stopWorker(child) {
 }
 
 test("two Node processes publish parseable cursors without losing distinct sessions", { timeout: 45000 }, async (t) => {
+  // This test observes JSON files on disk. Keep both writers and the reader on that backend.
+  const previous = process.env.SPINE_SQLITE;
+  process.env.SPINE_SQLITE = "0";
+  t.after(() => {
+    if (previous === undefined) delete process.env.SPINE_SQLITE;
+    else process.env.SPINE_SQLITE = previous;
+  });
   const h = runtime(t);
   const { engine } = h.engine();
   const keys = ["cursor.a", "cursora"]; // Same sanitized directory, distinct cursor files.
@@ -579,7 +586,8 @@ test("two Node processes publish parseable cursors without losing distinct sessi
     const ready = new Set(), drained = new Set();
     const exits = keys.map((key) => {
       const child = spawn(process.execPath, ["--input-type=module", "-e", script, key], {
-        cwd: new URL("..", import.meta.url), env: { SPINE_SHADOW_DIR: h.root }, stdio: ["ignore", "ignore", "pipe", "ipc"],
+        cwd: new URL("..", import.meta.url), env: { SPINE_SHADOW_DIR: h.root, SPINE_SQLITE: "0" },
+        stdio: ["ignore", "ignore", "pipe", "ipc"],
       });
       children.push(child);
       child.on("message", message => {

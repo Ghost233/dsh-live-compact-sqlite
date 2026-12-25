@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { captureOwnedToolResult, rawName } from "../raw.js";
+import { captureOwnedToolResult, rawName, readRawToolResult } from "../raw.js";
 import { recordSessionRawPin, rotateShadow, sessionDir } from "../shadow.js";
-import { closeAllSqliteStores, isSqliteManagedDir, openSqliteStore, sqliteRawExists, sqliteReadRawByPath } from "../sqlite-store.js";
+import { closeAllSqliteStores, isSqliteManagedDir, openSqliteStore, sqliteCaptureRaw, sqliteRawExists, sqliteReadRawByPath } from "../sqlite-store.js";
 import { sqliteMigrationHold } from "../sqlite-migrate.js";
 import { fixture, runtime } from "./helpers/runtime.mjs";
 
@@ -111,6 +111,41 @@ test("another process cannot displace a live writer or export its database", (t)
   assert.equal(readFileSync(join(dir, "owner"), "utf8").trim(), String(process.pid));
   assert.equal(reason, "active-writer");
   assert.equal(result.retryable, true);
+});
+
+test("raw reads reuse only the statement on the current connection", (t) => {
+  const { root } = runtime(t);
+  const dir = join(root, "session");
+  const input = { dir, toolCallId: "first", includeText: true };
+  assert.ok(captureOwnedToolResult({ ...input, text: "original" }).ok);
+  const db = openSqliteStore(root);
+  const prepare = t.mock.method(db, "prepare");
+  assert.equal(readRawToolResult(input).text, "original");
+  assert.equal(readRawToolResult({ ...input, toolCallId: "later" }).reason, "missing-file");
+  assert.ok(captureOwnedToolResult({ ...input, toolCallId: "later", text: "new" }).ok);
+  assert.equal(readRawToolResult({ ...input, toolCallId: "later" }).text, "new");
+  assert.equal(prepare.mock.calls.filter(call => /SELECT tool_call_id, body/.test(call.arguments[0])).length, 1);
+  closeAllSqliteStores();
+  assert.equal(readRawToolResult(input).text, "original");
+  assert.notEqual(openSqliteStore(root), db);
+});
+
+test("raw reads follow a redirected root alias without mixing connections", { skip: process.platform === "win32" }, (t) => {
+  const { root } = runtime(t);
+  const alias = join(root, "alias");
+  const toolCallId = "same";
+  for (const text of ["one", "two", "one"]) {
+    const target = join(root, text);
+    const dir = join(target, "session");
+    if (!existsSync(target)) {
+      mkdirSync(target, { mode: 0o700 });
+      assert.ok(sqliteCaptureRaw({ dir, toolCallId, text }).ok);
+      if (text === "two") rmdirSync(dir);
+    }
+    if (existsSync(alias)) unlinkSync(alias);
+    symlinkSync(target, alias, "dir");
+    assert.equal(readRawToolResult({ dir: join(alias, "session"), toolCallId, includeText: true }).text, text);
+  }
 });
 
 test("a confirmed ready database clears an earlier open failure", (t) => {

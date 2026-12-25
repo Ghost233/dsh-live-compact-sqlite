@@ -84,9 +84,12 @@ export function hasLegacyData(root) {
 
 export function openSqliteStore(root, { create = true } = {}) {
   if (!root) return null;
-  const canonical = canonDir(root);
+  return storeEntry(canonDir(root), create)?.db ?? null;
+}
+
+function storeEntry(canonical, create) {
   const cached = connections.get(canonical);
-  if (cached) return cached.db;
+  if (cached) return cached;
   if (!create && !existsSync(sqliteDbPath(canonical))) return null;
   if (create) mkdirSync(canonical, { recursive: true, mode: 0o700 });
   // Lazy-load node:sqlite so file-backend mode never initializes it (Node 22 prints an ExperimentalWarning to stderr).
@@ -101,8 +104,9 @@ export function openSqliteStore(root, { create = true } = {}) {
       throw error;
     }
   });
-  connections.set(canonical, { db });
-  return db;
+  const entry = { db };
+  connections.set(canonical, entry);
+  return entry;
 }
 
 function initializeStore(db) {
@@ -160,8 +164,17 @@ export function closeAllSqliteStores() {
 }
 
 function dbForDir(dir) {
+  return entryForDir(dir)?.db ?? null;
+}
+
+function entryForDir(dir) {
   if (!dir) return null;
-  return openSqliteStore(dirname(canonDir(dir)));
+  // Resolve the session on every access. Before the first capture it may
+  // not exist yet, but its parent can still be a redirected alias.
+  const abs = resolve(dir);
+  let root;
+  try { root = dirname(realpathSync(abs)); } catch { root = canonDir(dirname(abs)); }
+  return storeEntry(root, true);
 }
 
 function canonSessionDir(dir) {
@@ -172,7 +185,7 @@ export const canonicalSessionDir = canonSessionDir;
 export { RAW_NAME_RE };
 
 export function isSqliteUnavailableDir(dir) {
-  if (!dir || sqliteDisabledByEnv()) return false;
+  if (!dir || !unavailableRoots.size || sqliteDisabledByEnv()) return false;
   try { return unavailableRoots.has(canonDir(dirname(resolve(dir)))); } catch { return false; }
 }
 
@@ -201,7 +214,7 @@ export function isSqliteManagedDir(dir) {
   const root = resolve(dirname(resolved));
   if (root === resolved) return false;
   try {
-    if (connections.get(canonDir(root))?.ready || sqliteStoreReady(root)) return true;
+    if (connections.get(root)?.ready || sqliteStoreReady(root)) return true;
     if (hasLegacyData(root)) return false;
     markSqliteStoreReady(root);
     return true;
@@ -257,20 +270,34 @@ export function withSqliteTx(db, fn, operation = "migration") {
   }
 }
 
-function bumpPinInTx(db, dir, name) {
-  const state = db.prepare("SELECT seq, floor_seq FROM pin_state WHERE dir = ?").get(dir);
+// Borrow the owned node:sqlite Uint8Array only during synchronous verification.
+function storedBodyView(body) {
+  return body instanceof Uint8Array
+    ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+    : Buffer.from(body);
+}
+
+function bumpPinInTx(entry, dir, name) {
+  const { db } = entry;
+  // Reuse statements only. Another writer can advance either sequence between transactions.
+  entry.pinState ??= db.prepare("SELECT seq, floor_seq FROM pin_state WHERE dir = ?");
+  entry.writeState ??= db.prepare("INSERT INTO pin_state(dir, seq, floor_seq) VALUES (?, ?, 0) ON CONFLICT(dir) DO UPDATE SET seq = excluded.seq");
+  entry.writePin ??= db.prepare("INSERT INTO pins(dir, name, seq) VALUES (?, ?, ?) ON CONFLICT(dir, name) DO UPDATE SET seq = excluded.seq WHERE excluded.seq > pins.seq");
+  entry.pinRaw ??= db.prepare("UPDATE raws SET pin_seq = ? WHERE dir = ? AND name = ?");
+  const state = entry.pinState.get(dir);
   const nextSeq = Math.max(Number(state?.seq || 0), Number(state?.floor_seq || 0)) + 1;
   if (!Number.isSafeInteger(nextSeq)) throw new Error("spine: sqlite raw pin sequence overflow");
-  db.prepare("INSERT INTO pin_state(dir, seq, floor_seq) VALUES (?, ?, 0) ON CONFLICT(dir) DO UPDATE SET seq = excluded.seq").run(dir, nextSeq);
-  db.prepare("INSERT INTO pins(dir, name, seq) VALUES (?, ?, ?) ON CONFLICT(dir, name) DO UPDATE SET seq = excluded.seq WHERE excluded.seq > pins.seq").run(dir, name, nextSeq);
-  db.prepare("UPDATE raws SET pin_seq = ? WHERE dir = ? AND name = ?").run(nextSeq, dir, name);
+  entry.writeState.run(dir, nextSeq);
+  entry.writePin.run(dir, name, nextSeq);
+  entry.pinRaw.run(nextSeq, dir, name);
   return nextSeq;
 }
 
 export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, pathLabel, allowPruned }) {
   const id = String(toolCallId || "");
   const dir = canonSessionDir(inputDir);
-  const db = dbForDir(inputDir);
+  const entry = entryForDir(inputDir);
+  const db = entry?.db;
   if (!db || !id) return { ok: false, reason: "missing-id", toolCallId: id };
   const bodyText = String(text ?? "");
   const bytes = Buffer.from(bodyText, "utf8");
@@ -282,11 +309,14 @@ export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, 
   const metaJson = JSON.stringify({ toolCallId: id, bytes: bytes.length, sha256: hash, turn: turn ?? null, name: name || "", label: pathLabel || "" });
   try {
     const result = withSqliteTx(db, () => {
-      const existing = db.prepare(`SELECT sha256, bytes, meta_json${pruned ? ", body" : ""} FROM raws WHERE dir = ? AND name = ?`).get(dir, fileName);
+      const lookup = pruned
+        ? (entry.lookupPruned ??= db.prepare("SELECT sha256, bytes, meta_json, body FROM raws WHERE dir = ? AND name = ?"))
+        : (entry.lookupRaw ??= db.prepare("SELECT sha256, bytes, meta_json FROM raws WHERE dir = ? AND name = ?"));
+      const existing = lookup.get(dir, fileName);
       if (existing) {
         const record = { ok: true, existed: true, path: logicalPath, bytes: existing.bytes, sha256: existing.sha256, toolCallId: id };
         if (pruned) {
-          const stored = Buffer.from(existing.body);
+          const stored = storedBodyView(existing.body);
           const original = stored.toString("utf8");
           if (stored.length !== existing.bytes || contentSha256(stored) !== existing.sha256 || original.includes(PRUNE_MARKER)) {
             return { ok: false, reason: "hash-mismatch", toolCallId: id, retryable: false };
@@ -298,7 +328,7 @@ export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, 
         } else if (existing.sha256 !== hash || Number(existing.bytes) !== bytes.length) {
           return { ok: false, reason: "duplicate-tool-call-id", toolCallId: id, retryable: false };
         }
-        bumpPinInTx(db, dir, fileName);
+        bumpPinInTx(entry, dir, fileName);
         let prevLabel = pathLabel || "";
         try { prevLabel = JSON.parse(existing.meta_json || "{}").label || ""; } catch {}
         return { ...record, label: prevLabel };
@@ -306,9 +336,10 @@ export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, 
       if (pruned) {
         return { ok: false, reason: "already-pruned", toolCallId: id, unrecoverable: true };
       }
+      // A retained INSERT statement also retains the last bound body until rebound.
       db.prepare("INSERT INTO raws(dir, name, tool_call_id, body, sha256, bytes, meta_json, mtime_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
         .run(dir, fileName, id, bytes, hash, bytes.length, metaJson, Date.now());
-      bumpPinInTx(db, dir, fileName);
+      bumpPinInTx(entry, dir, fileName);
       return { ok: true, existed: false, path: logicalPath, bytes: bytes.length, sha256: hash, toolCallId: id, label: pathLabel || "" };
     }, "capture");
     if (result.ok && !result.existed) sqliteUsageVersion++;
@@ -321,15 +352,16 @@ export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, 
 export function sqliteReadRawByPath(filePath, { includeText = false } = {}) {
   const dir = canonSessionDir(dirname(filePath));
   const name = basename(filePath);
-  const db = dbForDir(dir);
-  if (!db) return { ok: false, reason: "missing-file", toolCallId: "" };
+  const entry = entryForDir(dir);
+  if (!entry) return { ok: false, reason: "missing-file", toolCallId: "" };
   try {
-    const row = db.prepare("SELECT tool_call_id, body, sha256, bytes, meta_json FROM raws WHERE dir = ? AND name = ?").get(dir, name);
+    entry.readRaw ??= entry.db.prepare("SELECT tool_call_id, body, sha256, bytes, meta_json FROM raws WHERE dir = ? AND name = ?");
+    const row = entry.readRaw.get(dir, name);
     if (!row) return { ok: false, reason: "missing-file", toolCallId: "" };
-    const stored = Buffer.isBuffer(row.body) ? row.body : Buffer.from(row.body);
+    const stored = storedBodyView(row.body);
     let meta;
     try { meta = JSON.parse(row.meta_json); } catch { return { ok: false, reason: "bad-meta", toolCallId: row.tool_call_id }; }
-    if (stored.length !== Number(row.bytes) || contentSha256(stored) !== row.sha256 || stored.toString("utf8").includes(PRUNE_MARKER)) {
+    if (stored.length !== Number(row.bytes) || contentSha256(stored) !== row.sha256 || stored.includes(PRUNE_MARKER, "utf8")) {
       return { ok: false, reason: "hash-mismatch", toolCallId: row.tool_call_id };
     }
     return {
@@ -361,9 +393,9 @@ export function sqliteReadBodyBuffer(filePath) {
 
 export function sqliteRecordPin(inputDir, name) {
   const dir = canonSessionDir(inputDir);
-  const db = dbForDir(inputDir);
-  if (!db || !RAW_NAME_RE.test(name)) return false;
-  withSqliteTx(db, () => bumpPinInTx(db, dir, name), "pin");
+  const entry = entryForDir(inputDir);
+  if (!entry || !RAW_NAME_RE.test(name)) return false;
+  withSqliteTx(entry.db, () => bumpPinInTx(entry, dir, name), "pin");
   return true;
 }
 
@@ -400,8 +432,30 @@ export function sqliteRawBytes(root, dirs) {
   }
   if (!dirs.length) return 0;
   return openSqliteStore(root).prepare(`
-    SELECT SUM(bytes) AS total FROM raws WHERE dir IN (SELECT value FROM json_each(?))
+    SELECT COALESCE(SUM(bytes), 0) AS total FROM raws WHERE dir IN (SELECT value FROM json_each(?))
   `).get(JSON.stringify(dirs)).total;
+}
+
+// The same locked, canonical directories as sqliteRawBytes. Keep directory
+// order for equal-age candidates and read all metadata in one snapshot.
+export function sqliteRotationRaws(root, candidates, protectedDirs) {
+  // Live siblings cannot be evicted. Recount their bytes in the same statement
+  // as the candidates so concurrent writes cannot split the two measurements.
+  const rows = openSqliteStore(root).prepare(`
+    SELECT -1 AS ordinal, NULL AS dir, NULL AS name, COALESCE(SUM(bytes), 0) AS bytes, NULL AS mtime_ms
+    FROM raws WHERE dir IN (SELECT value FROM json_each(?))
+    UNION ALL
+    SELECT sessions.key, dir, name, bytes, mtime_ms FROM raws
+    JOIN json_each(?) AS sessions ON raws.dir = sessions.value
+    ORDER BY ordinal, name
+  `).all(JSON.stringify(protectedDirs), JSON.stringify(candidates));
+  const files = [];
+  let protectedBytes = 0;
+  for (const row of rows) {
+    if (row.dir === null) protectedBytes = row.bytes;
+    else files.push(rawEntry(row.dir, row));
+  }
+  return { protectedBytes, files };
 }
 
 export function sqliteListRaws(inputDir) {
@@ -409,14 +463,18 @@ export function sqliteListRaws(inputDir) {
   const dir = canonSessionDir(inputDir);
   const db = dbForDir(inputDir);
   const rows = db.prepare("SELECT name, bytes, mtime_ms FROM raws WHERE dir = ?").all(dir);
-  return rows.map((row) => ({
+  return rows.map(row => rawEntry(inputDir, row, basename(dir)));
+}
+
+function rawEntry(inputDir, row, sessionKey = basename(inputDir)) {
+  return {
     name: row.name,
     path: join(inputDir, row.name),
     size: Number(row.bytes),
     mtimeMs: Number(row.mtime_ms),
-    sessionKey: basename(dir),
+    sessionKey,
     sql: true,
-  }));
+  };
 }
 
 export function sqliteDeleteRaw(filePath) {
@@ -424,11 +482,22 @@ export function sqliteDeleteRaw(filePath) {
   const name = basename(filePath);
   const db = dbForDir(dir);
   if (!db) return false;
+  return withRawDeletes(db, dir, remove => remove(name));
+}
+
+export function withSqliteSessionDeletes(dir, fn) {
+  return withRawDeletes(openSqliteStore(dirname(dir)), dir, fn);
+}
+
+function withRawDeletes(db, dir, fn) {
   return withSqliteTx(db, () => {
-    const result = db.prepare("DELETE FROM raws WHERE dir = ? AND name = ?").run(dir, name);
-    if (!result.changes) return false;
-    db.prepare("DELETE FROM pins WHERE dir = ? AND name = ?").run(dir, name);
-    return true;
+    const raw = db.prepare("DELETE FROM raws WHERE dir = ? AND name = ?");
+    const pin = db.prepare("DELETE FROM pins WHERE dir = ? AND name = ?");
+    return fn(name => {
+      if (!raw.run(dir, name).changes) return false;
+      pin.run(dir, name);
+      return true;
+    });
   }, "delete");
 }
 

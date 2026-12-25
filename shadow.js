@@ -8,7 +8,7 @@
  * Never delete the current card's file or another live session. ENOENT counts as already freed.
  */
 import { execFileSync } from "node:child_process";
-import { isSqliteManagedDir, isSqliteUnavailableDir, isSqliteRawPath, sqliteDeleteRaw, sqliteUsageVersion, sqliteListRaws, sqliteRawBytes, sqliteReadPins, sqliteReadPinSeq, sqliteRecordPin } from "./sqlite-store.js";
+import { isSqliteManagedDir, isSqliteUnavailableDir, isSqliteRawPath, sqliteDeleteRaw, withSqliteSessionDeletes, RAW_NAME_RE, sqliteUsageVersion, sqliteListRaws, sqliteRawBytes, sqliteRotationRaws, sqliteReadPins, sqliteReadPinSeq, sqliteRecordPin } from "./sqlite-store.js";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { performance } from "node:perf_hooks";
@@ -35,7 +35,7 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { basename, dirname, join, resolve, win32 } from "node:path";
+import { basename, dirname, join, resolve, sep, win32 } from "node:path";
 
 const DRIVE_ROOT = /^[A-Za-z]:[\\/]/;
 const HYBRID_NAME = /^(?:ingress-[a-f0-9]{64}\.raw|fold-[a-f0-9-]{36}\.txt|(?:fold-[a-f0-9-]{36}|ingress-[a-f0-9]{64})\.json)$/;
@@ -2716,16 +2716,17 @@ function sweepSessionPendingDirLocked(dirPath, alive, sharedOverlap, recoveredOw
   }
 }
 
-function sweepOrphanPendingSidecarsLocked(root, sessionPath, currentKey, alive, sharedOverlap, recoveredOwner, protect) {
+function sweepOrphanPendingSidecarsLocked(root, sessionPath, currentKey, alive, sharedOverlap, recoveredOwner, protect, pendingDirs) {
   sweepSessionPendingDirLocked(sessionPath, alive, sharedOverlap, recoveredOwner, protect, false);
   // Under a non-exclusive shared/recovered lock, never sweep sibling session
   // directories where a sibling could concurrently revive.
-  if (sharedOverlap) return;
+  if (sharedOverlap || pendingDirs?.size === 0) return;
   let entries = [];
   try { entries = readdirSync(root, { withFileTypes: true }); } catch { return; }
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name === currentKey) continue;
     const siblingPath = join(root, entry.name);
+    if (pendingDirs && !pendingDirs.has(siblingPath)) continue;
     const owner = ownerPid(siblingPath);
     if (!(owner > 0)) continue;
     let live = true;
@@ -4111,6 +4112,7 @@ function readSessionKey(file) {
 
 export function listPluginShadows(dir, {
   includeRaws = true,
+  pendingDirs,
   readdir = readdirSync,
   stat = statSync,
   onError,
@@ -4124,10 +4126,16 @@ export function listPluginShadows(dir, {
     return [];
   }
   const files = [];
+  // SQLite capacity scans supply resolved session directories. Whitelisted
+  // backup names are single path components, never relative paths.
+  const prefix = pendingDirs ? dir + sep : "";
   for (const name of names) {
-    if (!isPluginShadowName(name)) continue;
-    const path = resolve(dir, name);
-    if (isSqliteRawPath(path)) continue;
+    if (!isPluginShadowName(name)) {
+      if (pendingDirs && PENDING_SIDECAR_NAME_RE.test(name)) pendingDirs.add(dir);
+      continue;
+    }
+    const path = prefix ? prefix + name : resolve(dir, name);
+    if (RAW_NAME_RE.test(name) && isSqliteRawPath(path)) continue;
     try {
       const info = stat(path);
       if (!info.isFile()) continue;
@@ -4153,6 +4161,7 @@ function byAge(left, right) {
 
 export function listShadowEntries(dir, alive = processAlive, {
   rawDirs,
+  pendingDirs,
   readdir = readdirSync,
   stat = statSync,
   onError,
@@ -4185,13 +4194,10 @@ export function listShadowEntries(dir, alive = processAlive, {
       continue;
     }
     if (!entry.isDirectory()) continue;
-    const owner = ownerPid(path);
-    let live = owner === null;
-    if (owner > 0) {
-      try { live = alive(owner) !== false; } catch { live = true; }
-    }
+    // A capacity-only pass treats every sibling as live until eviction needs actual owners.
+    const live = pendingDirs ? true : sessionDirLive(path, alive);
     rawDirs?.set(path, live);
-    for (const file of listPluginShadows(path, { readdir, stat, onError, includeSessionKey, includeRaws: !rawDirs })) {
+    for (const file of listPluginShadows(path, { readdir, stat, onError, includeSessionKey, includeRaws: !rawDirs, pendingDirs })) {
       // The directory and its owner define deletion authority. Raw tool output
       // is untrusted data and may itself start with a spine-session marker.
       entries.push({ ...file, legacy: false, live, sessionKey: entry.name });
@@ -4426,22 +4432,44 @@ function rotateShadowLocked({
   shadowUsage = null;
   let complete = true;
   const rawDirs = new Map();
-  const files = listShadowEntries(root, alive, { rawDirs, readdir, stat, onError() { complete = false; } });
+  // Never reuse file sizes across rotations. Even a shared writer updating a file
+  // in place without changing its directory timestamp must be counted.
+  const pendingDirs = readdir === readdirSync && stat === statSync && unlink === unlinkSync &&
+    isSqliteManagedDir(join(root, "_")) ? new Set() : undefined;
+  const files = listShadowEntries(root, alive, { rawDirs, pendingDirs, readdir, stat, onError() { complete = false; } });
   const fileBytes = files.reduce((sum, file) => sum + file.size, 0);
+  const current = sanitizeSessionKey(sessionKey);
+  const sharedOverlap = rotationScope.guard?.owned === false;
+  let protectedRawBytes = 0;
   let used = fileBytes;
   try {
-    const rawBytes = sqliteRawBytes(root, [...rawDirs.keys()]);
+    const dirs = [...rawDirs.keys()];
+    const rawBytes = sqliteRawBytes(root, dirs);
     if (rawBytes !== null) decisionUsageBytes.delete(root);
     used += rawBytes ?? 0;
     // Only evictions need individual raw paths. Recount from the actual candidates
     // under the rotation guard without scanning the file backend a second time.
     if (complete && rawBytes !== null && (oversize || used + incomingBytes > cap)) {
-      used = fileBytes;
-      for (const [dir, live] of rawDirs) {
-        for (const file of sqliteListRaws(dir)) {
-          files.push({ ...file, legacy: false, live });
-          used += file.size;
+      if (pendingDirs) {
+        for (const dir of rawDirs.keys()) rawDirs.set(dir, sessionDirLive(dir, alive));
+        for (const file of files) {
+          if (!file.legacy) file.live = rawDirs.get(dirname(file.path)) ?? true;
         }
+      }
+      const candidates = [];
+      const protectedDirs = [];
+      for (const [dir, live] of rawDirs) {
+        if (sharedOverlap || (live && basename(dir) !== current)) protectedDirs.push(dir);
+        else candidates.push(dir);
+      }
+      const raws = sqliteRotationRaws(root, candidates, protectedDirs);
+      protectedRawBytes = raws.protectedBytes;
+      used = fileBytes + protectedRawBytes;
+      for (const file of raws.files) {
+        file.legacy = false;
+        file.live = rawDirs.get(dirname(file.path)) ?? true;
+        files.push(file);
+        used += file.size;
       }
     }
   } catch {
@@ -4450,15 +4478,13 @@ function rotateShadowLocked({
   const protect = new Set([protectPath, ...protectPaths].filter(Boolean).map((path) => {
     try { return join(realDirectory(dirname(path)), basename(path)); } catch { return resolve(path); }
   }));
-  const current = sanitizeSessionKey(sessionKey);
   const sessionPath = join(root, current);
-  const sharedOverlap = rotationScope.guard?.owned === false;
   const recoveredOwner = sharedOverlap && rotationScope.guard?.record?.id ? rotationScope.guard.record.id : "";
   // Only sweep standalone .pending markers under an exclusive lock; under a
   // non-exclusive shared/recovered lock, unlinking a marker by pathname can
   // race with a concurrent writer creating a fresh live marker at that path.
   if (!sharedOverlap && readdir === readdirSync && unlink === unlinkSync) {
-    sweepOrphanPendingSidecarsLocked(root, sessionPath, current, alive, sharedOverlap, recoveredOwner, protect);
+    sweepOrphanPendingSidecarsLocked(root, sessionPath, current, alive, sharedOverlap, recoveredOwner, protect, complete ? pendingDirs : undefined);
   }
   const validBytes = [used, incomingBytes, cap].every(Number.isSafeInteger) && used >= 0 && incomingBytes >= 0 && cap > 0;
   // Missing entries make used a lower bound, never evidence of free space.
@@ -4480,6 +4506,10 @@ function rotateShadowLocked({
     publishUsage();
     return { ok: true, deleted: 0, freed: 0, used, cap, oversize: false, failed: false };
   }
+  // Even removing every candidate cannot make room for this write.
+  if (!oversize && protectedRawBytes > cap - incomingBytes) {
+    return { ok: false, deleted: 0, freed: 0, used, cap, oversize: false, failed: false };
+  }
   const legacy = [];
   const dead = [];
   const mine = [];
@@ -4492,6 +4522,7 @@ function rotateShadowLocked({
     // replace those paths between liveness checks and unlink(path). Only legacy
     // root-level backup files may be reclaimed without an exclusive guard.
     if (sharedOverlap && (!file.legacy || file.name === DECISIONS_NAME)) continue;
+    if (pendingDirs && file.live && file.sessionKey !== current) continue;
     if (protect.has(file.path) || isLiveInProcessPendingBackup(file.path)) continue;
     let pendingState = null;
     if (PENDING_BACKUP_NAME_RE.test(file.name)) {
@@ -4565,11 +4596,36 @@ function rotateShadowLocked({
   let freed = 0;
   let failed = false;
   let lastRemoved;
-  for (const file of ordered) {
+  for (let cursor = 0; cursor < ordered.length; cursor++) {
+    const file = ordered[cursor];
     if (follows.has(file)) {
       if (follows.get(file) !== lastRemoved) continue;
     } else if (!oversize && used + incomingBytes <= low) break;
     if (sharedOverlap && (!file.legacy || file.name === DECISIONS_NAME)) continue;
+    // Bound the writer lock and never batch across a file, session, or current-session pin check.
+    if (file.sql && file.sessionKey !== current && RAW_NAME_RE.test(file.name)) {
+      const dir = dirname(file.path);
+      const removed = [];
+      let bytes = 0;
+      withSqliteSessionDeletes(dir, remove => {
+        const end = Math.min(cursor + 16, ordered.length);
+        for (let j = cursor; j < end; j++) {
+          const next = ordered[j];
+          if (!next.sql || next.sessionKey !== file.sessionKey || !RAW_NAME_RE.test(next.name)) break;
+          cursor = j;
+          if (isLiveInProcessPendingBackup(next.path) || sessionDirLive(dir, alive)) continue;
+          if (!remove(next.name)) continue;
+          removed.push(next.path);
+          bytes += next.size;
+          if (!oversize && used - bytes + incomingBytes <= low) break;
+        }
+      });
+      for (const path of removed) releaseLockedFile(path);
+      used -= bytes;
+      freed += bytes;
+      deleted += removed.length;
+      continue;
+    }
     if (isLiveInProcessPendingBackup(file.path)) continue;
     if (PENDING_BACKUP_NAME_RE.test(file.name)) {
       const pendingState = readPendingCutSidecar(file.path, alive, recoveredOwner);
