@@ -44,8 +44,18 @@ function adapter(route) {
   return route?.api ?? route?.adapter?.id ?? route?.adapter ?? route?.apiType;
 }
 
-function configuredAdapter(engine, provider, model) {
-  for (const layer of engine.providerLayers?.() ?? []) {
+// Only these two synchronous decisions share a read. No state survives the call.
+export function guardedEngine(engine, agent) {
+  let layers;
+  const readLayers = engine.hostService?.("ghostPerformanceFix")?.enabled("compactRoutes")
+    ? () => layers ??= engine.providerLayers() : undefined;
+  if (engine.appendOnlyGuard(agent, undefined, readLayers)) return;
+  return engine.engineFor(agent, readLayers);
+}
+
+function configuredAdapter(engine, provider, model, readLayers) {
+  const layers = readLayers ? readLayers() : engine.providerLayers?.();
+  for (const layer of layers ?? []) {
     for (const config of [layer.override, layer.inherited]) {
       const entries = config?.providers ?? config?.config?.providers;
       const entry = Array.isArray(entries)
@@ -63,7 +73,7 @@ function configuredAdapter(engine, provider, model) {
 // A prepared agent-loop request may know its adapter before the durable
 // header does. Retain only the route and a boolean, never the prompt.
 const requests = new WeakMap();
-export function appendOnlyReason(engine, agent, mode, options, selected) {
+export function appendOnlyReason(engine, agent, mode, options, selected, readLayers) {
   if (mode === "on") return "forced";
   if (mode === "off") return null;
   const { session } = agent;
@@ -95,6 +105,6 @@ export function appendOnlyReason(engine, agent, mode, options, selected) {
   const api = adapter(current) ?? (matches(request) ? request.api : undefined) ??
     (matches(header) ? adapter(header) : undefined) ??
     (matches(agent.options) ? adapter(agent.options) : undefined) ??
-    configuredAdapter(engine, provider, model) ?? provider;
+    configuredAdapter(engine, provider, model, readLayers) ?? provider;
   return /^(?:openai-|magpie-)?responses$/i.test(api) ? "responses" : null;
 }

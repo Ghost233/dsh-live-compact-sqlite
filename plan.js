@@ -803,37 +803,28 @@ export function catalogProviderURL(provider, catalog, model = "") {
 // 配置没有时才用官方 DeepSeek 和内置目录。仍然没有就空，由调用方按精确 provider 兜底。
 // The header wins. Then this provider's configured URL, so a BYOK private endpoint is not replaced by a public default.
 // Official DeepSeek and the built-in catalog apply only when the profile has no URL. Empty stays unresolved.
-export function resolveProviderBaseURL({
-  provider = "",
-  model = "",
-  headerURL = "",
-  listed = [],
-  layers = [],
-  directory = [],
-  config = null,
-  patchText = "",
-  catalog = [],
-  launchURL = "",
-} = {}) {
+export function resolveProviderBaseURL(options = {}) {
+  const { provider = "", model = "", headerURL = "" } = options;
   const header = String(headerURL || "");
   if (header) return header;
-  const listedURL = lookupProviderURL(provider, listed);
+  const listedURL = lookupProviderURL(provider, options.listed ?? []);
   if (listedURL) return listedURL;
+  const layers = options.layers ?? [];
   const fromLayers = providerURLFromLayers(layers, provider);
   if (fromLayers) return fromLayers;
   if (provider === "deepseek-account") {
-    const accountURL = accountURLFromLayers(layers, directory);
+    const accountURL = accountURLFromLayers(layers, options.directory ?? []);
     if (accountURL) return accountURL;
   }
-  const fromConfig = providerURLFromConfig(config, provider);
+  const fromConfig = providerURLFromConfig(options.config, provider);
   if (fromConfig) return fromConfig;
-  const fromPatch = providerURLFromPatch(patchText, provider);
+  const fromPatch = providerURLFromPatch(options.patchText ?? "", provider);
   if (fromPatch) return fromPatch;
-  const launch = String(launchURL || "").trim();
+  const launch = String(options.launchURL || "").trim();
   if (provider === "deepseek-account" && launch) return launch;
   const fallback = fallbackProviderURL(provider);
   if (fallback) return fallback;
-  return catalogProviderURL(provider, catalog, model);
+  return catalogProviderURL(provider, options.catalog ?? [], model);
 }
 
 export function resolveEngine({ provider = "", baseURL = "", engineMode, env = process.env } = {}) {
@@ -1615,13 +1606,15 @@ export function buildCard(
     .filter((source) => source.inCut !== false)
     .map((source, id) => ({ ...source, id, role: sourceRole(source.role), text: String(source.text || "") }));
   const live = String(liveText || "").replace(/\r\n/g, "\n");
-  const liveLines = new Set(live.split("\n").map((line) => line.trim()).filter(Boolean));
+  // Keep exact boundary matching distinct from trimmed assistant-line checks.
+  const matcher = extras?.cardFix?.cardMatcher(live, originals.length);
+  const liveLines = matcher ? null : new Set(live.split("\n").map((line) => line.trim()).filter(Boolean));
   // liveText has no role information. An echo in tool output or assistant
   // prose must not stand in for an explicit user instruction.
   const explicitUser = (source) => source.role === "user" && source.source?.kind === "user";
   const sources = originals.filter((source) => !source.pluginNotice && (
-    explicitUser(source) ||
-    !source.text.trim() || !`\n${live.trim()}\n`.includes(`\n${source.text.replace(/\r\n/g, "\n").trim()}\n`)
+    explicitUser(source) || (matcher ? !matcher.echoed(source.text) :
+      !source.text.trim() || !`\n${live.trim()}\n`.includes(`\n${source.text.replace(/\r\n/g, "\n").trim()}\n`))
   ));
   const sourceById = new Map(sources.map((source) => [source.id, source]));
   const claims = claimSpans(originals.filter((source) => !source.pluginNotice));
@@ -1704,7 +1697,7 @@ export function buildCard(
   for (const source of sources) {
     if (source.role !== "assistant") continue;
     source.text.split(/\r?\n/).forEach((line) => {
-      if (liveLines.has(line.trim())) return;
+      if (matcher ? matcher.containsLine(line) : liveLines.has(line.trim())) return;
       if (unresolvedAssistantDecision(line)) {
         coverage.ok = false;
         coverage.missing.push({ sourceId: source.id, text: line, reason: "assistant-decision-not-retained" });

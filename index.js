@@ -12,7 +12,7 @@
  * message. Under 1000 tokens, skip. Do not walk back to manufacture a cut.
  * Above 650000, small cuts stop for the host gate.
  */
-import { appendOnlyReason } from "./penro-route.js";
+import { appendOnlyReason, guardedEngine } from "./penro-route.js";
 import { installHybrid, installControls, owns } from "./penro-host.js";
 import { observePrompt, readControls } from "./penro-controls.js";
 import { randomBytes, randomUUID } from "node:crypto";
@@ -1516,6 +1516,10 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
   if (!longSpan && (end < first || isCheckpoint(session, nodes[end]))) {
     return skip(trimmedUnbalancedEnd ? "unbalanced-tool-pair" : end < first ? "kept-rounds-only" : "at-checkpoint-floor");
   }
+  const fix = context.performanceFix;
+  const cardFix = fix?.enabled("compactCards") ? fix : undefined;
+  const readText = index => eventText(session, nodes[index]);
+  const textAt = cardFix ? cardFix.memoText(readText) : readText;
   const spanPieces = (spanStart, spanEnd) => {
     const pieces = [];
     let pendingCommand = "";
@@ -1545,7 +1549,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
         if (target === call.filePath) filePath = target;
       }
       const looked = isTool && context.rawLookup && toolCallId ? (context.rawLookup(toolCallId) || { ok: false, toolCallId }) : null;
-      const excerpt = isTool ? rawExcerptText(eventText(session, nodes[index]), looked) : { text: eventText(session, nodes[index]) };
+      const excerpt = isTool ? rawExcerptText(textAt(index), looked) : { text: textAt(index) };
       const text = excerpt.text;
       pieces.push({
         role: eventRole(session, nodes[index]),
@@ -1571,11 +1575,12 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     const bits = [];
     for (let index = 0; index < nodes.length; index += 1) {
       if (index >= spanStart && index <= spanEnd) continue;
-      bits.push(eventText(session, nodes[index]));
+      bits.push(textAt(index));
     }
     return bits.join("\n");
   };
   const extras = {
+    cardFix,
     jobs: context.jobs || [],
     midTurn: context.midTurn === true,
     cwd: context.midTurn === true ? session.header?.cwd : undefined,
@@ -1787,7 +1792,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     const minAllowedStart = Math.max(minStart, boundaryFloor + 1, usedLongCut ? longSpan.start : first);
     const buildCardFor = (spanStart) => {
       const pcs = spanPieces(spanStart, candidateEnd);
-      return buildCard(pcs.map((piece) => piece.text).join("\n"), liveText(spanStart, candidateEnd), pcs, extras);
+      return buildCard(cardFix ? "" : pcs.map(piece => piece.text).join("\n"), liveText(spanStart, candidateEnd), pcs, extras);
     };
     let start = picked.start;
     let card = buildCardFor(start);
@@ -1913,7 +1918,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
       if (!cutOk(toolPairingBalancedBefore, session, nodes[idx])) continue;
       if (!pointerSpanAllowed(items, idx, wEnd, cutOptions.engine)) continue;
       const pcs = spanPieces(idx, wEnd);
-      const trimmedCard = buildCard(pcs.map((piece) => piece.text).join("\n"), liveText(idx, wEnd), pcs, extras);
+      const trimmedCard = buildCard(cardFix ? "" : pcs.map(piece => piece.text).join("\n"), liveText(idx, wEnd), pcs, extras);
       if (trimmedCard.ok !== true) continue;
       let prefix = 0;
       for (let p = 0; p < idx; p += 1) prefix += priced[p].tokens;
@@ -1944,7 +1949,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
       if (!cutOk(toolPairingBalancedAfter, session, nodes[idx])) continue;
       if (!pointerSpanAllowed(items, wStart, idx, cutOptions.engine)) break;
       const pcs = spanPieces(wStart, idx);
-      const packedCard = buildCard(pcs.map((piece) => piece.text).join("\n"), liveText(wStart, idx), pcs, extras);
+      const packedCard = buildCard(cardFix ? "" : pcs.map(piece => piece.text).join("\n"), liveText(wStart, idx), pcs, extras);
       if (packedCard.ok !== true) break;
       if (!cardSavesEnough(packedCard.text, runningTokens, entry.chunk.prefix, true)) continue;
       const packedSaved = netSavedOf(runningTokens, packedCard.text);
@@ -3732,8 +3737,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           // discoverable. Do not classify the first request as local merely
           // because catalogProviders() was called before the import settled.
           if (this.catalogPromise) await this.catalogPromise;
-          if (this.appendOnlyGuard(agent)) return;
-          const resolved = this.engineFor(agent);
+          const resolved = guardedEngine(this, agent);
+          if (!resolved) return;
           if (state.engine !== resolved.engine || state.engineSource !== resolved.source) {
             this.ctx.logger?.info?.(`spine engine=${resolved.engine} source=${resolved.source}`);
             state.engine = resolved.engine;
@@ -3787,6 +3792,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             const turnEnd = turnEndMinGain > 0 ? { minGain: turnEndMinGain, id: CompactionId(randomUUID()) } : null;
             const diagnostics = {};
             const chunk = selectNewestChunk(agent.session, measured, state.key, {
+              performanceFix: this.hostService?.("ghostPerformanceFix"),
               midTurn,
               turnEnd,
               settings,
@@ -4844,33 +4850,35 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
 
   // Preserve explicit URL precedence. Only the exact account provider gets
   // its root settings / launch environment sources and a no-address fallback.
-  providerRoute(agent, target) {
+  providerRoute(agent, target, readLayers) {
     const header = agent?.session?.requestHeader?.()?.config || {};
     const context = agent?.session?.requestContext?.() || {};
     const provider = target?.provider || header.provider || context.provider || "";
     const model = target?.model || header.model || context.model || "";
-    const listed = this.listedProviders();
-    const baseURL = resolveProviderBaseURL({
-      provider,
-      model,
-      headerURL: target && !sameRoute(target, header) ? "" : header.baseURL || context.baseURL || "",
-      listed,
+    const fix = this.hostService?.("ghostPerformanceFix");
+    const sources = fix?.enabled("compactRoutes") ? fix.providerInputs(this, provider) : {
+      listed: this.listedProviders(),
       layers: this.providerLayers(),
       directory: this.configurableProviders(provider),
       patchText: this.profilePatchText(),
       launchURL: this.accountLaunchURL(provider),
       catalog: this.catalogProviders(),
+    };
+    if (readLayers) Object.defineProperty(sources, "layers", { get: readLayers });
+    Object.assign(sources, { provider, model,
+      headerURL: target && !sameRoute(target, header) ? "" : header.baseURL || context.baseURL || "",
     });
+    const baseURL = resolveProviderBaseURL(sources);
     return { provider, model, baseURL };
   }
 
-  appendOnlyGuard(agent, options) {
+  appendOnlyGuard(agent, options, readLayers) {
     const { appendOnlyReasoningGuard: mode } = routeSettings(this.liveConfig);
     let selected;
     if (!options && mode === "auto") {
       try { selected = agent.model?.current?.() ?? pendingModel(agent.session); } catch {}
     }
-    const reason = appendOnlyReason(this, agent, mode, options, selected);
+    const reason = appendOnlyReason(this, agent, mode, options, selected, readLayers);
     const state = this.sessionState?.get(agent.session.id);
     if (reason) state?.penro?.invalidateGrant();
     if (state && (state.appendOnlyReason ?? null) !== reason) {
@@ -4886,9 +4894,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     return !!reason;
   }
 
-  engineFor(agent) {
+  engineFor(agent, readLayers) {
     const { engineMode } = routeSettings(this.liveConfig);
-    return resolveEngine({ ...this.providerRoute(agent), engineMode });
+    if ((engineMode === "local" || engineMode === "cloud") && this.hostService?.("ghostPerformanceFix")?.enabled("compactRoutes")) return resolveEngine({ engineMode });
+    return resolveEngine({ ...this.providerRoute(agent, undefined, readLayers), engineMode });
   }
 
   listedProviders() {

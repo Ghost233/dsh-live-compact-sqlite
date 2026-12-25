@@ -58,7 +58,9 @@ def check(root, version):
     args = ["install", "--no-audit", "--no-fund", "--no-save", "--no-package-lock",
             "--legacy-peer-deps", "--registry=https://registry.npmjs.org", *peers(version)]
     compat = version == "0.2.2-rc.1"
-    pack, = json.loads(run(REPO, NPM, "pack", "--json", "--pack-destination", str(root), capture=True))
+    packed = json.loads(run(REPO, NPM, "pack", "--json", "--pack-destination", str(root), capture=True))
+    # npm 12 keys pack results by package name. Earlier npm returns a list.
+    pack, = packed.values() if isinstance(packed, dict) else packed
     args.append(str(root / pack["filename"]))
     run(root, NPM, *args)
     if version.startswith("0.2."):
