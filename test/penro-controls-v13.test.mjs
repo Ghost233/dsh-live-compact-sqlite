@@ -3,7 +3,10 @@ import { CommandRuntime } from "@deepseek-ai/dsh-commands";
 import { test } from "node:test";
 import fs from "node:fs";
 import { join } from "node:path";
-import { setup } from "./helpers/hybrid.mjs";
+import Engine from "../index.js";
+import { owns } from "../penro-host.js";
+import { persist, setup } from "./helpers/hybrid.mjs";
+import { bindStats, recordLocalCut, restoreStats } from "../penro-history.js";
 import { readControls, changeControls, observePrompt } from "../penro-controls.js";
 import { hybridSettings, engineConfig } from "../settings.js";
 import { resolveEngine } from "../plan.js";
@@ -38,6 +41,123 @@ async function commands(x) {
   return async (rawInput, agent = x.agent) => command.handler({ agent, rawInput });
 }
 
+test("session counters survive real ingress, state eviction and a persisted log reopen", async t => {
+  const x = await setup(t, { localCut: false });
+  const run = await commands(x);
+  x.begin();
+  const callId = "call_01|fc_01";
+  const raw = "large payload\n".repeat(14000);
+  const exec = { agent: x.agent, name: "bash", arguments: { command: "pwd" }, callId, signal: x.signal };
+  const out = await x.tools.ctx.waterfall("tools/post-execute", exec,
+    { content: [{ type: "text", text: raw }], isError: false }, () => ({ kind: "accept" }));
+  const preview = out.content[0].text;
+  x.round(callId, preview);
+  x.round("unrelated", preview); // Quoting another tool result is not a second archive.
+  x.end();
+  const read = async invoke => JSON.parse((await invoke("status")).text.slice("Live Compact ".length));
+  const first = await read(run);
+  assert.equal(first.offloads, 1);
+  assert.ok(first.savedTokens > 0);
+  x.engine.dropSessionState(x.session.id);
+  const again = await Promise.all([read(run), read(run)]);
+  for (const result of again) {
+    assert.equal(result.offloads, 1);
+    assert.equal(result.savedTokens, first.savedTokens);
+  }
+  if (x.engine.answeredRoute != null) {
+    const storage = await persist(x);
+    const reader = await storage.backend().open(x.session.id, "read");
+    let saved;
+    try { saved = { header: reader.header, inheritedEventCount: 0, ...await reader.read() }; }
+    finally { await reader.close(); }
+    const y = await setup(t, { localCut: false }, saved);
+    const reopened = await read(await commands(y));
+    assert.equal(reopened.offloads, 1);
+    assert.equal(reopened.savedTokens, first.savedTokens);
+  }
+});
+
+test("history is bounded to the session prefix and merged once while live usage advances", async () => {
+  const prompt = (seq, inputTokens, cacheReadTokens) => ({ seq, type: "assistant/message",
+    data: { usage: { inputTokens, cacheReadTokens } } });
+  const events = [prompt(0, 9900, 1000), prompt(1, 50, 450), prompt(2, 600, undefined),
+    { ...prompt(3, 9999, 1), data: { interrupted: true, usage: { inputTokens: 9999, cacheReadTokens: 1 } } }];
+  let reads = 0, resolve;
+  const session = { id: "child", inheritedEventCount: 1, seq: events.length, readEvents(start, end) {
+    reads++;
+    return new Promise(done => { resolve = () => done(events.slice(start, end)); });
+  } };
+  const state = { key: session.id };
+  bindStats(state, session);
+  assert.equal(reads, 0);
+  const restore = () => restoreStats(state, session, {});
+  const a = restore(), b = restore();
+  const next = prompt(session.seq++, 400, 100);
+  events.push(next);
+  observePrompt(state, next);
+  resolve();
+  assert.ok(await a && await b && await restore());
+  assert.equal(reads, 1);
+  assert.deepEqual([state.cacheReads, state.promptTokens, state.peakTokens], [550, 1000, 600]);
+  const reopened = { id: session.id, seq: 2, inheritedEventCount: 1, snapshotEvents: () => events.slice(0, 2) };
+  bindStats(state, reopened);
+  assert.ok(await restoreStats(state, reopened, {}));
+  assert.deepEqual([state.cacheReads, state.promptTokens, state.peakTokens], [450, 500, 500]);
+});
+
+test("cut totals stay separate for reopened sessions with the same ID during history recovery", async () => {
+  let finish;
+  const session = { id: "again", seq: 1, readEvents: () => new Promise(resolve => { finish = resolve; }) };
+  const reopened = { id: session.id, seq: 0 };
+  const reader = { key: session.id }, writer = { key: session.id }, other = { key: reopened.id };
+  bindStats(reader, session);
+  bindStats(writer, session);
+  bindStats(other, reopened);
+  const loads = [restoreStats(reader, session, {}), restoreStats(reader, session, {})];
+  recordLocalCut(writer, session, 700);
+  recordLocalCut(other, reopened, 900);
+  finish([{ seq: 0, type: "step/end" }]);
+  assert.deepEqual(await Promise.all(loads), [true, true]);
+  assert.deepEqual([reader.localCutCount, reader.cutSavedTokens], [1, 700]);
+  assert.deepEqual([other.localCutCount, other.cutSavedTokens], [1, 900]);
+  assert.ok(await restoreStats(reader, session, {}));
+  assert.equal(reader.localCutCount, 1);
+});
+
+test("only committed linked checkpoints count; incomplete pages never partially merge", async () => {
+  const events = Array.from({ length: 1023 }, (_, seq) => ({ seq, type: "step/end" }));
+  const replace = (kind, summary, local = false) => {
+    const seq = events.length, compactionId = "c" + seq;
+    events.push({ seq, type: summary ? "compaction/summary" : "compaction/prune", data: { compactionId,
+      shadowedSeqs: [1], shadowedRange: { start: 1, end: 1 }, shadowedTokenCount: 150,
+      ...(local ? { provider: "local", model: "spine-extract" } : {}) } });
+    events.push({ seq: seq + 1, type: "user/message", surfaceOp: { op: "replace", startSeq: 1, endSeq: 1 },
+      sourceEventSeqs: summary ? [seq - 1, seq, 1] : [seq, 1], data: { source: { kind, compactionId, foldId: compactionId } } });
+  };
+  replace("spine-checkpoint", false); // Price and replacement fall on different pages.
+  replace("spine-checkpoint", true, true);
+  replace("spine-fold", false);
+  replace("compact-checkpoint", true);
+  replace("spine-checkpoint", false);
+  events.at(-1).sourceEventSeqs = [0, 1];
+  events.push({ seq: events.length, type: "compaction/summary", data: {} });
+  events[2] = { seq: 2, type: "assistant/message", data: { usage: { inputTokens: 10, cacheReadTokens: 5 } } };
+  let badPage = true;
+  const session = { id: "a", seq: events.length, readEvents: async (from, to) =>
+    from && badPage ? [] : events.slice(from, to) };
+  const state = { key: "a", localCutCount: 1 };
+  bindStats(state, session);
+  const restore = () => restoreStats(state, session, { estimateMessage: () => 30 });
+  assert.equal(await restore(), false);
+  assert.equal(state.cacheReads, undefined);
+  assert.equal(state.localCutCount, 1);
+  badPage = false;
+  assert.ok(await restore());
+  assert.equal(state.cacheReads, 5);
+  assert.deepEqual([state.localCutCount, state.cutSavedTokens, state.stageFoldCount, state.foldSavedTokens,
+    state.nativeCompactions], [3, 240, 1, 120, 1]);
+});
+
 test("slash controls survive state eviction, preserve history and block all three layers during freeze", async t => {
   const x = await setup(t);
   const run = await commands(x);
@@ -71,6 +191,25 @@ test("slash controls survive state eviction, preserve history and block all thre
   assert.equal((await run("preset vnext")).kind, "success");
   assert.equal(x.controller().policy.settings.preset, "latest");
   assert.deepEqual(readControls(x.session.id), { frozen: false, preset: "latest" });
+});
+
+test("preset inherit persists the absence of an override across eviction while keeping freeze", async t => {
+  const x = await setup(t);
+  const run = await commands(x);
+  x.begin();
+  x.engine.liveConfig.penroPreset = "paper-v1";
+  assert.equal((await run("preset latest")).kind, "success");
+  assert.equal(x.controller().policy.settings.preset, "latest");
+  assert.equal((await run("freeze")).kind, "success");
+  assert.equal((await run("preset inherit")).kind, "success");
+  assert.equal(x.controller().policy.settings.preset, "paper-v1");
+  assert.deepEqual(readControls(x.session.id), { frozen: true, preset: undefined });
+  x.engine.sessionState.delete(x.session.id);
+  const restored = await run("status");
+  assert.match(restored.text, /"frozen":true/);
+  assert.match(restored.text, /"preset":"paper-v1"/);
+  assert.doesNotMatch(restored.text, /presetOverride|defaultPreset/);
+  assert.equal((await run("preset inherit extra")).kind, "error");
 });
 
 test("per-session state resists sanitized ID collisions and failed writes", async t => {
@@ -108,10 +247,7 @@ test("status combines real prompt counters and does not leak other sessions", as
   assert.equal((await run("status")).kind, "success");
 });
 
-test("authenticated dock and slash command share one live session and clean up routes", async t => {
-  const x = await setup(t);
-  x.begin();
-  const run = await commands(x);
+async function dock(x) {
   const routes = new Map();
   x.ctx.provide("webServer", { register(def) {
     assert.equal(def.auth, "required");
@@ -130,13 +266,103 @@ test("authenticated dock and slash command share one live session and clean up r
     await routes.get(path).handler(req, res, { principal });
     return res;
   }
+  return { request, routes };
+}
+
+test("dock and slash share live cut totals across engines on the same session (#157)", async t => {
+  const x = await setup(t);
+  const run = await commands(x);
+  const { request } = await dock(x);
+  const scope = x.ctx.isolate("compaction");
+  const other = new Engine(scope, { auto: false, retainTokens: 100 });
+  t.after(() => scope.fiber.dispose());
+  await other.answeredRoute;
+  other.engineFor = () => ({ engine: "cloud", source: "fixture" });
+  other.stateFor(x.agent);
+  assert.equal(owns(x.engine, x.agent), true);
+  assert.equal(owns(other, x.agent), false);
+
+  x.begin();
+  const spans = Array.from({ length: 10 }, (_, i) => {
+    const from = x.session.surface.nodes.length;
+    const { seq: end } = x.round("cut-" + i, "stable response\n".repeat(550 + i));
+    const seqs = x.session.surface.nodes.slice(from);
+    const tokens = seqs.reduce((sum, seq) =>
+      sum + x.meter.estimateMessage(x.session.deriveEventMessage(x.session.eventAt(seq))), 0);
+    return { start: seqs[0], end, tokens, card: { ok: true, text: "Read completed" } };
+  });
+  x.round("remaining", "tail");
+  x.end();
+  x.capture();
+  for (const event of x.session.snapshotEvents()) {
+    other.noteEvent(x.session, event);
+    if (event.type === "tool/result") other.captureOne(x.session, event);
+  }
+  other.captureSession(x.session);
+
+  const check = async (cuts, saved) => {
+    const [web, slash] = await Promise.all([request(), run("status")]);
+    const status = JSON.parse(slash.text.slice("Live Compact ".length));
+    assert.equal(web.body.sessionTotals, true);
+    assert.deepEqual([web.body.cuts, status.cuts], [cuts, cuts]);
+    assert.deepEqual([web.body.savedByLayer.cuts, web.body.savedTokens, status.savedTokens], [saved, saved, saved]);
+  };
+  await check(0, 0);
+  for (const span of spans.slice(0, 9)) await other.commitSelectedSpan(x.agent, span, x.signal);
+  const cards = () => x.session.snapshotEvents().filter(e => e.data?.source?.kind === "spine-checkpoint");
+  const saved = () => cards().reduce((sum, e, i) => sum + spans[i].tokens - x.meter.estimateMessage(e.data), 0);
+  assert.equal(cards().length, 9);
+  assert.ok(saved() > 0);
+  await check(9, saved());
+  await x.engine.commitSelectedSpan(x.agent, spans[9], x.signal);
+  assert.equal(cards().length, 10);
+  await check(10, saved());
+  await check(10, saved());
+  x.engine.dropSessionState(x.session.id);
+  x.engine.stateFor(x.agent);
+  await check(10, saved());
+});
+
+test("authenticated dock and slash command share one live session and clean up routes", async t => {
+  const x = await setup(t);
+  x.begin();
+  const run = await commands(x);
+  const { request, routes } = await dock(x);
   assert.equal((await request("freeze", undefined, x.session.id, null)).statusCode, 401);
   assert.equal((await request("freeze", undefined, "unknown")).statusCode, 404);
-  assert.equal((await request()).body.frozen, false);
-  assert.equal((await request("freeze")).body.frozen, true);
-  assert.match((await run("status")).text, /"frozen":true/);
+  const initial = (await request()).body;
+  assert.equal(initial.presetOverride, false);
+  assert.equal(initial.defaultPreset, initial.preset);
+  assert.equal(initial.sessionTotals, true);
+  assert.equal(initial.frozen, false);
+  assert.equal(initial.cacheReadTokens, null);
+  assert.equal(initial.measuredPromptTokens, null);
+  const state = x.engine.stateFor(x.agent);
+  Object.assign(state, { ingressSavedTokens: 1200, cutSavedTokens: 450, foldSavedTokens: 2100 });
+  for (const usage of [{ inputTokens: 400 }, { inputTokens: 60, cacheReadTokens: 120, cacheWriteTokens: 20 },
+    { inputTokens: 100, cacheReadTokens: 0 }]) {
+    observePrompt(state, { type: "assistant/message", data: { usage } });
+  }
+  const measured = (await request()).body;
+  assert.equal(measured.cacheReadTokens, 120);
+  assert.equal(measured.measuredPromptTokens, 300);
+  assert.equal(measured.cacheHitRate, 0.4);
+  assert.deepEqual(measured.savedByLayer, { offloads: 1200, cuts: 450, folds: 2100 });
+  assert.equal(measured.savedTokens, 3750);
+  const frozen = (await request("freeze")).body;
+  assert.equal(frozen.frozen, true);
+  assert.deepEqual(frozen.savedByLayer, measured.savedByLayer);
+  const receipt = (await run("status")).text;
+  assert.match(receipt, /"frozen":true/);
+  assert.doesNotMatch(receipt, /savedByLayer|measuredPromptTokens|cacheReadTokens/);
   await run("preset paper-v1");
-  assert.equal((await request()).body.preset, "paper-v1");
+  const pinned = (await request()).body;
+  assert.equal(pinned.preset, "paper-v1");
+  assert.equal(pinned.presetOverride, true);
+  const inherited = (await request("preset", "inherit")).body;
+  assert.equal(inherited.presetOverride, false);
+  assert.equal(inherited.preset, initial.defaultPreset);
+  assert.equal(inherited.frozen, pinned.frozen);
   await run("unfreeze");
   assert.equal((await request("preset", "experimental")).body.frozen, false);
   assert.match((await run("status")).text, /experimental/);

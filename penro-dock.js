@@ -1,7 +1,7 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 
-const PRESETS = new Set(["latest", "paper-v1", "experimental"]);
+const PRESET_ACTIONS = new Set(["latest", "paper-v1", "experimental", "inherit"]);
 const BODY_LIMIT = 8192;
 
 function sendJson(res, code, payload, allow) {
@@ -49,7 +49,7 @@ export function registerLiveCompactDock(host, controls) {
     if (typeof stop === "function") disposers.push(stop);
   };
   try {
-    register("/api/live-compact/status", (req, res, peer) => {
+    register("/api/live-compact/status", async (req, res, peer) => {
       if (!authorize(res, peer)) return;
       if (req.method !== "GET") return sendJson(res, 405, { error: "Method not allowed" }, "GET");
       let id;
@@ -59,7 +59,7 @@ export function registerLiveCompactDock(host, controls) {
       } catch { /* Malformed request URLs are rejected below. */ }
       if (!id) return sendJson(res, 400, { error: "Invalid or missing sessionId" });
       try {
-        const status = controls.getStatus(id);
+        const status = await controls.getStatus(id);
         sendJson(res, status ? 200 : 404, status ?? { error: "Session not found" });
       } catch {
         sendJson(res, 500, { error: "Failed to read Live Compact status" });
@@ -92,11 +92,11 @@ export function registerLiveCompactDock(host, controls) {
       const id = sessionId(body.sessionId);
       if (!id) return sendJson(res, 400, { error: "Invalid or missing sessionId" });
       if (!["preset", "freeze", "unfreeze"].includes(body.action) ||
-          (body.action === "preset" && !PRESETS.has(body.preset))) {
+          (body.action === "preset" && !PRESET_ACTIONS.has(body.preset))) {
         return sendJson(res, 400, { error: "Unsupported action or preset" });
       }
       try {
-        const status = controls.action({ sessionId: id, action: body.action,
+        const status = await controls.action({ sessionId: id, action: body.action,
           ...(body.action === "preset" ? { preset: body.preset } : {}) });
         sendJson(res, status ? 200 : 404, status ?? { error: "Session not found" });
       } catch {

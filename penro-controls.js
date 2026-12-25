@@ -7,6 +7,8 @@ import { directoryIdentity, ensureShadowDirIdentity, sessionDir, shadowDirectory
   shadowFileIdentity, tightenCreatedShadow } from "./shadow.js";
 import { hybridSettings } from "./settings.js";
 import { resolvePreset } from "./penro-presets.js";
+import { restoreStats } from "./penro-history.js";
+export { observePrompt } from "./penro-history.js";
 
 function location(key) {
   const root = shadowDirectory();
@@ -60,8 +62,10 @@ function saveControls(key, value) {
 
 export function changeControls(state, agent, action, value) {
   const next = { frozen: !!state.frozen, preset: state.preset };
-  if (action === "preset" && value) next.preset = resolvePreset(value);
-  else if (action === "freeze" || action === "unfreeze") next.frozen = action === "freeze";
+  if (action === "preset" && value) {
+    next.preset = value === "inherit" ? undefined : resolvePreset(value);
+    if (next.preset === state.preset) return;
+  } else if (action === "freeze" || action === "unfreeze") next.frozen = action === "freeze";
   else throw Error("Unsupported Live Compact action");
   saveControls(state.key, next);
   Object.assign(state, next);
@@ -77,28 +81,28 @@ export function changeControls(state, agent, action, value) {
   if (action === "preset") state.penro?.refreshPreset(agent);
 }
 
-export function observePrompt(state, event) {
-  if (!state || event.type !== "assistant/message" || event.data?.interrupted) return;
-  const u = event.data?.usage;
-  if (!u) return;
-  const prompt = (u.inputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
-  if (!Number.isSafeInteger(prompt) || prompt <= 0) return;
-  state.peakTokens = Math.max(state.peakTokens ?? 0, prompt);
-  if (Number.isSafeInteger(u.cacheReadTokens) && u.cacheReadTokens >= 0 && u.cacheReadTokens <= prompt) {
-    state.cacheReads = (state.cacheReads ?? 0) + u.cacheReadTokens;
-    state.promptTokens = (state.promptTokens ?? 0) + prompt;
-  }
-}
-
-export function controlStatus(engine, agent, controller) {
+export async function controlStatus(engine, agent, controller, { dock = false } = {}) {
   const state = controller.state;
+  const session = agent.session;
+  const sessionTotals = await restoreStats(state, session, engine.ctx.tokenMeter, engine.ctx.logger);
+  if (agent.session !== session || engine.sessionState.get(state.key) !== state ||
+      state.statsPrefix?.session.deref() !== session) return null;
+  const savedByLayer = {
+    offloads: state.ingressSavedTokens ?? 0, cuts: state.cutSavedTokens ?? 0, folds: state.foldSavedTokens ?? 0,
+  };
   const activeTokens = engine.ctx.tokenMeter.measure(agent.session).totalTokens;
   state.peakTokens = Math.max(state.peakTokens ?? 0, activeTokens);
+  const defaultPreset = hybridSettings(engine.liveConfig).penroPreset;
   return {
-    sessionId: state.key, preset: state.preset ?? hybridSettings(engine.liveConfig).penroPreset,
+    sessionId: state.key, preset: state.preset ?? defaultPreset,
     frozen: !!state.frozen, activeTokens, peakTokens: state.peakTokens,
-    savedTokens: (state.ingressSavedTokens ?? 0) + (state.cutSavedTokens ?? 0) + (state.foldSavedTokens ?? 0),
+    savedTokens: savedByLayer.offloads + savedByLayer.cuts + savedByLayer.folds,
     cacheHitRate: state.promptTokens ? state.cacheReads / state.promptTokens : null,
+    ...(dock ? {
+      sessionTotals, savedByLayer, defaultPreset, presetOverride: state.preset != null,
+      cacheReadTokens: state.promptTokens ? state.cacheReads : null,
+      measuredPromptTokens: state.promptTokens || null,
+    } : {}),
     offloads: state.ingressOffloadCount ?? 0, cuts: state.localCutCount ?? 0,
     folds: state.stageFoldCount ?? 0, nativeCompactions: state.nativeCompactions ?? 0,
     tau: controller.policy.getReuseTau(), offload_q: controller.policy.getOffloadPrior(),
