@@ -3,8 +3,10 @@ import { CommandRuntime } from "@deepseek-ai/dsh-commands";
 import { test } from "node:test";
 import fs from "node:fs";
 import { join } from "node:path";
+import Engine from "../index.js";
+import { owns } from "../penro-host.js";
 import { persist, setup } from "./helpers/hybrid.mjs";
-import { bindStats, restoreStats } from "../penro-history.js";
+import { bindStats, recordLocalCut, restoreStats } from "../penro-history.js";
 import { readControls, changeControls, observePrompt } from "../penro-controls.js";
 import { hybridSettings, engineConfig } from "../settings.js";
 import { resolveEngine } from "../plan.js";
@@ -101,6 +103,25 @@ test("history is bounded to the session prefix and merged once while live usage 
   bindStats(state, reopened);
   assert.ok(await restoreStats(state, reopened, {}));
   assert.deepEqual([state.cacheReads, state.promptTokens, state.peakTokens], [450, 500, 500]);
+});
+
+test("cut totals stay separate for reopened sessions with the same ID during history recovery", async () => {
+  let finish;
+  const session = { id: "again", seq: 1, readEvents: () => new Promise(resolve => { finish = resolve; }) };
+  const reopened = { id: session.id, seq: 0 };
+  const reader = { key: session.id }, writer = { key: session.id }, other = { key: reopened.id };
+  bindStats(reader, session);
+  bindStats(writer, session);
+  bindStats(other, reopened);
+  const loads = [restoreStats(reader, session, {}), restoreStats(reader, session, {})];
+  recordLocalCut(writer, session, 700);
+  recordLocalCut(other, reopened, 900);
+  finish([{ seq: 0, type: "step/end" }]);
+  assert.deepEqual(await Promise.all(loads), [true, true]);
+  assert.deepEqual([reader.localCutCount, reader.cutSavedTokens], [1, 700]);
+  assert.deepEqual([other.localCutCount, other.cutSavedTokens], [1, 900]);
+  assert.ok(await restoreStats(reader, session, {}));
+  assert.equal(reader.localCutCount, 1);
 });
 
 test("only committed linked checkpoints count; incomplete pages never partially merge", async () => {
@@ -226,10 +247,7 @@ test("status combines real prompt counters and does not leak other sessions", as
   assert.equal((await run("status")).kind, "success");
 });
 
-test("authenticated dock and slash command share one live session and clean up routes", async t => {
-  const x = await setup(t);
-  x.begin();
-  const run = await commands(x);
+async function dock(x) {
   const routes = new Map();
   x.ctx.provide("webServer", { register(def) {
     assert.equal(def.auth, "required");
@@ -248,6 +266,68 @@ test("authenticated dock and slash command share one live session and clean up r
     await routes.get(path).handler(req, res, { principal });
     return res;
   }
+  return { request, routes };
+}
+
+test("dock and slash share live cut totals across engines on the same session (#157)", async t => {
+  const x = await setup(t);
+  const run = await commands(x);
+  const { request } = await dock(x);
+  const scope = x.ctx.isolate("compaction");
+  const other = new Engine(scope, { auto: false, retainTokens: 100 });
+  t.after(() => scope.fiber.dispose());
+  await other.answeredRoute;
+  other.engineFor = () => ({ engine: "cloud", source: "fixture" });
+  other.stateFor(x.agent);
+  assert.equal(owns(x.engine, x.agent), true);
+  assert.equal(owns(other, x.agent), false);
+
+  x.begin();
+  const spans = Array.from({ length: 10 }, (_, i) => {
+    const from = x.session.surface.nodes.length;
+    const { seq: end } = x.round("cut-" + i, "stable response\n".repeat(550 + i));
+    const seqs = x.session.surface.nodes.slice(from);
+    const tokens = seqs.reduce((sum, seq) =>
+      sum + x.meter.estimateMessage(x.session.deriveEventMessage(x.session.eventAt(seq))), 0);
+    return { start: seqs[0], end, tokens, card: { ok: true, text: "Read completed" } };
+  });
+  x.round("remaining", "tail");
+  x.end();
+  x.capture();
+  for (const event of x.session.snapshotEvents()) {
+    other.noteEvent(x.session, event);
+    if (event.type === "tool/result") other.captureOne(x.session, event);
+  }
+  other.captureSession(x.session);
+
+  const check = async (cuts, saved) => {
+    const [web, slash] = await Promise.all([request(), run("status")]);
+    const status = JSON.parse(slash.text.slice("Live Compact ".length));
+    assert.equal(web.body.sessionTotals, true);
+    assert.deepEqual([web.body.cuts, status.cuts], [cuts, cuts]);
+    assert.deepEqual([web.body.savedByLayer.cuts, web.body.savedTokens, status.savedTokens], [saved, saved, saved]);
+  };
+  await check(0, 0);
+  for (const span of spans.slice(0, 9)) await other.commitSelectedSpan(x.agent, span, x.signal);
+  const cards = () => x.session.snapshotEvents().filter(e => e.data?.source?.kind === "spine-checkpoint");
+  const saved = () => cards().reduce((sum, e, i) => sum + spans[i].tokens - x.meter.estimateMessage(e.data), 0);
+  assert.equal(cards().length, 9);
+  assert.ok(saved() > 0);
+  await check(9, saved());
+  await x.engine.commitSelectedSpan(x.agent, spans[9], x.signal);
+  assert.equal(cards().length, 10);
+  await check(10, saved());
+  await check(10, saved());
+  x.engine.dropSessionState(x.session.id);
+  x.engine.stateFor(x.agent);
+  await check(10, saved());
+});
+
+test("authenticated dock and slash command share one live session and clean up routes", async t => {
+  const x = await setup(t);
+  x.begin();
+  const run = await commands(x);
+  const { request, routes } = await dock(x);
   assert.equal((await request("freeze", undefined, x.session.id, null)).statusCode, 401);
   assert.equal((await request("freeze", undefined, "unknown")).statusCode, 404);
   const initial = (await request()).body;

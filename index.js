@@ -15,7 +15,7 @@
 import { appendOnlyReason } from "./penro-route.js";
 import { installHybrid, installControls, owns } from "./penro-host.js";
 import { readControls } from "./penro-controls.js";
-import { bindStats, observePrompt } from "./penro-history.js";
+import { bindStats, observePrompt, recordLocalCut } from "./penro-history.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -4474,10 +4474,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (options.reservation) options.reservation.committed = true;
         try {
           if (deterministic) {
-            if (state) {
-              state.localCutCount = (state.localCutCount ?? 0) + 1;
-              state.cutSavedTokens = (state.cutSavedTokens ?? 0) + Math.max(0, chunk.tokens - (framedTokens ?? 0));
-              if (Number.isFinite(beforeSurfaceTokens)) state.peakTokens = Math.max(state.peakTokens ?? 0, beforeSurfaceTokens);
+            recordLocalCut(state, session, Math.max(0, chunk.tokens - (framedTokens ?? 0)));
+            if (state && Number.isFinite(beforeSurfaceTokens)) {
+              state.peakTokens = Math.max(state.peakTokens ?? 0, beforeSurfaceTokens);
             }
             state?.penro?.onLocalPrune?.({
               beforeTokens: beforeSurfaceTokens, afterTokens: this.ctx.tokenMeter.measure(session).totalTokens,

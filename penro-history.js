@@ -6,6 +6,28 @@ const positive = n => Number.isSafeInteger(n) && n > 0;
 const totals = ["ingressOffloadCount", "ingressSavedTokens", "localCutCount", "cutSavedTokens",
   "stageFoldCount", "foldSavedTokens", "nativeCompactions", "cacheReads", "promptTokens"];
 
+// Several compaction engines can maintain one live Session. Only the writer
+// sees the commit, while the status route may belong to another engine.
+// Snapshots contain only live L2 deltas, never replayed totals or messages.
+const liveCuts = new WeakMap();
+const noCuts = { count: 0, saved: 0 };
+
+function syncCuts(state, session) {
+  const prefix = state?.statsPrefix;
+  if (prefix?.session.deref() !== session) return;
+  const current = liveCuts.get(session) ?? noCuts;
+  if (current === prefix.cuts) return;
+  state.localCutCount = (state.localCutCount ?? 0) + (current.count - prefix.cuts.count);
+  state.cutSavedTokens = (state.cutSavedTokens ?? 0) + (current.saved - prefix.cuts.saved);
+  prefix.cuts = current;
+}
+
+export function recordLocalCut(state, session, saved) {
+  const prior = liveCuts.get(session) ?? noCuts;
+  liveCuts.set(session, { count: prior.count + 1, saved: prior.saved + saved });
+  syncCuts(state, session);
+}
+
 // Capture the exclusive boundary before any live callbacks. Only a status
 // request needs to read the prefix, including when the engine is hot-loaded.
 export function bindStats(state, session) {
@@ -16,7 +38,8 @@ export function bindStats(state, session) {
     for (const key of totals) delete state[key];
     delete state.peakTokens;
   }
-  state.statsPrefix = { session: new WeakRef(session), end: session.seq };
+  // Earlier commits already belong to the history prefix for this binding.
+  state.statsPrefix = { session: new WeakRef(session), end: session.seq, cuts: liveCuts.get(session) ?? noCuts };
 }
 
 export function observePrompt(state, event) {
@@ -128,7 +151,10 @@ export async function restoreStats(state, session, meter, logger) {
   const prefix = state.statsPrefix;
   if (!prefix || !Number.isSafeInteger(prefix.end) || prefix.end < 0) return false;
   if (prefix.session.deref() !== session || state.key !== session.id) return false;
-  if (prefix.restored || prefix.end === 0) return true;
+  if (prefix.restored || prefix.end === 0) {
+    syncCuts(state, session);
+    return true;
+  }
   // Polls, actions and the slash command share one flight. Merge only after
   // every page succeeds; callbacks may have added live totals while we waited.
   prefix.pending ??= summarize(session, prefix.end, meter).then(stats => {
@@ -143,5 +169,8 @@ export async function restoreStats(state, session, meter, logger) {
     prefix.warned = true;
     return false;
   }).finally(() => { prefix.pending = null; });
-  return prefix.pending;
+  const restored = await prefix.pending;
+  // A sibling may have committed while the history pages were loading.
+  syncCuts(state, session);
+  return restored;
 }
