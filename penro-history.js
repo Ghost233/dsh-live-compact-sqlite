@@ -10,6 +10,14 @@ const totals = ["ingressOffloadCount", "ingressSavedTokens", "localCutCount", "c
 // sees the commit, while the status route may belong to another engine.
 // Snapshots contain only live L2 deltas, never replayed totals or messages.
 const liveCuts = new WeakMap();
+// Session.append may synchronously bind a sibling engine before recordLocalCut.
+// Exclude that replacement from its prefix so it belongs only to the live delta.
+const pendingCuts = new WeakMap();
+export function appendCutCheckpoint(session, message, options) {
+  pendingCuts.set(session, session.seq);
+  try { return session.append("user/message", message, options); }
+  finally { pendingCuts.delete(session); }
+}
 const noCuts = { count: 0, saved: 0 };
 
 function syncCuts(state, session) {
@@ -39,7 +47,7 @@ export function bindStats(state, session) {
     delete state.peakTokens;
   }
   // Earlier commits already belong to the history prefix for this binding.
-  state.statsPrefix = { session: new WeakRef(session), end: session.seq, cuts: liveCuts.get(session) ?? noCuts };
+  state.statsPrefix = { session: new WeakRef(session), end: pendingCuts.get(session) ?? session.seq, cuts: liveCuts.get(session) ?? noCuts };
 }
 
 export function observePrompt(state, event) {

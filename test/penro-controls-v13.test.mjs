@@ -184,7 +184,7 @@ test("slash controls survive state eviction, preserve history and block all thre
   assert.equal((await ingress()).content, undefined);
   assert.deepEqual(x.session.snapshotEvents(), before);
   x.engine.sessionState.delete(x.session.id);
-  assert.match((await run("status")).text, /"frozen":true/);
+  assert.match((await run("status")).text, /"frozen": true/);
   assert.equal(x.controller().policy.settings.preset, "experimental");
   assert.equal((await run("unfreeze")).kind, "success");
   assert.ok((await ingress()).content);
@@ -206,8 +206,8 @@ test("preset inherit persists the absence of an override across eviction while k
   assert.deepEqual(readControls(x.session.id), { frozen: true, preset: undefined });
   x.engine.sessionState.delete(x.session.id);
   const restored = await run("status");
-  assert.match(restored.text, /"frozen":true/);
-  assert.match(restored.text, /"preset":"paper-v1"/);
+  assert.match(restored.text, /"frozen": true/);
+  assert.match(restored.text, /"preset": "paper-v1"/);
   assert.doesNotMatch(restored.text, /presetOverride|defaultPreset/);
   assert.equal((await run("preset inherit extra")).kind, "error");
 });
@@ -353,7 +353,7 @@ test("authenticated dock and slash command share one live session and clean up r
   assert.equal(frozen.frozen, true);
   assert.deepEqual(frozen.savedByLayer, measured.savedByLayer);
   const receipt = (await run("status")).text;
-  assert.match(receipt, /"frozen":true/);
+  assert.match(receipt, /"frozen": true/);
   assert.doesNotMatch(receipt, /savedByLayer|measuredPromptTokens|cacheReadTokens/);
   await run("preset paper-v1");
   const pinned = (await request()).body;

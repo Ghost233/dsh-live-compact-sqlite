@@ -15,7 +15,7 @@
 import { appendOnlyReason } from "./penro-route.js";
 import { installHybrid, installControls, owns } from "./penro-host.js";
 import { readControls } from "./penro-controls.js";
-import { bindStats, observePrompt, recordLocalCut } from "./penro-history.js";
+import { appendCutCheckpoint, bindStats, observePrompt, recordLocalCut } from "./penro-history.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -4491,15 +4491,18 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           provider: summarized.provider,
           model: summarized.model,
         });
-        session.append("user/message", checkpointMessage, {
+        const replacement = {
           surfaceOp: { op: "replace", startSeq: chunk.start, endSeq: chunk.end },
           sourceEventSeqs: localPrune ? [priceEvent.seq, ...shadowedSeqs] : [startEvent.seq, priceEvent.seq, ...shadowedSeqs],
-        });
+        };
+        if (deterministic) appendCutCheckpoint(session, checkpointMessage, replacement);
+        else session.append("user/message", checkpointMessage, replacement);
         replaced = true;
         if (options.reservation) options.reservation.committed = true;
         try {
           if (deterministic) {
-            recordLocalCut(state, session, Math.max(0, chunk.tokens - (framedTokens ?? 0)));
+            // Display the same estimate as a log replay, including after a usage anchor.
+            recordLocalCut(state, session, Math.max(0, shadowedTokenCount - (framedTokens ?? 0)));
             if (state && Number.isFinite(beforeSurfaceTokens)) {
               state.peakTokens = Math.max(state.peakTokens ?? 0, beforeSurfaceTokens);
             }

@@ -267,7 +267,7 @@ function controlsFor(engines, pairing) {
       try {
         const status = await run(agent?.session?.id, action === "status" ? null : { action, preset }, agent);
         return status
-          ? { kind: "success", text: "Live Compact " + JSON.stringify(status) }
+          ? { kind: "success", text: "Live Compact " + JSON.stringify(status, null, 2) }
           : { kind: "error", text: "No active Live Compact session" };
       } catch {
         return { kind: "error", text: "Live Compact could not access session controls" };
