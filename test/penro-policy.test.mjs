@@ -155,3 +155,58 @@ test("a surface delta moves the step baseline without observing a synthetic step
   p.decide(history, 40000);
   assert.deepEqual(p.est.deltas, [...deltas, 300]);
 });
+
+test("latest: a real quiet turn retires one share of old recall pressure, idle turns do not", () => {
+  const run = (misses, workTurns, idleTurns = 0, tokens = 30000) => {
+    const p = new PolicyController({ usableWindow: 200000, rates: [1, 1, 1], lambda: 2, preset: "latest" });
+    for (let n = 0; n < misses; n++) p.onReuseObserved(p.getReuseTau(), true);
+    p.onUserTurn();
+    const idle = p.getReuseTau();
+    for (let n = 0; n < idleTurns; n++) p.onUserTurn();
+    assert.equal(p.getReuseTau(), idle);
+    const user = node("u", "user", 100);
+    for (let n = 0; n < workTurns; n++) {
+      p.decide([user, node("recent", "work", 1000)], 30000);
+      p.onUserTurn();
+    }
+    const tau = p.getReuseTau();
+    const work = [node("done", "work", 5500), user];
+    for (let step = 1; step <= 80; step++) {
+      const outcome = p.decide(work, tokens);
+      if (outcome.shouldNotify) return { step, tau, outcome };
+    }
+    return { step: Infinity, tau };
+  };
+  const base = run(0, 0), fresh = run(1, 0), quiet = run(1, 20);
+  assert.equal(run(0, 20).step, base.step);
+  assert.ok(fresh.step > base.step);
+  assert.equal(run(1, 0, 20).step, fresh.step);
+  assert.ok(base.step <= quiet.step && quiet.step < fresh.step);
+  assert.ok(base.tau < quiet.tau && quiet.tau < fresh.tau);
+  assert.equal(run(1, 100).step, base.step);
+  assert.ok(run(4, 20).step < run(4, 0).step);
+  const pressure = run(4, 0, 0, 198000);
+  assert.equal(pressure.step, 1);
+  assert.ok(pressure.outcome.urgent);
+  assert.deepEqual(pressure.outcome.authorizedIds, ["done"]);
+});
+
+test("latest: repeated genuine misses reinforce protection without changing L1 trials or paper-v1", () => {
+  for (const preset of ["latest", "paper-v1"]) {
+    const e = new SessionEstimators(preset);
+    const q = e.getOffloadPrior();
+    for (let i = 0; i < 2; i++) {
+      e.observeStep(10000, 12000);
+      e.observeReuse(e.getTau(), true);
+      e.onUserTurn();
+    }
+    assert.equal(e.getDoneMissRate(), 2);
+    const before = e.getTau();
+    for (let i = 0; i < 30; i++) e.observeStep(10500, 12000);
+    e.onUserTurn();
+    assert.equal(e.getDoneMissRate(), preset === "latest" ? 2 * POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY : 2);
+    assert.equal(e.getTau() < before, preset === "latest");
+    assert.equal(e.getOffloadPrior(), q);
+    assert.equal(e.getDonePaybackTau(), POLICY_PRIORS.INIT_REUSE_TAU);
+  }
+});
