@@ -6,9 +6,16 @@
 
 Live Compact 是 DSH 的上下文压缩插件。它先备份原文，再在本地归档过长的工具结果、缩短旧输出，保留切点之前的缓存前缀。备份失败时保留原文。只有在阶段折叠更划算或上下文窗口紧张时，插件才提示模型整理摘要。
 
-> 使用官方 **OpenAI Codex CLI 或 Desktop GUI**？推荐安装 [codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact)，可在原生压缩后按行找回日志。
->
-> `npx -y codex-live-compact@latest install`
+> 使用官方 **OpenAI Codex CLI / Desktop**、**Pi** 或 **Antigravity (`agy`)**？推荐同源插件：[codex-live-compact](https://github.com/MerkyorLynn/codex-live-compact) · [pi-live-compact](https://github.com/MerkyorLynn/pi-live-compact) · [agy-live-compact](https://github.com/MerkyorLynn/agy-live-compact)
+
+## v1.3.0 · 双模型前后端 52 题 & 论文对齐实测（arXiv:2612.27532）
+
+- **前后端双模型 52 题（HY4 Flash + GLM-5.3 Flash，1,334 项）**：整题通过率 **`42/52 → 45/52（+3 题）`**、检查项 **`1,315 → 1,323/1,334（99.18%，+8 项）`**（后端 **`12/12 · 552/552` 满贯**）；总输入 **`-13.40%`**（`144.28M → 124.95M`），未缓存输入较原版 **`-49.01%`**、较 `v1.2.0` 再降 **`-28.95%`**（HY4 **`-60.43%`**），KV 缓存命中率 **`90.61% → 94.47%（+3.86 pp）`**，原生有损大压缩 **`12 → 0 次`**；GLM-5.3 较 `v1.2.0` 快 **`-9.07%`**，HY4 前端较原版快 **`-11.80%`**。
+- **论文对齐长程基准（`arXiv:2612.27532` §4.1，128K 强压窗口）**：**STEP-5 LongDS 94/94 终判**准确率 **`53/94 → 61/94（+8.51 pp，`kaggle` +33.3 pp）`**、总输入 **`-9.8%`**、耗时 **`-22.5%`**、KV 命中 **`96.38%`**、原生大压缩 **`6 → 0`**；**GLM-5.3 Flash** LongDS **`37/94 → 41/94（+4.26 pp）`**、总输入 **`-11.1%`**、耗时 **`-8.3%`**，SWE+LongDS 合计原生大压缩 **`37 → 6 次（-83.8%）`**（STEP-5 SWE 完赛后将同步刷新下图）。
+
+![DSH Live Compact v1.3.0 双模型前后端 52 题全量实测对比](docs/benchmark-dsh-v130-fe-be.png)
+
+![DSH Live Compact v1.3.0 论文对齐长程基准实测](docs/benchmark-dsh-v130-paper-swe-longds.png)
 
 ## 安装
 
@@ -87,16 +94,7 @@ dsh-live-compact --version
 
 同一进程的多个引擎按会话、阶段和已完成步骤去重（#144、#145）。轮中和轮末独立判断。正在执行或已提交的同一步不会重复写 `phase=engine`，未提交的失败仍可重试。排查时在 `spine-decisions.jsonl` 中查看 `cut-skip` 的 `reason`。例如，`seq-advanced` 表示会话已推进，`step-boundary` 表示切段触及受保护的步骤，`shadow-fused` 表示备份权限保护已触发。首次熔断会尝试写入一条 `shadow-fuse`，只记录失败阶段和错误码。日志目录不可写时无法落盘，插件仍保留原文。
 
-Penro Loop 原作者为 Xiangjin Xie（向近）。改编部分按 Apache-2.0 分发，见 [NOTICE](NOTICE) 和 [LICENSE-PENRO](LICENSE-PENRO)。下方实测均标注原测试版本。
-
-## 1.3.0 · 双模型前后端 52 题 & 论文对齐实测（arXiv:2612.27532）
-
-- **前后端双模型 52 题（HY4 Flash + GLM-5.3 Flash，1,334 项）**：整题通过率 **`42/52 → 45/52（+3 题）`**、检查项 **`1,315 → 1,323/1,334（99.18%，+8 项）`**（后端 **`12/12 · 552/552` 满贯**）；总输入 **`-13.40%`**（`144.28M → 124.95M`），未缓存输入较原版 **`-49.01%`**、较 `v1.2.0` 再降 **`-28.95%`**（HY4 **`-60.43%`**），KV 缓存命中率 **`90.61% → 94.47%（+3.86 pp）`**，原生有损大压缩 **`12 → 0 次`**；GLM-5.3 较 `v1.2.0` 快 **`-9.07%`**，HY4 前端较原版快 **`-11.80%`**。
-- **论文对齐长程基准（`arXiv:2612.27532` §4.1，128K 强压窗口）**：**STEP-5 LongDS 94/94 终判**准确率 **`53/94 → 61/94（+8.51 pp，`kaggle` +33.3 pp）`**、总输入 **`-9.8%`**、耗时 **`-22.5%`**、KV 命中 **`96.38%`**、原生大压缩 **`6 → 0`**；**GLM-5.3 Flash** LongDS **`37/94 → 41/94（+4.26 pp）`**、总输入 **`-11.1%`**、耗时 **`-8.3%`**，SWE+LongDS 合计原生大压缩 **`37 → 6 次（-83.8%）`**（STEP-5 SWE 完赛后将同步补全）。
-
-![DSH Live Compact v1.3.0 双模型前后端 52 题全量实测对比](docs/benchmark-dsh-v130-fe-be.png)
-
-![DSH Live Compact v1.3.0 论文对齐长程基准实测](docs/benchmark-dsh-v130-paper-swe-longds.png)
+Penro Loop 原作者为 Xiangjin Xie（向近）。改编部分按 Apache-2.0 分发，见 [NOTICE](NOTICE) 和 [LICENSE-PENRO](LICENSE-PENRO)。下方历史实测均标注原测试版本。
 
 ## 1.2.4 · 代理缓存、推理保护和超长会话
 
@@ -114,19 +112,18 @@ Penro Loop 原作者为 Xiangjin Xie（向近）。改编部分按 Apache-2.0 �
 
 **2026-12-22** · [四模型前后端 416 场全矩阵实测报告](docs/benchmark-dsh-1.2.0.md) · [结构化数据](docs/benchmark-dsh-1.2.0.json) · [小切开关建议](#localcut)
 
+<details>
+<summary>历史版本实测归档 · v1.2.0（四模型 416 场全矩阵对照，含 DeepSeek-V4.1-Flash）</summary>
+
 ### DeepSeek-V4.1-Flash 双基准
 
-**后端八轮排障**通过 **276/276 项**，交齐 360 个日志分区，全程 0 次原生大压缩。相比 Billion Context，未缓存输入少 67.44%，按实测用量折算的费用低 39.18%，累计用时多 16.88%。
+**后端八轮排障**通过 **276/276 项**，交齐 360 个日志分区，全程 0 次原生大压缩。相比 Billion Context，未缓存输入少 67.44%，按实测用量折算的费用低 39.18%，累计用时多 16.88%。([对照图](docs/benchmark-dsh-ds41flash-backend-1.2.0.png))
 
-![DeepSeek-V4.1-Flash 后端八轮排障与费用对照](docs/benchmark-dsh-ds41flash-backend-1.2.0.png)
-
-**前端 WebUniverse** 通过 **384/391 项**，比 DSH 原版多 30 项，比 Billion Context 多 16 项。相比关闭小切，单步 16K 输出触顶从 3 次降至 0 次。
-
-![DeepSeek-V4.1-Flash 前端固定 20 题对照](docs/benchmark-dsh-frontend-ds41flash-1.2.0.png)
+**前端 WebUniverse** 通过 **384/391 项**，比 DSH 原版多 30 项，比 Billion Context 多 16 项。相比关闭小切，单步 16K 输出触顶从 3 次降至 0 次。([对照图](docs/benchmark-dsh-frontend-ds41flash-1.2.0.png))
 
 ### 四模型后端 · 三种压缩策略的长程对照
 
-四款模型各做 6 题，每题连续 8 轮，窗口 128K。默认三层融合拿下 **24/24 大满贯**，通过 **1,104/1,104 项**，比 Billion Context 少用 **58.3%** 未缓存输入。
+四款模型各做 6 题，每题连续 8 轮，窗口 128K。默认三层融合拿下 **24/24 大满贯**，通过 **1,104/1,104 项**，比 Billion Context 少用 **58.3%** 未缓存输入。([后端汇总图](docs/benchmark-dsh-backend-summary-1.2.0.png))
 
 | 策略 | 原生有损大压缩 | 爆窗 | 整题全过 | 交付分区 | 未缓存输入（token） |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -136,13 +133,9 @@ Penro Loop 原作者为 Xiangjin Xie（向近）。改编部分按 Apache-2.0 �
 
 Billion Context 关闭了宿主兜底，仍会调用自己的 `compress`。两场爆窗各缺一条用量记录，输入只统计已报告的部分。
 
-![四模型后端八轮长程测试汇总](docs/benchmark-dsh-backend-summary-1.2.0.png)
-
 ### 四模型前端 · WebUniverse 固定 20 题
 
-默认组通过 **1,532/1,564 项**，比 Billion Context 多 31 项，未缓存输入少 18.4%。整题全过 61/80，高于 Billion Context 的 58/80，低于 DSH 原版的 65/80。
-
-![四模型前端 WebUniverse 测试汇总](docs/benchmark-dsh-frontend-summary-1.2.0.png)
+默认组通过 **1,532/1,564 项**，比 Billion Context 多 31 项，未缓存输入少 18.4%。整题全过 61/80，高于 Billion Context 的 58/80，低于 DSH 原版的 65/80。([前端汇总图](docs/benchmark-dsh-frontend-summary-1.2.0.png))
 
 ### 全矩阵 · 每组 104 场同题对照
 
@@ -157,6 +150,8 @@ Billion Context 关闭了宿主兜底，仍会调用自己的 `compress`。两�
 | 累计主机用时 | 27,558.1 秒 | 33,358.5 秒 | +5,800.3 秒 |
 
 差值按原始计数计算，最后取整或四舍五入。前端默认组有 140 步缺报缓存读取，另有 19,200 个未分类 token。
+
+</details>
 
 ### 三层如何配合
 
