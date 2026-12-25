@@ -463,9 +463,7 @@ function observedCache(session, events) {
   return false;
 }
 
-function turnEndGainFloor(agent, config, settings, total, growth) {
-  const floor = settings.turnEndMinGain;
-  if (!(floor > 0)) return 0;
+function routePressureLimit(agent, config, request) {
   const { session } = agent;
   let route, context;
   try {
@@ -479,14 +477,22 @@ function turnEndGainFloor(agent, config, settings, total, growth) {
   } catch { return 0; }
   const window = context.contextWindow;
   const reserve = route.maxTokens;
+  if (request && (!sameRoute(route, request) ||
+      (request.contextWindow != null && request.contextWindow !== window) ||
+      (request.maxTokens != null && request.maxTokens !== reserve))) return 0;
   if (!Number.isSafeInteger(window) || window <= 0 || !Number.isSafeInteger(reserve) || reserve < 0) return 0;
 
-  // Mirror the host pressure line for this exact route. Unknown capacity or
-  // output reservation must not make the plugin delay a potentially useful cut.
+  // Match the host pressure line only when the route and its budget are known.
   const policy = config.modelPolicies?.find((entry) => sameRoute(entry, route));
   const ratio = policy?.thresholdRatio ?? config.thresholdRatio;
   const headroom = policy?.headroomTokens ?? config.headroomTokens;
-  const limit = Math.floor(Math.min(window * ratio, window - reserve - headroom, settings.bigGate));
+  return Math.floor(Math.min(window * ratio, window - reserve - headroom));
+}
+
+function turnEndGainFloor(agent, config, settings, total, growth) {
+  const floor = settings.turnEndMinGain;
+  if (!(floor > 0)) return 0;
+  const limit = Math.min(routePressureLimit(agent, config), settings.bigGate);
   return total + Math.max(growth, floor) < limit ? floor : 0;
 }
 
@@ -4845,6 +4851,16 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     return { provider, model, baseURL };
   }
 
+  // The tool result has not entered the session yet. Count the current surface
+  // once, including any usage anchor, and compare both possible appends.
+  avoidsGuardedPressure(agent, request, original, preview) {
+    if (!this.config.auto || !request) return false;
+    const limit = routePressureLimit(agent, this.config, request);
+    if (!(limit > 0) || !this.appendOnlyGuard(agent)) return false;
+    const used = this.ctx.tokenMeter.measure(agent.session).totalTokens;
+    return Number.isSafeInteger(used) && used >= 0 && used + original >= limit && used + preview < limit;
+  }
+
   appendOnlyGuard(agent, options) {
     const { appendOnlyReasoningGuard: mode } = routeSettings(this.liveConfig);
     let selected;
@@ -4853,6 +4869,11 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
     const reason = appendOnlyReason(this, agent, mode, options, selected);
     const state = this.sessionState?.get(agent.session.id);
+    // Retain only the prepared route and budget, never messages or tool schemas.
+    if (state && options) {
+      const { provider, model, contextWindow, maxTokens } = options;
+      state.guardedRequest = reason ? { provider, model, contextWindow, maxTokens } : undefined;
+    }
     if (reason) state?.penro?.invalidateGrant();
     if (state && (state.appendOnlyReason ?? null) !== reason) {
       try {

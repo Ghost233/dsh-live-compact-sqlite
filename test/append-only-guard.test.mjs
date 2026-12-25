@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { createAssistantMessage, createToolResultMessage } from "@deepseek-ai/dsh-llm";
 import { appendOnlyReason } from "../penro-route.js";
 import { setup } from "./helpers/hybrid.mjs";
 
@@ -81,6 +82,130 @@ test("DeepSeek to Responses to DeepSeek keeps ingress, read and find while pausi
   const rows = readFileSync(join(process.env.SPINE_SHADOW_DIR, "spine-decisions.jsonl"), "utf8")
     .trim().split("\n").map(JSON.parse).filter(r => r.phase === "append-only");
   assert.deepEqual(rows.map(r => r.appendOnlyGuard), [true, false]);
+});
+
+const guarded = { provider: "magpie-responses", model: "gpt-6.3", maxTokens: 8192 };
+const buildLog = "first line\n" + "build ready ok\n".repeat(1200) + "last line";
+
+async function nearPressure(t, { input = 797000, route = guarded, config = {}, window = 1000000, tool = "bash" } = {}) {
+  const x = await setup(t, { auto: true, thresholdRatio: 0.8, headroomTokens: 65536, ...config });
+  Object.assign(x.agent.options, route);
+  x.begin();
+  const context = { provider: route.provider, model: route.model, contextWindow: window };
+  x.append("request/context", context);
+  x.notice({ ...route, contextWindow: window, priceRates: [1, 1, 1] });
+  const pair = x.nextStep();
+  const id = "build|fc_test", call = { name: tool, arguments: JSON.stringify({ command: "npm run build" }) };
+  x.append("step/start", pair);
+  const event = x.append("assistant/message", {
+    ...pair, stream: [], message: createAssistantMessage({ source: route, content: [{ type: "tool-call", id, ...call }] }),
+    usage: { inputTokens: input, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: input + 100 },
+  }, { surfaceOp: "append" });
+  if (!x.controller().latestFromUsage) x.controller().observe(event, x.session);
+  x.append("tool/call", { ...pair, callId: id, ...call });
+  const ingress = (callId = id, name = "bash", extra = {}, text = buildLog) => x.tools.ctx.waterfall("tools/post-execute",
+    { agent: x.agent, name, arguments: { command: "npm run build" }, callId, signal: x.signal },
+    { content: [{ type: "text", text }], isError: false, value: { kind: "foreground", exitCode: 0 }, ...extra },
+    async () => ({ kind: "accept" }));
+  return { ...x, ingress, id, pair };
+}
+
+test("guarded ingress avoids a pressure crossing without rewriting prior messages", async t => {
+  const x = await nearPressure(t);
+  const before = x.session.snapshotEvents(), nodes = [...x.session.surface.nodes];
+  const tokens = () => x.meter.measure(x.session).totalTokens;
+  assert.ok(tokens() < 800000 && tokens() + x.controller().estimate(buildLog) >= 800000);
+  const result = await x.ingress();
+  assert.ok(result.content, "the normal carry cost leaves this log inline");
+  assert.match(result.content[0].text, /shadow:ingress:build[|]fc_test/);
+  assert.ok(result.content[0].text.endsWith("[exit code: 0]"));
+  assert.deepEqual(x.session.snapshotEvents(), before);
+  x.append("tool/result", { ...x.pair, message: createToolResultMessage({
+    callId: x.id, content: result.content, isError: false,
+  }) }, { surfaceOp: "append" });
+  x.append("step/end", x.pair);
+  assert.ok(tokens() < 800000);
+  assert.deepEqual(x.session.surface.nodes.slice(0, nodes.length), nodes);
+  const page = await x.context({ action: "read", target: "ingress:" + x.id, offset: 600, limit: 1 });
+  assert.equal(page.lines[0].text, buildLog.split("\n")[599]);
+  assert.equal(x.engine.stateFor(x.agent).ingressOffloadCount, 1);
+  const log = readFileSync(join(process.env.SPINE_SHADOW_DIR, "spine-decisions.jsonl"), "utf8");
+  assert.match(log, /"reason":"append-only-pressure"/);
+  assert.equal(await x.engine.finishTurn(x.agent), false);
+  assert.equal(x.session.snapshotEvents().some(e => e.surfaceOp?.op === "replace"), false);
+});
+
+test("the pressure exception needs a protected route and room for the complete preview", async t => {
+  for (const options of [
+    { input: 780000 }, // Both versions fit.
+    { input: 799800 }, // Even the preview crosses the line.
+    { config: { auto: false } },
+    { config: { appendOnlyReasoningGuard: "off" } },
+    { config: { penroPreset: "paper-v1" } },
+    { config: { penroPreset: "experimental" } },
+    { config: { modelPolicies: [{ provider: guarded.provider, model: guarded.model, thresholdRatio: 0.85 }] } },
+    { route: { ...guarded, provider: "openai-completions" } },
+    { route: { provider: guarded.provider, model: guarded.model } },
+  ]) {
+    const x = await nearPressure(t, options);
+    assert.equal((await x.ingress()).content, undefined, JSON.stringify(options));
+  }
+  const x = await nearPressure(t);
+  // A prepared request can lead its durable header or capacity snapshot.
+  x.notice({ ...guarded, model: "gpt-7", contextWindow: 1000000, priceRates: [1, 1, 1] });
+  assert.equal((await x.ingress()).content, undefined);
+  x.notice({ ...guarded, contextWindow: 2000000, priceRates: [1, 1, 1] });
+  assert.equal((await x.ingress()).content, undefined);
+  x.notice({ ...guarded, contextWindow: 1000000, priceRates: [1, 1, 1] });
+  x.agent.model = { current: () => ({ provider: "next", model: "other" }) };
+  assert.equal((await x.ingress()).content, undefined);
+  delete x.agent.model;
+  x.session.requestContext = () => ({ ...guarded, model: "stale", contextWindow: 1000000 });
+  assert.equal((await x.ingress()).content, undefined);
+});
+
+test("a model-specific headroom limit can trigger guarded ingress before the ratio", async t => {
+  const policy = { provider: guarded.provider, model: guarded.model, headroomTokens: 91808 };
+  const x = await nearPressure(t, { input: 697000, window: 800000, config: { thresholdRatio: 0.95, modelPolicies: [policy] } });
+  assert.ok((await x.ingress()).content); // 800000 - 8192 - 91808 = 700000
+});
+
+test("guarded ingress respects user limits, errors, reads, attachments and existing archives", async t => {
+  const x = await nearPressure(t);
+  const state = x.engine.stateFor(x.agent);
+  state.frozen = true;
+  assert.equal((await x.ingress()).content, undefined);
+  state.frozen = false;
+  x.engine.liveConfig = { ingressOffload: false };
+  assert.equal((await x.ingress()).content, undefined);
+  x.engine.liveConfig = { ingressMinTokens: x.controller().estimate(buildLog) };
+  assert.equal((await x.ingress()).content, undefined);
+  x.engine.liveConfig = {};
+  for (const extra of [
+    { isError: true }, { value: { kind: "foreground", exitCode: 1 } },
+    { value: { kind: "foreground", exitCode: 0, timedOut: true } }, { value: { kind: "promoted" } },
+    { content: [{ type: "text", text: buildLog }, { type: "image", data: "test" }] },
+  ]) assert.equal((await x.ingress(x.id, "bash", extra)).content, undefined);
+  assert.equal((await x.ingress(x.id, "read")).content, undefined);
+  assert.equal((await x.ingress(x.id, "live_compact_context")).content, undefined);
+  assert.ok((await x.ingress()).content);
+  assert.equal((await x.ingress(x.id, "bash", {}, "new data\n".repeat(1800))).content, undefined);
+  assert.equal(state.ingressOffloadCount, 1);
+});
+
+test("only completed, successful PTC searches qualify for the pressure exception", async t => {
+  const x = await nearPressure(t, { tool: "run_code" });
+  const dispatch = (root, name, settled, isError = false) => {
+    const data = { rootCallId: root, parentCallId: root, subCallId: root + ":ptc:1", name, arguments: {} };
+    x.append("tool/ptc-dispatch-start", data);
+    if (settled) x.append("tool/ptc-dispatch", { ...data, isError, content: [{ type: "text", text: "done" }] });
+  };
+  for (const [id, name, settled, error] of [["read-one", "read", true], ["failed", "grep", true, true], ["pending", "glob", false]]) {
+    dispatch(id, name, settled, error);
+    assert.equal((await x.ingress(id, "run_code")).content, undefined);
+  }
+  dispatch(x.id, "grep", true);
+  assert.ok((await x.ingress(x.id, "run_code")).content);
 });
 
 test("append-only configuration overrides the environment", async t => {

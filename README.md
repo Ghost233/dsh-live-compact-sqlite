@@ -221,6 +221,14 @@ V4 分叉回读：`read` 仍用原来的目标，不接受父会话路径或编�
 
 `ingressOffload` 和 `stageFold` 默认开启，可分别关闭。`ingressMinTokens` 默认值为 0，正整数可提高动态归档下限。配置项优先于 `SPINE_INGRESS_MIN_TOKENS`。`foldConservatism` 支持 `auto`、`standard`、`light` 和正数倍率。自动模式下 Flash 等轻量模型的成本倍率为 2，提示中附带保真要求。活跃工作触发倍率由 `activeWorkHysteresis` 控制，`paper-v1` 固定为 2。未提供精确费率时，Step-5 和 HY4-Flash 分别借用 Step-3.7-Flash 和 HY4-Preview 的参考值，仅用于策略估算。`dsh-live-compact stats --json` 显示各层累计计数。
 
+### 推理前缀受保护时，工具输出如何处理？
+
+`appendOnlyReasoningGuard: auto` 生效时，L2 本地小切和 L3 阶段折叠暂停，以免改写已经发给模型的历史。L1 仍可在新结果首次进入上下文前归档。`engineMode` 选择不解除前缀保护。
+
+默认策略 `latest` 在宿主开启自动压缩时增加一项检查：如果原样追加会达到宿主压缩线，而完整预览能留在线内，且预计至少节省一半，允许提前归档这条新结果。只适用于单段纯文本的成功命令（明确退出码为 0）、搜索或文件列表，以及只包含成功搜索或列表子调用的 `run_code`。原文可按 `ingress:<调用 ID>` 回读，记为一次 L1，决策记录的 `reason` 为 `append-only-pressure`。
+
+该检查不降低文件读取、错误结果或 `ingressMinTokens` 的下限。路由不一致、窗口或输出预留不明，以及预览仍会触线时，沿用原有归档策略。暂停压缩或关闭 `ingressOffload` 后不会新增归档。它不会缩短既有历史，也不替代宿主的边界压缩。
+
 ### 修复 #104 旧会话
 
 如果 [#104](https://github.com/Tranquillitatis-Lab/dsh-live-compact/issues/104) 导致 1.1.23 的旧会话无法重新打开，**先关闭占用该会话的 DSH**。在配有对应 DSH 0.3 宿主依赖的环境中，先执行第一条命令预演，核对会话和序号后再执行第二条。参数也可以是单个会话目录。
