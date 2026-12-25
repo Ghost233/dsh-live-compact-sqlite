@@ -6,6 +6,70 @@ import { PRUNE_MARKER, prunedTextContradictsOriginal } from "./raw-prune.js";
 const SQLITE_FILE = "spine.sqlite";
 const RAW_NAME_RE = /^raw-[0-9a-f]{16}\.txt$/;
 const SCHEMA_VERSION = "1";
+export const ARCHIVE_SCHEMA_VERSION = "2";
+const ARCHIVE_TRIGGERS = [
+  "raws_usage_ai", "raws_usage_ad", "raws_usage_au",
+  "archives_usage_ai", "archives_usage_ad", "archives_usage_au",
+  "decisions_usage_ai", "decisions_usage_ad", "decisions_usage_au",
+];
+// Logical bytes, never the on-disk SQLite/WAL size. Triggers keep this ledger
+// incremental for raw capture/deletion as well as archive and decision writes.
+const ARCHIVE_SCHEMA_SQL = `
+  CREATE TABLE IF NOT EXISTS archives (
+    dir TEXT NOT NULL, name TEXT NOT NULL,
+    body BLOB NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL,
+    mtime_ms INTEGER NOT NULL,
+    PRIMARY KEY (dir, name)
+  );
+  CREATE INDEX IF NOT EXISTS idx_archives_usage ON archives(dir, bytes);
+  CREATE TABLE IF NOT EXISTS decisions (
+    root TEXT NOT NULL, seq INTEGER NOT NULL,
+    body BLOB NOT NULL, sha256 TEXT NOT NULL, bytes INTEGER NOT NULL,
+    mtime_ms INTEGER NOT NULL,
+    PRIMARY KEY (root, seq)
+  );
+  CREATE INDEX IF NOT EXISTS idx_decisions_usage ON decisions(root, bytes);
+  CREATE TABLE IF NOT EXISTS usage_ledger (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    raw_bytes INTEGER NOT NULL DEFAULT 0,
+    archive_bytes INTEGER NOT NULL DEFAULT 0,
+    decision_bytes INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TRIGGER IF NOT EXISTS raws_usage_ai AFTER INSERT ON raws BEGIN
+    UPDATE usage_ledger SET raw_bytes = raw_bytes + NEW.bytes WHERE id = 1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS raws_usage_ad AFTER DELETE ON raws BEGIN
+    UPDATE usage_ledger SET raw_bytes = raw_bytes - OLD.bytes WHERE id = 1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS raws_usage_au AFTER UPDATE OF bytes ON raws BEGIN
+    UPDATE usage_ledger SET raw_bytes = raw_bytes + NEW.bytes - OLD.bytes WHERE id = 1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS archives_usage_ai AFTER INSERT ON archives BEGIN
+    UPDATE usage_ledger SET archive_bytes = archive_bytes + NEW.bytes WHERE id = 1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS archives_usage_ad AFTER DELETE ON archives BEGIN
+    UPDATE usage_ledger SET archive_bytes = archive_bytes - OLD.bytes WHERE id = 1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS archives_usage_au AFTER UPDATE OF bytes ON archives BEGIN
+    UPDATE usage_ledger SET archive_bytes = archive_bytes + NEW.bytes - OLD.bytes WHERE id = 1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS decisions_usage_ai AFTER INSERT ON decisions BEGIN
+    UPDATE usage_ledger SET decision_bytes = decision_bytes + NEW.bytes WHERE id = 1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS decisions_usage_ad AFTER DELETE ON decisions BEGIN
+    UPDATE usage_ledger SET decision_bytes = decision_bytes - OLD.bytes WHERE id = 1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS decisions_usage_au AFTER UPDATE OF bytes ON decisions BEGIN
+    UPDATE usage_ledger SET decision_bytes = decision_bytes + NEW.bytes - OLD.bytes WHERE id = 1;
+  END;
+`;
+const ARCHIVE_LEDGER_BACKFILL = `
+  INSERT OR REPLACE INTO usage_ledger(id, raw_bytes, archive_bytes, decision_bytes)
+  SELECT 1,
+    COALESCE((SELECT SUM(bytes) FROM raws), 0),
+    COALESCE((SELECT SUM(bytes) FROM archives), 0),
+    COALESCE((SELECT SUM(bytes) FROM decisions), 0)
+`;
 // Both exclusive-root fast paths need a fresh scan after inserts or loss of access.
 export let sqliteUsageVersion = 0;
 const connections = new Map();
@@ -115,12 +179,21 @@ function initializeStore(db) {
     for (const name of ["meta_kv", "raws", "pins", "pin_state", "cursors"]) {
       if (!tables.has(name)) throw new Error(`incomplete sqlite schema: missing ${name}`);
     }
-    const version = db.prepare("SELECT value FROM meta_kv WHERE key = 'schema_version'").get();
-    if (version?.value !== SCHEMA_VERSION) throw new Error("unsupported sqlite schema version: " + version?.value);
+    const version = db.prepare("SELECT value FROM meta_kv WHERE key = 'schema_version'").get()?.value;
+    // Existing v1 roots stay untouched until archive schema is explicitly
+    // materialized by an archive write or activation. Opening for read (cold
+    // ready checks included) must never take a write lock or alter old tables.
+    if (version !== SCHEMA_VERSION && version !== ARCHIVE_SCHEMA_VERSION) {
+      throw new Error("unsupported sqlite schema version: " + version);
+    }
+    if (version === ARCHIVE_SCHEMA_VERSION && !sqliteArchiveSchema(db).complete) {
+      throw new Error("incomplete sqlite schema: missing archive ledger");
+    }
   }
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA synchronous = FULL");
   db.exec("PRAGMA cache_size = -16384");
+  db.exec("PRAGMA recursive_triggers = ON");
   if (!tables.size) withSqliteTx(db, () => {
     db.exec(`
       CREATE TABLE IF NOT EXISTS meta_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -134,6 +207,8 @@ function initializeStore(db) {
       CREATE TABLE IF NOT EXISTS pins (dir TEXT NOT NULL, name TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (dir, name));
       CREATE TABLE IF NOT EXISTS cursors (key TEXT PRIMARY KEY, cursor INTEGER NOT NULL, updated_ms INTEGER NOT NULL);
     `);
+    db.exec(ARCHIVE_SCHEMA_SQL);
+    db.exec(ARCHIVE_LEDGER_BACKFILL);
     db.prepare("INSERT OR IGNORE INTO meta_kv(key, value) VALUES ('schema_version', ?)").run(SCHEMA_VERSION);
   }, "initialize");
   db.exec(`
@@ -141,6 +216,37 @@ function initializeStore(db) {
     CREATE INDEX IF NOT EXISTS idx_raws_mtime ON raws(mtime_ms);
     CREATE INDEX IF NOT EXISTS idx_raws_usage ON raws(dir, bytes);
   `);
+}
+
+// Read-only inspection of the archive extension. Never creates or upgrades.
+export function sqliteArchiveSchema(db) {
+  const rows = db.prepare("SELECT type, name FROM sqlite_schema WHERE type IN ('table', 'trigger')").all();
+  const tables = new Set(rows.filter(row => row.type === "table").map(row => row.name));
+  const triggers = new Set(rows.filter(row => row.type === "trigger").map(row => row.name));
+  const archives = tables.has("archives");
+  const decisions = tables.has("decisions");
+  const ledger = tables.has("usage_ledger");
+  const triggersPresent = ARCHIVE_TRIGGERS.every(name => triggers.has(name));
+  let ledgerRow = false;
+  if (ledger) ledgerRow = Boolean(db.prepare("SELECT 1 AS x FROM usage_ledger WHERE id = 1").get());
+  return {
+    archives, decisions, ledger, triggers: triggersPresent, ledgerRow,
+    complete: archives && decisions && ledger && triggersPresent && ledgerRow,
+  };
+}
+
+// Must run inside the caller's write transaction. Explicit archive writes and
+// activation are the only paths allowed to materialize the v1 extension.
+export function sqliteEnsureArchiveSchemaInTx(db) {
+  if (sqliteArchiveSchema(db).complete) return false;
+  db.exec(ARCHIVE_SCHEMA_SQL);
+  db.exec(ARCHIVE_LEDGER_BACKFILL);
+  if (!sqliteArchiveSchema(db).complete) throw new Error("incomplete sqlite archive schema");
+  return true;
+}
+
+export function sqliteCanonicalDir(dir) {
+  return canonDir(dir);
 }
 
 export function markSqliteStoreReady(root) {

@@ -1,7 +1,8 @@
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { setImmediate as nextTick } from "node:timers";
-import { isLiveOtherSessionOwner, sessionDir } from "./shadow.js";
+import { archiveMaintenanceBusy, isLiveOtherSessionOwner, sessionDir } from "./shadow.js";
+import { archiveEntries, archiveName, archivePut, archiveRead, archiveReady, activateArchives } from "./sqlite-archive.js";
 import {
   BUSY_REASON, sqliteRawName, canonicalSessionDir, contentSha256, hasLegacyData, legacySessionFiles,
   markSqliteStoreReady, openSqliteStore, sqliteBusy, sqliteDisabledByEnv, sqliteStoreReady, withSqliteTx,
@@ -346,4 +347,378 @@ export function sqliteMigrationStatus(root) {
       return row ? Number(row.cursor) : null;
     },
   };
+}
+
+// --- Explicit archive takeover -------------------------------------------------
+// Raw migration above stays automatic (10.3.1 semantics: ready releases the raw
+// hold). Archive/decision takeover is only ever performed by the explicit
+// offline entry below; markSqliteStoreReady and archiveReady never activate it.
+
+const ARCHIVE_BACKUP_PREFIX = "pre-sqlite-archives-";
+const DECISIONS_REL = "spine-decisions.jsonl";
+const archiveRunning = new Map();
+
+function archiveError(reason, file, message) {
+  return Object.assign(new Error(message || reason), { reason, ...(file ? { file } : {}) });
+}
+
+function isRecognizedArchiveName(name) {
+  return archiveName(name);
+}
+
+function scanArchiveSources(root) {
+  const sources = [];
+  const visit = (dir, isRoot) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch (error) {
+      if (error?.code === "ENOENT") return;
+      throw archiveError("corrupt-source", relative(root, dir) || ".", "unreadable archive directory");
+    }
+    for (const entry of entries) {
+      const name = entry.name;
+      const isDecision = isRoot && name === DECISIONS_REL;
+      if (!isDecision) {
+        if (name === DECISIONS_REL) continue; // decisions belong to the root only
+        if (!isRecognizedArchiveName(name)) continue; // unknown, raw-* and *.pending stay untouched
+      }
+      const abs = join(dir, name);
+      let info;
+      try { info = lstatSync(abs); } catch {
+        throw archiveError("corrupt-source", relative(root, abs), "unreadable archive source");
+      }
+      // Never take over symlinks, hardlinks or non-regular objects hiding under
+      // a recognized backup name; leave them for the operator to inspect.
+      if (info.isSymbolicLink() || !info.isFile() || info.nlink > 1) {
+        throw archiveError("unsafe-source", relative(root, abs), "unsafe archive source (symlink/hardlink/non-regular)");
+      }
+      sources.push({ abs, rel: relative(root, abs), name, kind: isDecision ? "decision" : "archive", size: info.size, mtimeMs: info.mtimeMs });
+    }
+  };
+  visit(root, true);
+  let entries = [];
+  try { entries = readdirSync(root, { withFileTypes: true }); } catch (error) {
+    if (error?.code !== "ENOENT") throw archiveError("corrupt-source", ".", "unreadable archive root");
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name === "backups" || entry.name.startsWith(".")) continue;
+    visit(join(root, entry.name), false);
+  }
+  sources.sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0);
+  return sources;
+}
+
+function snapshotArchiveSources(root) {
+  const sources = scanArchiveSources(root);
+  const entries = [];
+  const byRel = new Map();
+  for (const source of sources) {
+    let body;
+    try { body = readFileSync(source.abs); } catch {
+      throw archiveError("corrupt-source", source.rel, "unreadable archive source");
+    }
+    const entry = { ...source, bytes: body.length, sha256: contentSha256(body) };
+    entries.push(entry);
+    byRel.set(source.rel, entry);
+  }
+  return { entries, byRel };
+}
+
+function archiveSourcesUnchanged(root, snapshot) {
+  let current;
+  try { current = scanArchiveSources(root); } catch { return false; }
+  if (current.length !== snapshot.entries.length) return false;
+  for (let i = 0; i < current.length; i++) {
+    const now = current[i];
+    const before = snapshot.entries[i];
+    if (now.rel !== before.rel || now.size !== before.bytes) return false;
+    let body;
+    try { body = readFileSync(now.abs); } catch { return false; }
+    if (body.length !== before.bytes || contentSha256(body) !== before.sha256) return false;
+  }
+  return true;
+}
+
+function readArchiveBuffer(abs) {
+  const value = archiveRead(abs);
+  if (value == null) return null;
+  if (Buffer.isBuffer(value)) return value;
+  if (value instanceof Uint8Array) return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+  return Buffer.from(value);
+}
+
+function selectArchiveBackup(root, snapshot) {
+  const backupsRoot = join(root, "backups");
+  let names = [];
+  try { names = readdirSync(backupsRoot).filter(name => name.startsWith(ARCHIVE_BACKUP_PREFIX)).sort().reverse(); } catch {}
+  for (const name of names) {
+    const candidateDir = join(backupsRoot, name);
+    try {
+      const saved = JSON.parse(readFileSync(join(candidateDir, "manifest.json"), "utf8"));
+      if (!Array.isArray(saved) || saved.length !== snapshot.entries.length) continue;
+      const byRel = new Map(saved.map(item => [item?.rel, item]));
+      if (byRel.size !== saved.length) continue;
+      let usable = true;
+      for (const [rel, entry] of snapshot.byRel) {
+        const item = byRel.get(rel);
+        if (!item || item.sha256 !== entry.sha256 || Number(item.bytes) !== entry.bytes) { usable = false; break; }
+      }
+      if (!usable) continue;
+      return { dir: candidateDir, manifest: saved.map(item => ({ ...item, src: join(root, item.rel), dst: join(candidateDir, item.rel) })) };
+    } catch {}
+  }
+  return null;
+}
+
+async function ensureArchiveBackup(root, snapshot) {
+  const reused = selectArchiveBackup(root, snapshot);
+  if (reused) return reused;
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-") + "-" + process.pid;
+  const backupDir = join(root, "backups", ARCHIVE_BACKUP_PREFIX + stamp);
+  const manifest = [];
+  for (let i = 0; i < snapshot.entries.length; i += 32) {
+    for (const src of snapshot.entries.slice(i, i + 32)) {
+      const dst = join(backupDir, src.rel);
+      let info;
+      try { info = copyVerifiedSource(src.abs, dst); } catch {
+        if (!existsSync(src.abs)) throw archiveError("source-changed", src.rel);
+        throw archiveError("backup-failed", src.rel);
+      }
+      if (info.bytes !== src.bytes || info.sha256 !== src.sha256) {
+        throw archiveError("source-changed", src.rel);
+      }
+      manifest.push({ rel: src.rel, src: src.abs, dst, bytes: info.bytes, sha256: info.sha256 });
+    }
+    await new Promise(resolve => nextTick(resolve));
+  }
+  writeViaTemp(join(backupDir, "manifest.json"), JSON.stringify(manifest.map(({ rel, bytes, sha256 }) => ({ rel, bytes, sha256 }))));
+  return { dir: backupDir, manifest };
+}
+
+async function verifyArchiveBackup(manifest) {
+  for (let i = 0; i < manifest.length; i += 64) {
+    for (const item of manifest.slice(i, i + 64)) {
+      let body;
+      try { body = readFileSync(item.dst); } catch { return { ok: false, file: item.rel }; }
+      if (body.length !== item.bytes || contentSha256(body) !== item.sha256) return { ok: false, file: item.rel };
+    }
+    await new Promise(resolve => nextTick(resolve));
+  }
+  return { ok: true };
+}
+
+function importArchiveSource(source, body) {
+  if (source.kind === "decision" && body.length === 0) return "empty";
+  const existing = readArchiveBuffer(source.abs);
+  if (existing !== null) {
+    if (!existing.equals(body)) throw archiveError("conflict", source.rel);
+    return "reused";
+  }
+  try {
+    archivePut(source.abs, body, { mtimeMs: source.mtimeMs, exclusive: true });
+    return "imported";
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+    const raced = readArchiveBuffer(source.abs);
+    if (raced !== null && raced.equals(body)) return "reused";
+    throw archiveError("conflict", source.rel);
+  }
+}
+
+function canonicalArchivePath(abs) {
+  try { return join(realpathSync(dirname(abs)), basename(abs)); } catch { return abs; }
+}
+
+function verifyImportedArchives(root, snapshot) {
+  const expected = new Set();
+  for (const source of snapshot.entries) {
+    if (source.kind === "decision" && source.bytes === 0) continue;
+    expected.add(canonicalArchivePath(source.abs));
+  }
+  for (const source of snapshot.entries) {
+    let stored;
+    try { stored = readArchiveBuffer(source.abs); } catch { return source.rel; }
+    if (source.kind === "decision" && source.bytes === 0) {
+      if (stored !== null && stored.length !== 0) return source.rel;
+      continue;
+    }
+    if (stored === null || stored.length !== source.bytes || contentSha256(stored) !== source.sha256) return source.rel;
+  }
+  // Reverse check: no stale row from an earlier half-migration may survive
+  // activation (including an old decision log when the current source is empty).
+  let listed;
+  try { listed = archiveEntries(root) || []; } catch { return "archive-entries-unreadable"; }
+  const actual = new Map();
+  for (const entry of listed) {
+    const key = canonicalArchivePath(entry.path);
+    if (actual.has(key)) return relative(root, key) || key;
+    actual.set(key, entry);
+  }
+  for (const [key] of actual) {
+    if (!expected.has(key)) return relative(root, key) || key;
+  }
+  for (const key of expected) {
+    if (!actual.has(key)) return relative(root, key) || key;
+  }
+  return null;
+}
+
+function cleanupArchiveSources(root) {
+  const sources = scanArchiveSources(root);
+  let cleaned = 0;
+  const failures = [];
+  for (const source of sources) {
+    let disk;
+    try { disk = readFileSync(source.abs); } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      failures.push({ rel: source.rel, reason: "unreadable" });
+      continue;
+    }
+    let stored;
+    try { stored = readArchiveBuffer(source.abs); } catch (error) {
+      failures.push({ rel: source.rel, reason: error?.code || "unreadable-db" });
+      continue;
+    }
+    let matches = false;
+    if (source.kind === "decision") {
+      // A new-version append may have grown the DB decision log after activation;
+      // the old disk snapshot is safe to drop only while it remains an exact prefix.
+      const expected = stored ?? Buffer.alloc(0);
+      matches = disk.length <= expected.length && expected.subarray(0, disk.length).equals(disk);
+    } else {
+      matches = stored !== null && stored.equals(disk);
+    }
+    if (!matches) {
+      failures.push({ rel: source.rel, reason: "db-mismatch" });
+      continue;
+    }
+    try {
+      unlinkSync(source.abs);
+      cleaned += 1;
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      failures.push({ rel: source.rel, reason: "unlink-failed" });
+    }
+  }
+  return { ok: failures.length === 0, cleaned, failures };
+}
+
+async function activateArchiveStore(root) {
+  try {
+    activateArchives(root);
+  } catch (error) {
+    if (sqliteBusy(error)) return { ok: false, reason: BUSY_REASON, message: error?.message || String(error) };
+    return { ok: false, reason: "activation-failed", message: error?.message || String(error) };
+  }
+  let ready = false;
+  try { ready = Boolean(archiveReady(root)); } catch (error) {
+    if (sqliteBusy(error)) return { ok: false, reason: BUSY_REASON, message: error?.message || String(error) };
+    return { ok: false, reason: "activation-failed", message: error?.message || String(error) };
+  }
+  return ready ? { ok: true } : { ok: false, reason: "activation-failed" };
+}
+
+async function runArchiveUpgrade(root, { logger } = {}) {
+  if (sqliteDisabledByEnv()) return { ok: false, reason: "sqlite-disabled" };
+  if (archiveMaintenanceBusy(root) || hasActiveLegacyWriters(root)) return { ok: false, reason: "active-writer" };
+  let ready;
+  try {
+    ready = Boolean(archiveReady(root));
+  } catch (error) {
+    if (sqliteBusy(error)) return { ok: false, reason: BUSY_REASON, message: error?.message || String(error) };
+    return { ok: false, reason: "sqlite-unavailable", message: error?.message || String(error) };
+  }
+  if (ready) {
+    // Already switched: finish only the cleanup interrupted by a crash. Never
+    // import/append again and never delete a disk file whose bytes differ from DB.
+    if (archiveMaintenanceBusy(root) || hasActiveLegacyWriters(root)) return { ok: false, reason: "active-writer" };
+    const resumed = cleanupArchiveSources(root);
+    if (!resumed.ok) {
+      return { ok: false, reason: "cleanup-incomplete", alreadyReady: true, cleaned: resumed.cleaned, failures: resumed.failures };
+    }
+    return { ok: true, alreadyReady: true, resumed: true, migrated: 0, archiveCount: 0, decisionCount: 0, cleaned: resumed.cleaned, backupDir: "" };
+  }
+
+  // Raw readiness/10.3.1 automatic migration stays the first stage, but an
+  // already-ready 10.3.1 library is never re-scanned for raw files here.
+  let rawReady = false;
+  try {
+    rawReady = Boolean(sqliteStoreReady(root));
+  } catch (error) {
+    if (sqliteBusy(error)) return { ok: false, reason: BUSY_REASON, message: error?.message || String(error) };
+    return { ok: false, reason: "sqlite-unavailable", message: error?.message || String(error) };
+  }
+  if (!rawReady) {
+    const rawResult = await migrateLegacyToSqlite(root, { logger });
+    if (!rawResult?.ok) return { ...rawResult, ok: false, stage: "raw" };
+  }
+  if (archiveMaintenanceBusy(root) || hasActiveLegacyWriters(root)) return { ok: false, reason: "active-writer" };
+
+  const snapshot = snapshotArchiveSources(root);
+  // Empty snapshots still need the reverse check: an interrupted import
+  // may have left rows after the last legacy source disappeared.
+  const backup = snapshot.entries.length ? await ensureArchiveBackup(root, snapshot) : {dir:"", manifest:[]};
+  const verifiedBackup = await verifyArchiveBackup(backup.manifest);
+  if (!verifiedBackup.ok) {
+    return { ok: false, reason: "backup-verify-failed", file: verifiedBackup.file, backupDir: backup.dir };
+  }
+  if (archiveMaintenanceBusy(root) || hasActiveLegacyWriters(root)) return { ok: false, reason: "active-writer", backupDir: backup.dir };
+  if (!archiveSourcesUnchanged(root, snapshot)) return { ok: false, reason: "source-changed", backupDir: backup.dir };
+
+  try {
+    for (let i = 0; i < snapshot.entries.length; i += 32) {
+      for (const source of snapshot.entries.slice(i, i + 32)) {
+        let body;
+        try { body = readFileSync(source.abs); } catch {
+          throw archiveError("source-changed", source.rel);
+        }
+        if (body.length !== source.bytes || contentSha256(body) !== source.sha256) {
+          throw archiveError("source-changed", source.rel);
+        }
+        importArchiveSource(source, body);
+      }
+      await new Promise(resolve => nextTick(resolve));
+    }
+  } catch (error) {
+    if (error && typeof error === "object") error.backupDir = backup.dir;
+    throw error;
+  }
+
+  const failedFile = verifyImportedArchives(root, snapshot);
+  if (failedFile) return { ok: false, reason: "verify-failed", file: failedFile, backupDir: backup.dir };
+  if (archiveMaintenanceBusy(root) || hasActiveLegacyWriters(root)) return { ok: false, reason: "active-writer", backupDir: backup.dir };
+  if (!archiveSourcesUnchanged(root, snapshot)) return { ok: false, reason: "source-changed", backupDir: backup.dir };
+
+  const activated = await activateArchiveStore(root);
+  if (!activated.ok) return { ...activated, backupDir: backup.dir };
+
+  // Only now that the database is both verified and authoritative may sources go.
+  const cleaned = cleanupArchiveSources(root);
+  const archiveCount = snapshot.entries.filter(item => item.kind === "archive").length;
+  const decisionCount = snapshot.entries.length - archiveCount;
+  if (!cleaned.ok) {
+    return { ok: false, reason: "cleanup-incomplete", backupDir: backup.dir, cleaned: cleaned.cleaned,
+      failures: cleaned.failures, archiveCount, decisionCount, migrated: snapshot.entries.length };
+  }
+  return { ok: true, migrated: snapshot.entries.length, archiveCount, decisionCount, cleaned: cleaned.cleaned,
+    backupDir: backup.dir, activated: true };
+}
+
+export function migrateLegacyArchivesToSqlite(root, { logger } = {}) {
+  if (!root) return Promise.resolve({ ok: false, reason: "missing-path" });
+  const canonical = resolve(root);
+  if (archiveRunning.has(canonical)) return archiveRunning.get(canonical);
+  const p = runArchiveUpgrade(canonical, { logger })
+    .catch((error) => {
+      if (error?.reason) {
+        return { ok: false, reason: error.reason, ...(error.file ? { file: error.file } : {}),
+          ...(error.backupDir ? { backupDir: error.backupDir } : {}), ...(error.message ? { message: error.message } : {}) };
+      }
+      if (sqliteBusy(error)) return { ok: false, reason: BUSY_REASON, message: error?.message || String(error) };
+      return { ok: false, reason: "exception", message: error?.message || String(error) };
+    })
+    .finally(() => { archiveRunning.delete(canonical); });
+  archiveRunning.set(canonical, p);
+  return p;
 }

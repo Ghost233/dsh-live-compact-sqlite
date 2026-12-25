@@ -16,6 +16,7 @@ import {
 } from "./shadow.js";
 import { readRawToolResult } from "./raw.js";
 import { archiveTarget, validArchiveId, validId } from "./penro-ids.js";
+import { archiveDelete, archiveRead, archiveReady, archiveStat } from "./sqlite-archive.js";
 
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 export { validId };
@@ -90,6 +91,34 @@ function readPrivate(root, dir, path) {
   }
 }
 
+// Read an immutable archive body through the backend selected for this root.
+// Before takeover (and while migration rows are not yet active) only the file
+// backend is consulted. Once archiveReady is true the database is authoritative;
+// a missing row is treated as an unavailable archive, never as permission to
+// fall back to stale files.
+function readArchiveBody(root, dir, path) {
+  if (!archiveReady(root)) return readPrivate(root, dir, path);
+  // Archive rows address a virtual path. Keep the directory trust checks for
+  // any materialized folders, but allow a session folder that exists only in
+  // the database; a symlink or non-directory at either level is always denied.
+  for (const folder of [root, dir]) {
+    const entry = fs.lstatSync(folder, { throwIfNoEntry: false });
+    if (!entry) continue;
+    if (entry.isSymbolicLink() || !entry.isDirectory()) denied();
+    tightenShadow(folder, "dir");
+  }
+  const info = archiveStat(path);
+  if (!info || typeof info.isFile !== "function" || !info.isFile() ||
+      !Number.isSafeInteger(info.size) || info.size < 0 || info.size > shadowMaxBytes()) denied();
+  const body = archiveRead(path);
+  if (body === null || !Buffer.isBuffer(body) || body.length !== info.size || body.length > shadowMaxBytes()) denied();
+  return body.toString("utf8");
+}
+
+function archiveExists(root, path) {
+  return archiveReady(root) ? archiveStat(path) !== null : fs.existsSync(path);
+}
+
 // The metadata is the commit record. Both immutable files share the root
 // rotation lock and the same ACL and byte ledger as conventional backups.
 export function archive(engine, agent, target, text, extra = {}) {
@@ -119,8 +148,12 @@ export function archiveBatch(engine, agent, items, verify) {
   ensureShadowDir(dir);
   return withShadowRoot(root, () => {
     // Check every immutable name (including dangling symlinks) before rotation.
+    const archived = archiveReady(root);
     for (const path of writes.keys()) {
-      if (fs.lstatSync(path, { throwIfNoEntry: false }))
+      const exists = archived
+        ? archiveStat(path) !== null
+        : Boolean(fs.lstatSync(path, { throwIfNoEntry: false }));
+      if (exists)
         throw Object.assign(Error("Unknown or unavailable session archive"), { code: "EEXIST" });
     }
     const created = [];
@@ -131,16 +164,26 @@ export function archiveBatch(engine, agent, items, verify) {
           ...protection, shadow: root, sessionKey: sid, file, body, reserveBytes: remaining, required: true, cap,
         });
         if (!result.ok) denied();
-        const identity = shadowFileIdentity(file);
-        if (!identity) denied();
-        created.push({ file, identity });
+        if (archiveReady(root)) {
+          // The transaction publishes through the archive database after
+          // takeover; verify the committed row by its byte length. Physical
+          // inode identity is meaningless for a virtual archive path.
+          const info = archiveStat(file);
+          if (!info || info.size !== Buffer.byteLength(body)) denied();
+          created.push({ file, archive: true });
+        } else {
+          const identity = shadowFileIdentity(file);
+          if (!identity) denied();
+          created.push({ file, identity });
+        }
       }
       verify?.();
       return destinations.map(({ file, meta }) => ({ file, meta }));
     } catch (error) {
-      for (const { file, identity } of created.reverse()) {
+      for (const owned of created.reverse()) {
         try {
-          if (shadowFileIdentity(file) === identity) fs.unlinkSync(file);
+          if (owned.archive) archiveDelete(owned.file);
+          else if (shadowFileIdentity(owned.file) === owned.identity) fs.unlinkSync(owned.file);
         } catch { /* Continue cleaning up the other owned files. */ }
       }
       throw error;
@@ -154,7 +197,7 @@ const inheritedEvent = Symbol("inherited event");
 
 export function loadArchive(session, target) {
   const { root, dir, sid, file, meta } = location(session, target);
-  const record = JSON.parse(readPrivate(root, dir, meta));
+  const record = JSON.parse(readArchiveBody(root, dir, meta));
   if (record.sid !== sid || record.target !== target) denied();
   const event = session[inheritedEvent];
   if (event && target.startsWith("ingress:")) {
@@ -164,7 +207,7 @@ export function loadArchive(session, target) {
     if (!Number.isSafeInteger(record.resultFrom) || record.resultFrom < 0 || record.resultFrom > event.seq ||
         record.previewSha256 !== digest(preview)) denied();
   }
-  const text = readPrivate(root, dir, file);
+  const text = readArchiveBody(root, dir, file);
   if (record.bytes !== Buffer.byteLength(text) || record.sha256 !== digest(text)) denied();
   return { record, text };
 }
@@ -191,7 +234,7 @@ function lookup(session, target, resultSeq) {
         e.data.source.compactionId === id,
     )?.data.source;
     if (!/^cut-\d+-[a-f0-9]{8}\.txt$/.test(source?.backupName)) denied();
-    const body = readPrivate(root, dir, join(dir, source.backupName));
+    const body = readArchiveBody(root, dir, join(dir, source.backupName));
     const header = "# spine-session " + session.id + "\n";
     if (!body.startsWith(header)) denied();
     return body.slice(header.length);
@@ -208,7 +251,7 @@ function lookup(session, target, resultSeq) {
     .map((b) => b.text)
     .join("\n");
   const ingress = "ingress:" + id;
-  if (fs.existsSync(location(session, ingress).meta)) {
+  if (archiveExists(root, location(session, ingress).meta)) {
     const { record, text } = loadArchive(session, ingress);
     // Old records had no preview binding. Never guess between repeated IDs.
     if (record.previewSha256 === undefined) {

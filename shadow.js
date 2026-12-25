@@ -7,6 +7,7 @@
  * Delete legacy root files, then dead sessions, then old files of the current session.
  * Never delete the current card's file or another live session. ENOENT counts as already freed.
  */
+import { archiveReady, archiveStat, archivePut, archiveDelete, archiveDeleteMany, archiveList, archiveEntries, archiveUsage, archiveName, decisionAppend } from "./sqlite-archive.js";
 import { execFileSync } from "node:child_process";
 import { isSqliteManagedDir, isSqliteUnavailableDir, isSqliteRawPath, sqliteDeleteRaw, withSqliteSessionDeletes, RAW_NAME_RE, sqliteUsageVersion, sqliteListRaws, sqliteRawBytes, sqliteRotationRaws, sqliteReadPins, sqliteReadPinSeq, sqliteRecordPin } from "./sqlite-store.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -532,6 +533,15 @@ function rememberShadowParent(dir) {
   rotationScope.parents.set(dir, identity);
   if (!identity && rotationScope.exclusive) retireRotationScope();
   return identity;
+}
+
+// Offline maintenance does not steal or repair locks. A bad owner record
+// is not proof that a writer has exited.
+export function archiveMaintenanceBusy(root) {
+  if (!pathDefinitelyAbsent(join(root, ROTATION_LOCK))) return true;
+  const owner = join(root, ROTATION_OWNER);
+  if (pathDefinitelyAbsent(owner)) return false;
+  try { return processAlive(readRotationOwner(owner).pid); } catch { return true; }
 }
 
 export function isShadowRootOwned() {
@@ -2683,7 +2693,7 @@ function sweepSessionPendingDirLocked(dirPath, alive, sharedOverlap, recoveredOw
     // active saveShadowTransaction so an existing destination marker still
     // fails closed in markCutPendingLocked) or a live registered backup.
     if (protect?.has(canonicalBase) || isLiveInProcessPendingBackup(basePath)) continue;
-    if (existsSync(basePath)) continue;
+    if (existsSync(basePath) || (archiveReady(rotationScope.root) && archiveStat(basePath))) continue;
     const sidecarState = readPendingCutSidecar(basePath, alive, recoveredOwner);
     if (sidecarState === "unknown" && !isStandaloneEmptyMarker(basePath)) {
       if (deadSession) {
@@ -2762,6 +2772,12 @@ export function discardUnpublishedCut(root, file, protectPaths = []) {
         try { return join(realDirectory(dirname(item)), basename(item)); } catch { return resolve(item); }
       }));
       if (protect.has(scoped)) return false;
+      if (archiveReady(rotationScope.root)) {
+        if (!isShadowRootOwned() || !pathDefinitelyAbsent(scoped)) return false;
+        if (archiveStat(scoped) && !archiveDelete(scoped)) return false;
+        unlinkPendingSidecarLocked(scoped);
+        return true;
+      }
       let removed = false;
       try {
         const info = lstatSync(scoped, { bigint: true });
@@ -2815,6 +2831,17 @@ export function appendDecision(dir, record = {}, { protectPaths = [], rotationIO
       const lastRotation = decisionRotationAt.get(rotationKey) || 0;
       const incomingBytes = Buffer.byteLength(body, "utf8");
       const cap = shadowMaxBytes();
+      if (archiveReady(rotationKey)) {
+        if (!isShadowRootOwned() || !pathDefinitelyAbsent(path)) return false;
+        const rotation = rotateShadowLocked({
+          ...rotationIO, incomingBytes, protectPath: path, protectPaths,
+          sessionKey: record.sid || record.sessionId || "default", cap,
+        });
+        if (!rotation.ok || rotation.oversize) return false;
+        verifyRotationScope();
+        decisionAppend(rotationKey, body, { maxUsage: cap });
+        return true;
+      }
       let knownUsage = decisionUsageBytes.get(rotationKey);
       let rootMtime = null;
       try { rootMtime = statSync(rotationKey).mtimeMs; } catch {}
@@ -3652,7 +3679,10 @@ export function discardShadowFiles(files, cause, unlink = unlinkSync) {
       rememberShadowParent(dirname(path));
     }
     try {
-      unlink(file);
+      if (rotationScope && archiveName(basename(file)) && archiveReady(rotationScope.root) && archiveStat(file)) {
+        if (!isShadowRootOwned()) throw coordinationError(new Error("archive cleanup without root lock"));
+        archiveDelete(file);
+      } else unlink(file);
     } catch (error) {
       if (error?.code !== "ENOENT") errors.push(error);
     }
@@ -4111,19 +4141,22 @@ function readSessionKey(file) {
 }
 
 export function listPluginShadows(dir, {
-  includeRaws = true,
+  includeRaws = true, includeArchives = true,
   pendingDirs,
   readdir = readdirSync,
   stat = statSync,
   onError,
   includeSessionKey = true,
 } = {}) {
+  const managed = includeArchives && (archiveReady(dir) || archiveReady(dirname(resolve(dir))));
   let names = [];
   try {
     names = readdir(dir);
-  } catch {
-    onError?.();
-    return [];
+  } catch (error) {
+    if (!managed || error?.code !== "ENOENT") {
+      onError?.();
+      return [];
+    }
   }
   const files = [];
   // SQLite capacity scans supply resolved session directories. Whitelisted
@@ -4134,6 +4167,7 @@ export function listPluginShadows(dir, {
       if (pendingDirs && PENDING_SIDECAR_NAME_RE.test(name)) pendingDirs.add(dir);
       continue;
     }
+    if (managed && archiveName(name)) continue;
     const path = prefix ? prefix + name : resolve(dir, name);
     if (RAW_NAME_RE.test(name) && isSqliteRawPath(path)) continue;
     try {
@@ -4147,6 +4181,13 @@ export function listPluginShadows(dir, {
         sessionKey: includeSessionKey ? readSessionKey(path) : "",
       });
     } catch { onError?.(); }
+  }
+  if (managed) {
+    // Search parses the actual header only after applying its byte limit.
+    for (const item of archiveList(dir)) {
+      const path = resolve(dir, item.name);
+      files.push({ ...item, path, sqlArchive: true, sessionKey: "" });
+    }
   }
   if (!includeRaws) return files;
   for (const item of sqliteListRaws(dir)) {
@@ -4197,10 +4238,21 @@ export function listShadowEntries(dir, alive = processAlive, {
     // A capacity-only pass treats every sibling as live until eviction needs actual owners.
     const live = pendingDirs ? true : sessionDirLive(path, alive);
     rawDirs?.set(path, live);
-    for (const file of listPluginShadows(path, { readdir, stat, onError, includeSessionKey, includeRaws: !rawDirs, pendingDirs })) {
+    for (const file of listPluginShadows(path, { readdir, stat, onError, includeSessionKey, includeRaws: !rawDirs, includeArchives: false, pendingDirs })) {
       // The directory and its owner define deletion authority. Raw tool output
       // is untrusted data and may itself start with a spine-session marker.
       entries.push({ ...file, legacy: false, live, sessionKey: entry.name });
+    }
+  }
+  // Read metadata once for a whole-root walk. Session-local readers below
+  // use archiveList instead, so searches never enumerate unrelated sessions.
+  if (archiveReady(dir)) {
+    const root = realDirectory(dir);
+    for (const row of archiveEntries(root)) {
+      const parent = dirname(row.path);
+      const legacy = parent === root;
+      const live = !legacy && (pendingDirs ? true : sessionDirLive(parent, alive));
+      entries.push({ ...row, sqlArchive: true, sessionKey: legacy ? "" : basename(parent), legacy, live });
     }
   }
   return entries;
@@ -4234,6 +4286,11 @@ export function saveShadowTransaction({
   const dir = sessionDir(shadow, sessionKey);
   ensureShadowDir(dir, access);
   return withShadowRoot(shadow, () => {
+    const managed = archiveReady(rotationScope.root);
+    if (managed && (!isShadowRootOwned() || basename(file) === DECISIONS_NAME || !archiveName(basename(file)) ||
+        dirname(scopedFile(file, rotationScope.root) || "") !== realDirectory(dir))) {
+      throw coordinationError(new Error("archive destination outside owned session"));
+    }
     const owner = join(dir, "owner");
     const ownerExisted = existsSync(owner);
     const isPendingBackup = PENDING_BACKUP_NAME_RE.test(basename(file));
@@ -4253,7 +4310,7 @@ export function saveShadowTransaction({
       } catch (error) {
         if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") exists = true;
       }
-      if (exists) {
+      if (exists || (managed && archiveStat(destPath))) {
         throw Object.assign(new Error("EEXIST: shadow destination or pending marker already exists"), { code: "EEXIST" });
       }
     };
@@ -4272,6 +4329,7 @@ export function saveShadowTransaction({
       // Fail closed AND reserve the cut/official destination BEFORE writing
       // session owner or rotating so a contending loser never overwrites the
       // winner's session owner or reclaims older backups.
+      if (managed && !isPendingBackup) assertDestinationAbsent();
       if (isPendingBackup) {
         assertDestinationAbsent();
         const pendingPath = scopedFile(`${file}.pending`, rotationScope.root);
@@ -4298,9 +4356,20 @@ export function saveShadowTransaction({
         throw coordinationError(new Error("session already owned"));
       }
       if (isShadowRootOwned()) {
-        writeShadowOwner(dir, access, shadow);
-        ownerWritten = true;
-        ownerIdentity = shadowFileIdentity(owner);
+        // Keep an existing owner only if this instance already verified the
+        // very same file, permissions and PID. All other cases republish it.
+        let reuseOwner = false;
+        if (managed && ownerExisted && !access.runner && !access.platform) {
+          const entry = accessEntry(owner, "file");
+          const previous = lockedFiles.get(entry.canonical);
+          reuseOwner = previous && sameAccessEntry(previous, entry) &&
+            previous.mode === entry.mode && ownerPid(dir) === process.pid;
+        }
+        if (!reuseOwner) {
+          writeShadowOwner(dir, access, shadow);
+          ownerWritten = true;
+          ownerIdentity = shadowFileIdentity(owner);
+        }
       } else {
         claimSharedSessionOwner(dir, access, shadow);
       }
@@ -4344,13 +4413,18 @@ export function saveShadowTransaction({
         if (required) throw new Error("spine: shadow backup is full; leaving the span");
         return { ok: false, skipped: true, reason: "full", rotation };
       }
-      writeShadowFile(file, body, access, {
-        root: shadow,
-        exclusive: isPendingBackup || HYBRID_NAME.test(basename(file)),
-        ...(isPendingBackup ? { canRollbackPostPublish: () => true } : {}),
-      });
+      if (managed) {
+        verifyRotationScope();
+        archivePut(file, body, rotation.oversize ? {} : { maxUsage: cap - reserveBytes });
+      } else {
+        writeShadowFile(file, body, access, {
+          root: shadow,
+          exclusive: isPendingBackup || HYBRID_NAME.test(basename(file)),
+          ...(isPendingBackup ? { canRollbackPostPublish: () => true } : {}),
+        });
+      }
       bodyWritten = true;
-      if (!existsSync(file)) throw new Error("spine: shadow backup was not written");
+      if (!managed && !existsSync(file)) throw new Error("spine: shadow backup was not written");
       if (isPendingBackup) {
         noteTouchedSessionRaw(dir, basename(file));
         if (!keepPendingMarker) cleanupOwnedPending();
@@ -4419,10 +4493,28 @@ function rotateShadowLocked({
   const { root, identity, exclusive } = rotationScope;
   const low = Math.floor(cap * 0.8);
   const oversize = incomingBytes > cap;
+  // The offline cutover establishes one authoritative store for all writers.
+  // A shared directory alone is never evidence that its files were imported.
+  let managed, bytes;
+  try {
+    managed = archiveReady(root);
+    if (managed) bytes = archiveUsage(root);
+  } catch {
+    return { ok: false, deleted: 0, freed: 0, used: 0, cap, oversize, failed: true, reason: "scan-incomplete" };
+  }
+  if (managed) {
+    if (!isShadowRootOwned() || ![bytes, incomingBytes, cap].every(Number.isSafeInteger) ||
+        bytes < 0 || incomingBytes < 0 || cap <= 0) {
+      return { ok: false, deleted: 0, freed: 0, used: bytes, cap, oversize, failed: true, reason: "invalid-measurement" };
+    }
+    if (!oversize && bytes <= cap - incomingBytes) {
+      return { ok: true, deleted: 0, freed: 0, used: bytes, cap, oversize, failed: false };
+    }
+  }
   const cached = shadowUsage;
   const observed = exclusive ? rotationTime(now) : null;
   const validTime = observed !== null && (!cached || observed >= cached.lastObservedAt);
-  if (exclusive && cached?.sqliteUsageVersion === sqliteUsageVersion && cached.cap === cap &&
+  if (!managed && exclusive && cached?.sqliteUsageVersion === sqliteUsageVersion && cached.cap === cap &&
       validTime && observed >= cached.calibratedAt &&
       observed - cached.calibratedAt < USAGE_MAX_AGE_MS && Number.isSafeInteger(cached.bytes) &&
       Number.isSafeInteger(incomingBytes) && incomingBytes >= 0 && !oversize && cached.bytes + incomingBytes < low) {
@@ -4436,7 +4528,13 @@ function rotateShadowLocked({
   // in place without changing its directory timestamp must be counted.
   const pendingDirs = readdir === readdirSync && stat === statSync && unlink === unlinkSync &&
     isSqliteManagedDir(join(root, "_")) ? new Set() : undefined;
-  const files = listShadowEntries(root, alive, { rawDirs, pendingDirs, readdir, stat, onError() { complete = false; } });
+  let files;
+  try {
+    files = listShadowEntries(root, alive, { rawDirs, pendingDirs, readdir, stat, onError() { complete = false; } });
+    if (managed && files.some(f => !f.sqlArchive)) complete = false;
+  } catch {
+    return { ok: false, deleted: 0, freed: 0, used: 0, cap, oversize, failed: true, reason: "scan-incomplete" };
+  }
   const fileBytes = files.reduce((sum, file) => sum + file.size, 0);
   const current = sanitizeSessionKey(sessionKey);
   const sharedOverlap = rotationScope.guard?.owned === false;
@@ -4475,6 +4573,9 @@ function rotateShadowLocked({
   } catch {
     return { ok: false, deleted: 0, freed: 0, used, cap, oversize, failed: true, reason: "scan-incomplete" };
   }
+  // A leftover disk copy or missing session invalidates a managed recount.
+  // Do not evict when the snapshot and transaction ledger disagree.
+  if (managed && used !== bytes) complete = false;
   const protect = new Set([protectPath, ...protectPaths].filter(Boolean).map((path) => {
     try { return join(realDirectory(dirname(path)), basename(path)); } catch { return resolve(path); }
   }));
@@ -4497,7 +4598,7 @@ function rotateShadowLocked({
     return { ok: false, deleted: 0, freed: 0, used, cap, oversize, failed: true, reason: "invalid-measurement" };
   }
   const publishUsage = () => {
-    if (!exclusive || !validTime) return;
+    if (managed || !exclusive || !validTime) return;
     const completed = rotationTime(now);
     if (completed === null || completed < observed) return;
     shadowUsage = { root, identity, sqliteUsageVersion, cap, bytes: used, calibratedAt: completed, lastObservedAt: completed };
@@ -4655,6 +4756,29 @@ function rotateShadowLocked({
       // Re-verify sibling session owner is still dead right before unlinking,
       // and never unlink sibling files under a non-exclusive shared/recovered lock.
       if (sharedOverlap || sessionDirLive(dirname(file.path), alive)) continue;
+    }
+    if (file.sqlArchive) {
+      // Only the pair head is visited here. Both members already passed the
+      // protection checks in archiveCandidates; never publish a half-delete.
+      const partner = ordered[cursor + 1];
+      const pair = partner && follows.get(partner) === file;
+      if (pair && (!partner.sqlArchive || isLiveInProcessPendingBackup(partner.path))) continue;
+      verifyRotationScope();
+      if (pair) {
+        archiveDeleteMany([file.path, partner.path]);
+        used -= partner.size;
+        freed += partner.size;
+        deleted++;
+        cursor++;
+      } else if (!archiveDelete(file.path)) continue;
+      used -= file.size;
+      freed += file.size;
+      deleted++;
+      if (PENDING_BACKUP_NAME_RE.test(file.name) &&
+          readPendingCutSidecar(file.path, alive, recoveredOwner) === "orphan") {
+        unlinkPendingSidecarLocked(file.path);
+      }
+      continue;
     }
     if (isSqliteRawPath(file.path)) {
       if (!sqliteDeleteRaw(file.path)) continue;

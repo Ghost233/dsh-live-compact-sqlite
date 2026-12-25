@@ -16,6 +16,7 @@
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { archiveRead } from "./sqlite-archive.js";
 import { listPluginShadows, sessionDir } from "./shadow.js";
 import { isSqliteRawPath, sqliteReadRawByPath } from "./sqlite-store.js";
 
@@ -76,7 +77,11 @@ export function searchShadow(options = {}) {
     }
     let text;
     try {
-      text = isSqliteRawPath(file.path)
+      if (file.sqlArchive) {
+        const body = archiveRead(file.path);
+        if (!body) throw new Error("missing archive");
+        text = body.toString("utf8");
+      } else text = isSqliteRawPath(file.path)
         ? (sqliteReadRawByPath(file.path, { includeText: true }).text ?? "")
         : readFileSync(file.path, "utf8");
     } catch {

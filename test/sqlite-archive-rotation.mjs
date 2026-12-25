@@ -1,0 +1,171 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { appendDecision, clearSessionCutPending, discardUnpublishedCut, listPluginShadows, listShadowEntries, rotateShadow, saveShadowTransaction } from "../shadow.js";
+import { markSqliteStoreReady, closeAllSqliteStores } from "../sqlite-store.js";
+import { activateArchives, archiveUsage, archiveRead, archiveStat, archivePut } from "../sqlite-archive.js";
+
+function setup(t) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "spine-sql-rotation-")));
+  const old = process.env.SPINE_SHADOW_DIR;
+  process.env.SPINE_SHADOW_DIR = root;
+  t.after(() => {
+    closeAllSqliteStores();
+    if (old === undefined) delete process.env.SPINE_SHADOW_DIR; else process.env.SPINE_SHADOW_DIR = old;
+    assert.equal(realpathSync(root), root);
+    assert(root.startsWith(join(realpathSync(tmpdir()), "spine-sql-rotation-")));
+    rmSync(root, { recursive: true });
+  });
+  markSqliteStoreReady(root);
+  activateArchives(root);
+  const dir = join(root, "current");
+  mkdirSync(dir);
+  const save = (name, body, options = {}) => saveShadowTransaction({ shadow: root, file: join(dir, name), body, sessionKey: "current", cap: 4096, required: true, ...options });
+  return { root, dir, save };
+}
+
+test("shared managed root meters decisions and archives without walking siblings", t => {
+  const {root,dir,save} = setup(t);
+  const rotationIO = { readdir() { assert.fail("full scan on ordinary write"); } };
+  assert(appendDecision(root, {sid:"current", message:"中文"}, {rotationIO}));
+  const log = join(root,"spine-decisions.jsonl");
+  assert.equal(JSON.parse(archiveRead(log)).message, "中文");
+  assert(!existsSync(log));
+  const {file} = save("cut-1-aaaaaaaa.txt", "正文", {rotationIO});
+  assert(!existsSync(file));
+  assert.equal(archiveRead(file).toString(), "正文");
+  assert.equal(archiveUsage(root), archiveStat(log).size + 6);
+  assert.equal(listPluginShadows(dir).filter(x=>x.sqlArchive).length,1);
+  assert.equal(listShadowEntries(root).filter(x=>x.sqlArchive).length,2);
+  assert.throws(()=>save("cut-1-aaaaaaaa.txt", "覆盖"), {code:"EEXIST"});
+  assert.equal(archiveRead(file).toString(), "正文");
+  assert(!discardUnpublishedCut(root,file,[file]));
+  assert(discardUnpublishedCut(root,file));
+  assert.equal(archiveRead(file),null);
+});
+
+test("managed eviction respects pending publication and explicit protects", t => {
+  const {root,dir,save}=setup(t);
+  const name="official-2-bbbbbbbb.txt";
+  const {file}=save(name,"abcd",{rotationIO:{markPendingCut:true}});
+  const rotate=protectPaths=>rotateShadow({dir:root,sessionKey:"current",cap:4,incomingBytes:2,protectPaths});
+  // Model a live worker on another pin bus while the publication is outstanding.
+  writeFileSync(file+".pending", JSON.stringify({v:1,state:"inflight",pid:process.pid,bus:"another-live-bus"}));
+  assert.equal(rotate([]).ok,false);
+  assert(existsSync(file+".pending"));
+  assert(clearSessionCutPending(dir,name,root));
+  assert.equal(rotate([file]).ok,false);
+  assert(rotate([]).ok);
+  assert.equal(archiveUsage(root),0);
+});
+
+test("managed ingress pair cannot be partially evicted", t => {
+  const {root}=setup(t);
+  const dead=join(root,"dead");mkdirSync(dead);
+  const prefix=join(dead,"ingress-"+"a".repeat(64));
+  archivePut(prefix+".raw","body");archivePut(prefix+".json","{}");
+  const rotate=protectPaths=>rotateShadow({dir:root,sessionKey:"current",cap:6,incomingBytes:1,protectPaths});
+  assert(!rotate([prefix+".json"]).ok);
+  assert.equal(archiveUsage(root),6);
+  assert.equal(rotate([]).deleted,2);
+  assert.equal(archiveUsage(root),0);
+});
+
+test("managed over-cap recount refuses stray files and active sibling deletion", t => {
+  const {root}=setup(t);
+  const dir=join(root,"active");mkdirSync(dir);
+  const name=join(dir,"cut-17-cafe1234.txt");
+  const stray=join(dir,"cut-19-ddddabcd.txt");
+  archivePut(name,"abc");
+  writeFileSync(join(dir,"owner"),String(process.pid));
+  const rotate=()=>rotateShadow({dir:root,sessionKey:"other",cap:3,incomingBytes:1});
+  assert.equal(rotate().ok,false);
+  assert.equal(archiveStat(name).size,3);
+  writeFileSync(stray,"legacy");
+  assert.equal(rotate().reason,"scan-incomplete");
+  assert.equal(readFileSync(stray,"utf8"),"legacy");
+  assert.equal(archiveUsage(root),3);
+});
+
+test("managed decisions are append-only on failed reservation and reclaimable on another write", t => {
+  const {root,save}=setup(t);
+  const path=join(root,"spine-decisions.jsonl");
+  assert(appendDecision(root,{sid:"current",step:1}));
+  const old=archiveRead(path);
+  const original=process.env.SPINE_SHADOW_MAX_BYTES;
+  try {
+    process.env.SPINE_SHADOW_MAX_BYTES=String(old.length);
+    assert.equal(appendDecision(root,{sid:"current",step:2}),false);
+  } finally {
+    if(original===undefined)delete process.env.SPINE_SHADOW_MAX_BYTES;else process.env.SPINE_SHADOW_MAX_BYTES=original;
+  }
+  assert.deepEqual(archiveRead(path),old);
+  const published=save("cut-3-cccccccc.txt","12345",{cap:old.length});
+  assert.equal(published.rotation.deleted,1);
+  assert.equal(archiveUsage(root),5);
+  assert.equal(archiveStat(path),null);
+});
+
+test("a worker can publish a binary archive for the main thread without a disk copy", async t => {
+  const { Worker } = await import("node:worker_threads");
+  const { once } = await import("node:events");
+  const { root,dir }=setup(t);
+  const file=join(dir,`ingress-${"9".repeat(64)}.raw`);
+  const body=Buffer.from([0,255,10,7]);
+  const worker=new Worker(new URL("../shadow-save-worker.mjs",import.meta.url),{
+    workerData:{shadow:root,file,body,required:true,sessionKey:"current",cap:4000},
+  });
+  try {
+    const [message]=await once(worker,"message");
+    assert(message.ok, message.error?.message);
+    assert(message.result.ok);
+  } finally { await worker.terminate(); }
+  assert(!existsSync(file));
+  assert.deepEqual(archiveRead(file),body);
+  assert.equal(archiveUsage(root),body.length);
+});
+
+test("busy database refuses an archive and a decision without falling back to files", async t => {
+  const {DatabaseSync}=await import("node:sqlite");
+  const {sqliteDbPath}=await import("../sqlite-store.js");
+  const {root,dir,save}=setup(t);
+  const db=new DatabaseSync(sqliteDbPath(root));
+  const name="cut-10-1234abcd.txt";
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    assert.equal(appendDecision(root,{sid:"current"}),false);
+    assert.throws(()=>save(name,"pending"));
+    assert.equal(archiveUsage(root),0);
+    for (const path of [join(root,"spine-decisions.jsonl"), join(dir,name), join(dir,name+".pending")]) assert(!existsSync(path));
+  } finally { db.close(); }
+  assert(save(name,"pending").ok);
+  assert.equal(archiveUsage(root),7);
+});
+
+test("empty legacy source does not reactivate stale rows from an interrupted import",async t=>{
+  const { migrateLegacyArchivesToSqlite } = await import("../sqlite-migrate.js");
+  const { archiveReady } = await import("../sqlite-archive.js");
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "spine-empty-retry-")));
+  t.after(()=>{
+    closeAllSqliteStores();
+    assert.equal(realpathSync(root), root);
+    assert(root.startsWith(join(realpathSync(tmpdir()), "spine-empty-retry-")));
+    rmSync(root,{recursive:true});
+  });
+  markSqliteStoreReady(root);
+  archivePut(join(root,"cut-1-abcd1234.txt"),"interrupted");
+  const result = await migrateLegacyArchivesToSqlite(root);
+  assert.equal(result.ok,false);
+  assert.equal(archiveReady(root),false);
+});
+
+test("offline maintenance refuses an occupied rotation lock",async t=>{
+  const {migrateLegacyArchivesToSqlite}=await import("../sqlite-migrate.js");
+  const {exportSqliteToLegacyDir}=await import("../sqlite-export.js");
+  const {root}=setup(t);
+  writeFileSync(join(root,".spine-rotation.lock"),"locked");
+  assert.equal((await migrateLegacyArchivesToSqlite(root)).reason,"active-writer");
+  assert.equal(exportSqliteToLegacyDir({root,outDir:join(root,"out")}).reason,"active-writer");
+});

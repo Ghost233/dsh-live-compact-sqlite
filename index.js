@@ -30,6 +30,7 @@ import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId
 import { captureOwnedToolResult, contentHash, PRUNE_MARKER, prunedTextContradictsOriginal, rawExcerptText, rawName, rawRecordExists, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
 import { closeAllSqliteStores, isSqliteManagedDir, isSqliteUnavailableDir, sqliteReadCursor, sqliteWriteCursor } from "./sqlite-store.js";
 import { sqliteMigrationHold } from "./sqlite-migrate.js";
+import { archiveReady, archiveStat } from "./sqlite-archive.js";
 import {
   ensureShadowDir,
   ensureShadowDirIdentity,
@@ -72,6 +73,13 @@ import { activeCompactionPeers, warnCompactionStandDown, ENGINE_GENERATION, ENGI
 
 const PI_AI_CATALOG = "@earendil-works/pi-ai/providers/all";
 const PI_AI_PACKAGE = "@earendil-works/pi-ai";
+
+// Archive bodies may live in the root's SQLite archive database after explicit
+// takeover. Before takeover only ordinary files are authoritative.
+function shadowBackupExists(file) {
+  const root = shadowDirectory();
+  return archiveReady(root) ? archiveStat(file) !== null : existsSync(file);
+}
 
 function startMaintenanceStatus(state, turn, turnEndSeq, stepEndSeq) {
   const hasTurn = Number.isSafeInteger(turn) && turn >= 0;
@@ -4240,7 +4248,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     let flushed = false;
     const writtenShadowFile = card?.shadowFile || "";
     const cutShadowRoot = writtenShadowFile ? dirname(dirname(writtenShadowFile)) : shadowDirectory();
-    const destExistedBefore = Boolean(writtenShadowFile && (existsSync(writtenShadowFile) || existsSync(`${writtenShadowFile}.pending`)));
+    const destExistedBefore = Boolean(writtenShadowFile && (shadowBackupExists(writtenShadowFile) || existsSync(`${writtenShadowFile}.pending`)));
     const liveCompact = { card, pendingCut: true, backupWritten: false };
     let backupOwnedByCommit = false;
     state ??= this.stateFor?.(agent);
@@ -4286,7 +4294,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       if (midTurn && (agent.status !== "running" ||
           agent.inbox?.nextStep?.length || agent.inbox?.nextTurn?.length)) return skip("step-interrupted");
       assertCurrentSpan(shadowedSeqs);
-      if (card?.needsBackup && writtenShadowFile && !existsSync(writtenShadowFile)) return skip("backup-missing");
+    if (card?.needsBackup && writtenShadowFile && !shadowBackupExists(writtenShadowFile)) return skip("backup-missing");
       // Re-check every selected toolCallId AFTER await this.summarize() against
       // the CURRENT configured shadow root so a root switch, conflicting event,
       // or missing-file refusal during the save cancels BOTH ordinary and
@@ -6476,7 +6484,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         claimOk = await this.saveFusedRestoreAsync(input.messages, state.key, true, card?.shadowFile, protectRawPaths, undefined, rotationIO);
         if (input?.liveCompact) input.liveCompact.backupWritten = true;
       }
-      if (card?.needsBackup && !existsSync(card.shadowFile)) throw new Error("spine: shadow backup was not written");
+      if (card?.needsBackup && !shadowBackupExists(card.shadowFile)) throw new Error("spine: shadow backup was not written");
       const text = claimOk ? decision.text : withoutFullBackupClaim(decision.text, card?.shadowFile);
       const block = { type: "text", text };
       return { summary: [block], provider: "local", model: "spine-extract", rawOutput: [block] };
@@ -6517,7 +6525,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           officialRotationIO,
         );
       }
-      officialSaved = existsSync(officialShadowFile);
+    officialSaved = shadowBackupExists(officialShadowFile);
     } catch (error) {
       if (
         error?.code === "ESHADOWACCESS" ||
@@ -6533,7 +6541,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const windowLimit = await this.officialSummaryWindow(agent, signal);
         let slimmed = false;
         const preSlim = () => {
-          if (!officialSaved || !existsSync(officialShadowFile)) {
+    if (!officialSaved || !shadowBackupExists(officialShadowFile)) {
             throw new Error("spine: official summary pre-slim requires a full raw backup");
           }
           slimmed = true;
@@ -6573,7 +6581,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           }, agent, signal);
         }
       }
-      if (officialSaved && existsSync(officialShadowFile)) {
+    if (officialSaved && shadowBackupExists(officialShadowFile)) {
         state.lastCardPath = officialShadowFile;
         officialCompleted = true;
       }
