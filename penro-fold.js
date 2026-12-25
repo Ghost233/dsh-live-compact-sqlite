@@ -9,6 +9,7 @@ import { fidelityContract, resolvePreset } from "./penro-presets.js";
 import { collectReadTargets, failedCalls, ptcDispatches, readTargets } from "./penro-read-targets.js";
 import { readable } from "./penro-structure-view.js";
 import { isCheckpointKind } from "./plan.js";
+import { paused } from "./penro-controls.js";
 import { hybridSettings } from "./settings.js";
 import {
   PolicyController,
@@ -312,7 +313,7 @@ export class PenroSessionController {
   flushCorrection(session, event) {
     const pending = this.pendingCorrection;
     if (!pending) return;
-    const inactive = this.state.frozen || this.engine.disposed || this.engine.standDown() ||
+    const inactive = paused(this.state) || this.engine.disposed || this.engine.standDown() ||
       this.state.opPin || this.state.maintenanceJob || this.engine.appendOnlyGuard(pending.agent) ||
       resolvePreset(this.state.preset ?? hybridSettings(this.engine.liveConfig).penroPreset ?? "latest") !== "experimental";
     if (inactive || pending.signal?.aborted || session !== pending.session ||
@@ -462,7 +463,7 @@ export class PenroSessionController {
   }
   observe(event, session) {
     if (event.type === "turn/start") this.recalledThisTurn.clear();
-    if (this.state.frozen) {
+    if (paused(this.state)) {
       this.cancelCorrection();
       this.invalidateGrant();
       return;
@@ -563,7 +564,7 @@ export class PenroSessionController {
   notice(agent, options) {
     const session = agent.session;
     this.configure(agent, options);
-    if (this.state.frozen || bridgeRoutes.get(session) === this.routeKey) {
+    if (paused(this.state) || bridgeRoutes.get(session) === this.routeKey) {
       this.invalidateGrant();
       return;
     }
@@ -752,6 +753,7 @@ export class PenroSessionController {
     }
     if (!["fold", "replace"].includes(args.action) || !hybridSettings(this.engine.liveConfig).stageFold)
       throw Error("Unsupported action");
+    if (this.state.enabled === false) throw Error("Live Compact is disabled for this session");
     if (this.state.frozen) throw Error("Live Compact is frozen for this session");
     if (this.engine.appendOnlyGuard(exec.agent)) throw Error("Append-only reasoning guard");
     if (this.foldPaused()) {
@@ -909,7 +911,7 @@ function stageCorrection(controller, groups, changes, exec, outer) {
   const generation = session.surface.contentGeneration;
   archiveBatch(engine, agent, [{ target, text: dir.transcript, extra: dir.metadata }], () => {
     exec.signal?.throwIfAborted();
-    if (controller.state.frozen || engine.appendOnlyGuard(agent) || engine.standDown() || engine.disposed ||
+    if (paused(controller.state) || engine.appendOnlyGuard(agent) || engine.standDown() || engine.disposed ||
         controller.state.opPin || controller.state.maintenanceJob ||
         controller.policy.settings.preset !== "experimental" || generation !== session.surface.contentGeneration)
       throw Error("Inactive engine");
@@ -1090,7 +1092,7 @@ async function commit(controller, groups, changes, exec, outer) {
   const items = plans.map(({ target, dir }) => ({ target, text: dir.transcript, extra: dir.metadata }));
   archiveBatch(engine, agent, items, () => {
     exec.signal?.throwIfAborted();
-    if (controller.state.frozen || engine.appendOnlyGuard(agent) || engine.standDown() || engine.disposed ||
+    if (paused(controller.state) || engine.appendOnlyGuard(agent) || engine.standDown() || engine.disposed ||
         controller.state.opPin || controller.state.maintenanceJob || grant !== controller.grant) throw Error("Inactive engine");
     const currentOuter = soloCall(controller, groupsOf(engine, session, pairing), exec);
     if (currentOuter.seq !== outer.seq) throw Error("Fold must be called alone");

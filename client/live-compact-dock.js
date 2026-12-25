@@ -1,7 +1,7 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 // Included by the client bundle builder; no additional loader or runtime dependency.
-function registerLiveCompactPill(ctx, require) {
+function registerLiveCompactPill(ctx, require, scope) {
   let slots;
   try { slots = ctx && ctx.slots; } catch { return; }
   if (typeof slots?.inject !== "function" || typeof slots?.register !== "function") return;
@@ -31,6 +31,7 @@ function registerLiveCompactPill(ctx, require) {
     experimentalHint: "允许纠正和覆盖折叠结果，供测试。",
     parameters: "高级设置", reuse: "复用间隔（步）", reread: "预计回读概率",
     scope: "缓存统计只包含上报缓存读取量的请求。节省量按层估算，原生压缩只统计次数。",
+    enable: "启用本会话", disable: "禁用本会话", disabled: "已禁用",
     freeze: "暂停压缩", unfreeze: "恢复压缩", frozen: "已暂停", cancel: "取消", confirm: "确认暂停",
     prompt: "暂停本会话的入站归档、本地小切和阶段折叠？仍可回读原文和使用原生压缩。",
     paused: "归档、小切和折叠已暂停，仍可回读原文和使用原生压缩。",
@@ -49,6 +50,7 @@ function registerLiveCompactPill(ctx, require) {
     experimentalHint: "Enables corrections and overrides for testing.",
     parameters: "Advanced settings", reuse: "Reuse interval (steps)", reread: "Est. reread probability",
     scope: "Only requests with reported cache reads count toward cache metrics. Savings are estimates. Native compactions are counted only.",
+    enable: "Enable for session", disable: "Disable for session", disabled: "disabled",
     freeze: "Freeze", unfreeze: "Unfreeze", frozen: "frozen", cancel: "Cancel", confirm: "Confirm freeze",
     prompt: "Pause offloads, local cuts and stage folds for this session? Recall and native compaction will remain available.",
     paused: "Offloads, cuts and folds are paused. Recall and native compaction remain available.",
@@ -114,7 +116,7 @@ function registerLiveCompactPill(ctx, require) {
     .lc-dock-panel .lc-confirm { padding: 10px; border-radius: 8px; background: var(--dsw-alias-interactive-bg-hover) }
     .lc-dock-panel .lc-confirm .lc-row { margin-top: 8px }
     .lc-dock-panel .lc-confirm button:first-child { color: var(--dsw-alias-state-warn-primary, var(--lc-fg)) }
-    .lc-dock-panel .lc-freeze { float: right; margin: 0 -5px 0 8px }
+    .lc-dock-panel .lc-actions { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px }
     .lc-dock-panel .lc-policy-hint { margin-top: 4px }
     .lc-dock-panel .lc-presets { display: grid; gap: 6px; margin: 8px 0; padding-top: 8px; border-top: .5px solid var(--lc-line) }
     .lc-dock-panel .lc-choice { display: grid; grid-template-columns: minmax(0, 35%) 1fr; align-items: center; gap: 8px }
@@ -146,6 +148,7 @@ function registerLiveCompactPill(ctx, require) {
     const usageKey = [usage?.uncachedInputTokens ?? usage?.inputTokens, usage?.outputTokens,
       usage?.cacheReadTokens, usage?.cacheWriteTokens, pressure?.projectedTokens].join(":");
     const [data, setData] = useState(null);
+    const hidden = !!sameStatus(data, id) && data.showStatusPill === false;
     const [open, setOpen] = useState(false);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
@@ -177,7 +180,7 @@ function registerLiveCompactPill(ctx, require) {
     }, [id, cancelPoll]);
 
     const load = useCallback(async () => {
-      if (!id || poll.current || action.current || (typeof document !== "undefined" && document.hidden)) return;
+      if (!id || hidden || poll.current || action.current || (typeof document !== "undefined" && document.hidden)) return;
       const request = { id, generation: ++generation.current,
         controller: typeof AbortController === "function" ? new AbortController() : null };
       poll.current = request;
@@ -196,11 +199,11 @@ function registerLiveCompactPill(ctx, require) {
         }
       } catch { /* Polls recover on the next projection, timer, or visibility update. */ }
       finally { if (poll.current === request) poll.current = null; }
-    }, [id]);
+    }, [id, hidden]);
 
     useEffect(() => { load(); }, [load, running, usageKey]);
     useEffect(() => {
-      if (!id) return;
+      if (!id || hidden) return;
       const timer = setInterval(load, running ? 2000 : 8000);
       const visible = () => { if (!document.hidden) load(); };
       if (typeof document !== "undefined") document.addEventListener("visibilitychange", visible);
@@ -298,17 +301,18 @@ function registerLiveCompactPill(ctx, require) {
       }
     }, [id, cancelPoll]);
 
-    if (!id || !sameStatus(data, id)) return null;
+    if (!id || hidden || !sameStatus(data, id)) return null;
+    const disabled = data.enabled === false;
     const t = props.t ?? ((key) => en[key]);
     const preset = PRESETS.includes(data.preset) ? data.preset : "latest";
     const source = data.presetOverride === true ? t("pinned") : data.presetOverride === false ? t("following") : "";
     const pillText = tokens(data.activeTokens) + " / " + tokens(data.peakTokens) + " · −" + tokens(data.savedTokens) +
-      " · " + t("shortHit") + " " + ratio(data.cacheHitRate) + (data.frozen ? " · " + t("frozen") : "");
+      " · " + t("shortHit") + " " + ratio(data.cacheHitRate) + (disabled ? " · " + t("disabled") : data.frozen ? " · " + t("frozen") : "");
     const windowTokens = finite(data.window) && data.window > 0 ? data.window : null;
     const usageRatio = finite(data.activeTokens) && windowTokens ? data.activeTokens / windowTokens : null;
     const description = [t("current") + " " + tokens(data.activeTokens), t("peak") + " " + tokens(data.peakTokens),
       t("window") + " " + tokens(windowTokens), t("saved") + " " + tokens(data.savedTokens),
-      t("hit") + " " + ratio(data.cacheHitRate), t(preset), data.frozen ? t("frozen") : null].filter(Boolean).join(" · ");
+      t("hit") + " " + ratio(data.cacheHitRate), t(preset), disabled ? t("disabled") : data.frozen ? t("frozen") : null].filter(Boolean).join(" · ");
     const hasCacheSample = finite(data.cacheReadTokens) && finite(data.measuredPromptTokens) &&
       data.measuredPromptTokens > 0 && data.cacheReadTokens <= data.measuredPromptTokens;
     const layersByCount = [
@@ -368,9 +372,13 @@ function registerLiveCompactPill(ctx, require) {
           h("span", { className: "lc-value" }, t(preset), source ? " · " + source : null)),
         h("div", { className: "lc-policy-hint" }, t(preset + "Hint")),
         h("div", { style: { marginTop: 8 } },
-          h("button", { ref: freezeButton, className: "lc-freeze", type: "button", disabled: busy,
-            onClick: () => data.frozen ? sendAction({ action: "unfreeze" }) : setConfirming(true) },
-          icon(data.frozen ? "M6 4l13 8-13 8z" : "M8 5v14M16 5v14", 13), t(data.frozen ? "unfreeze" : "freeze")),
+          h("div", { className: "lc-actions" },
+            h("button", { type: "button", disabled: busy,
+              onClick: () => sendAction({ action: disabled ? "enable" : "disable" }) },
+            t(disabled ? "enable" : "disable")),
+            h("button", { ref: freezeButton, type: "button", disabled: busy,
+              onClick: () => data.frozen ? sendAction({ action: "unfreeze" }) : setConfirming(true) },
+            icon(data.frozen ? "M6 4l13 8-13 8z" : "M8 5v14M16 5v14", 13), t(data.frozen ? "unfreeze" : "freeze"))),
           h("details", null,
             h("summary", null, icon("M9 6l6 6-6 6", 12), t("parameters")),
             row(t("reuse"), policy(data.tau)),
@@ -396,7 +404,7 @@ function registerLiveCompactPill(ctx, require) {
         fontSize: "calc(var(--dsh-content-font-size-secondary, 13px) - 1px)",
         lineHeight: "calc(20px + var(--dsh-content-font-delta-secondary, 0px))" } },
     h("style", null, styles),
-    h("button", { ref: trigger, type: "button", className: "lc-dock-trigger", "data-frozen": !!data.frozen,
+    h("button", { ref: trigger, type: "button", className: "lc-dock-trigger", "data-frozen": disabled || !!data.frozen,
       "aria-haspopup": "dialog", "aria-controls": panelId, "aria-expanded": open,
       "aria-label": t("title") + ": " + description, title: t("open") + " · " + description,
       onClick: () => setOpen((value) => !value) },
@@ -416,6 +424,22 @@ function registerLiveCompactPill(ctx, require) {
       return typeof dispose === "function" ? dispose : noop;
     } catch { return noop; }
   };
-  const dispose = typeof ctx.effect === "function" ? ctx.effect(install, "live-compact: status dock") : install();
+  // Subscribe to saved configuration, never unsaved form edits. Removing the
+  // slot unmounts React, which aborts pending requests and clears the timer.
+  const watch = () => {
+    let remove;
+    const update = () => {
+      const snapshot = scope?.getSnapshot?.();
+      const visible = snapshot?.value?.showStatusPill ?? snapshot?.user?.showStatusPill ?? snapshot?.base?.showStatusPill;
+      if (visible === false || snapshot?.status === "loading") {
+        remove?.();
+        remove = undefined;
+      } else remove ??= install();
+    };
+    const unsubscribe = scope?.subscribe?.(update);
+    update();
+    return () => { unsubscribe?.(); remove?.(); };
+  };
+  const dispose = typeof ctx.effect === "function" ? ctx.effect(watch, "live-compact: status dock") : watch();
   return typeof dispose === "function" ? dispose : noop;
 }

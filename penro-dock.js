@@ -91,7 +91,7 @@ export function registerLiveCompactDock(host, controls) {
       }
       const id = sessionId(body.sessionId);
       if (!id) return sendJson(res, 400, { error: "Invalid or missing sessionId" });
-      if (!["preset", "freeze", "unfreeze"].includes(body.action) ||
+      if (!["preset", "freeze", "unfreeze", "disable", "enable"].includes(body.action) ||
           (body.action === "preset" && !PRESET_ACTIONS.has(body.preset))) {
         return sendJson(res, 400, { error: "Unsupported action or preset" });
       }

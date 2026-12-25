@@ -14,7 +14,7 @@
  */
 import { appendOnlyReason } from "./penro-route.js";
 import { installHybrid, installControls, owns } from "./penro-host.js";
-import { readControls } from "./penro-controls.js";
+import { bindControls as bindSessionControls, paused, readControls } from "./penro-controls.js";
 import { appendCutCheckpoint, bindStats, observePrompt, recordLocalCut } from "./penro-history.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
@@ -2596,7 +2596,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           if (event.surfaceOp?.op === "replace" && !isCheckpointKind(event.data?.source?.kind))
             penro?.onSurfaceChanged?.();
           penro?.observe(event, session);
-          if (state?.frozen || !hybridSettings(this.liveConfig).localCut) return;
+          if (paused(state) || !hybridSettings(this.liveConfig).localCut) return;
           if (event?.type === "turn/end" && isCuttableTurnEnd(event)) {
             const state = this.sessionState.get(sessionKey({ session }));
             const liveAgent = liveAgentOf(state);
@@ -2622,7 +2622,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           job = new Promise((resolve) => {
             scheduleImmediate(() => {
               try {
-                if (state?.frozen || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
+                if (paused(state) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
                 const current = this.cachedCaptureFor(session, event);
                 if (!current || current.retryable) {
                   const record = this.captureOne(session, event);
@@ -2655,7 +2655,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (status !== "idle" || !hybridSettings(this.liveConfig).localCut) return;
         if (this.standDown?.()) return;
         const state = this.stateFor(agent);
-        if (state.frozen || state.turnEndScheduled) return;
+        if (paused(state) || state.turnEndScheduled) return;
         const events = agent.session.snapshotEvents();
         if (state.turnEndSeq <= state.lastMaintenanceTurnEndSeq && latestTurnCompleted(events)) {
           const completed = latestCompletedTurnEnd(events);
@@ -2668,6 +2668,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       });
       ctx.on("agent/pre-step", async (event, next) => {
         const { agent, signal } = event;
+        if (this.stateFor(agent).enabled === false) return next?.();
         await this.waitForMaintenance(agent, signal);
         if (typeof next !== "function") return;
         const settings = hybridSettings(this.liveConfig);
@@ -2679,7 +2680,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (!settings.localCut || process.env.SPINE_MID_TURN === "0" || !this.config.auto || !signal || signal.aborted ||
             agent.status !== "running" || this.standDown()) return admit();
         const state = this.stateFor(agent);
-        if (state.frozen || state.warming || state.stepCheck) return admit();
+        if (paused(state) || state.warming || state.stepCheck) return admit();
         const check = { signal, revision: agent.session.seq, cleared: false };
         state.stepCheck = check;
         try {
@@ -2854,6 +2855,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const key = sessionKey(agent);
     let state = this.sessionState.get(key);
     if (state) {
+      if (state.statsPrefix?.session.deref() !== agent.session) bindSessionControls(state, agent.session);
       bindStats(state, agent.session);
       state.liveAgent = toLiveRef(agent);
       this.sessionState.delete(key);
@@ -2890,6 +2892,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       cardRawPathsStructured: false,
     };
     bindStats(state, agent.session);
+    bindSessionControls(state, agent.session);
     this.sessionState.set(key, state);
     this.enforceSessionLimits(key);
     return state;
@@ -2899,7 +2902,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!hybridSettings(this.liveConfig).localCut) return false;
     if (this.standDown?.()) return;
     const state = this.stateFor(agent);
-    if (state.frozen) return false;
+    if (paused(state)) return false;
     const boundaryCompleted = Number.isInteger(state.turnEndSeq) && state.turnEndSeq >= 0;
     if (!latestTurnCompleted(events) && !boundaryCompleted) return;
     if (state.warming) {
@@ -2957,7 +2960,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!hybridSettings(this.liveConfig).localCut) return false;
     const { session } = agent;
     const state = this.stateFor(agent);
-    if (state.frozen) return false;
+    if (paused(state)) return false;
     if (signal.aborted || this.disposed || this.standDown() || agent.status !== "running" ||
         agent.inbox?.nextStep?.length || agent.inbox?.nextTurn?.length ||
         state.warming || state.maintenanceJob || state.retryScheduled || state.pendingMaintenance ||
@@ -3011,7 +3014,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const midTurn = stepEndSeq !== undefined;
     if (this.standDown?.() || signal?.aborted) return;
     const state = this.stateFor(agent);
-    if (state.frozen) return false;
+    if (paused(state)) return false;
     if (state.warming) {
       state.turnEndPending = true;
       return;
@@ -3033,7 +3036,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       let observation, reservation;
       let outcome = false;
       try {
-        if (state.frozen || !hybridSettings(this.liveConfig).localCut) return false;
+        if (paused(state) || !hybridSettings(this.liveConfig).localCut) return false;
         const settings = readSettings(this.liveConfig);
         const events = agent.session.snapshotEvents();
         const start = latestTurnStart(events);
@@ -3181,7 +3184,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!hybridSettings(this.liveConfig).localCut) return false;
     if (this.standDown?.()) return;
     const state = this.stateFor(agent);
-    if (state.frozen) return false;
+    if (paused(state)) return false;
     if (Number.isInteger(seq)) {
       if (seq >= state.turnEndSeq && boundaryEvent) state.turnEndEvent = boundaryEvent;
       state.turnEndSeq = Math.max(state.turnEndSeq, seq);
@@ -3190,7 +3193,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     state.turnEndScheduled = true;
     scheduleImmediate(async () => {
       state.turnEndScheduled = false;
-      if (state.frozen || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
+      if (paused(state) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
       // `turn/end` is the host's persisted turn boundary.  Some CLI agents
       // expose `whenIdle()` but never resolve it after disposal, and DSH does
       // not emit a matching `agent/status=idle`.  Waiting here would hold the
@@ -3282,7 +3285,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   scheduleCaptureCatchup(agent, events, settings, options = {}) {
-    if (this.sessionState?.get(sessionKey(agent))?.frozen || !hybridSettings(this.liveConfig).localCut) return { finished: true, progressed: false, retryRequested: false };
+    if (paused(this.sessionState?.get(sessionKey(agent))) || !hybridSettings(this.liveConfig).localCut) return { finished: true, progressed: false, retryRequested: false };
     this.pendingCatchups ||= new Map();
     this.pendingCatchupJobs ||= new Set();
     this.pendingCuts ||= new Set();
@@ -3346,7 +3349,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     scheduleImmediate(() => {
       task.scheduled = false;
       try {
-        if (this.sessionState?.get(sessionKey(task.agent))?.frozen || task.finished || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
+        if (paused(this.sessionState?.get(sessionKey(task.agent))) || task.finished || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
           this.finishCaptureCatchup(task);
           return;
         }
@@ -3464,7 +3467,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       return;
     }
     const state = this.stateFor(task.agent);
-    if (state.frozen) {
+    if (paused(state)) {
       state.turnEndPending = false;
       if (!state.maintenanceOwner) state.pendingMaintenance = state.warming = false;
       return;
@@ -3504,7 +3507,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   scheduleMaintenanceRetry(agent) {
-    if (this.sessionState?.get(sessionKey(agent))?.frozen || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
+    if (paused(this.sessionState?.get(sessionKey(agent))) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
     const state = this.stateFor(agent);
     if (state.maintenanceOwner) {
       state.turnEndPending = true;
@@ -3516,7 +3519,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     state.retryScheduled = true;
     scheduleImmediate(() => {
       state.retryScheduled = false;
-      if (this.sessionState?.get(sessionKey(agent))?.frozen || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
+      if (paused(this.sessionState?.get(sessionKey(agent))) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
         state.pendingMaintenance = false;
         state.retryRequestedDuringJob = null;
         state.warming = false;
@@ -3580,7 +3583,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
     const settings = readSettings(this.liveConfig);
     const state = this.stateFor(agent);
-    if (state.frozen) return false;
+    if (paused(state)) return false;
     if (this.appendOnlyGuard(agent)) {
       setObservationReason(options.observation, "append-only");
       return false;
@@ -3671,7 +3674,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const runMaintenance = options.stoppingTurn !== undefined ? (job) => job() : agent.runMaintenance.bind(agent);
         await runMaintenance(async (agentSignal) => {
           enteredMaintenance = true;
-          if (state.frozen || !hybridSettings(this.liveConfig).localCut) return;
+          if (paused(state) || !hybridSettings(this.liveConfig).localCut) return;
           if (this.standDown?.()) {
             stoodDown = true;
             setObservationReason(observation, "stand-down");
@@ -4068,6 +4071,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       return reason === "append-only" && options.afterCommittedCut ? CUT_SKIPPED : false;
     };
     const blocked = () => {
+      if (state?.enabled === false) return "session-disabled";
       if (state?.frozen) return "frozen";
       if (!hybridSettings(this.liveConfig).localCut) return "local-cut-disabled";
       if (this.standDown?.()) return "stand-down";
@@ -5287,7 +5291,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   captureOne(session, event, access = {}) {
-    if (!hybridSettings(this.liveConfig).localCut || this.standDown?.()) return null;
+    if (this.sessionState?.get(session?.id)?.enabled === false || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return null;
     const id = event?.data?.message?.toolCallId;
     if (!id) return null;
     const key = session?.id || DEFAULT_KEY;
@@ -5442,7 +5446,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   captureNewBatch(session, events, settings = readSettings(this.liveConfig), limits = {}) {
-    if (!hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
+    if (this.sessionState?.get(session?.id)?.enabled === false || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
       return {
         seen: new Set(),
         progressed: false,
@@ -5569,7 +5573,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   captureNew(session, events, settings = readSettings(this.liveConfig)) {
-    if (!hybridSettings(this.liveConfig).localCut || this.standDown?.()) return new Set();
+    if (this.sessionState?.get(session?.id)?.enabled === false || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return new Set();
     if (!Array.isArray(events)) events = [];
     const key = session?.id || DEFAULT_KEY;
     const cursor = this.captureCursorStart(session, events, settings);
@@ -6105,7 +6109,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   captureSession(session) {
-    if (!hybridSettings(this.liveConfig).localCut || this.standDown?.()) return new Set();
+    if (this.sessionState?.get(session?.id)?.enabled === false || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return new Set();
     const key = session?.id || DEFAULT_KEY;
     const events = session?.snapshotEvents?.() || [];
     const fingerprint = this.captureRecoveryFingerprint(session, events);
@@ -6207,7 +6211,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           throw new Error("spine: shadow save in progress; prune deferred");
         }
         // Without local checkpoints the host owns pruning. Penro uses its own vault.
-        if (!hybridSettings(engine.liveConfig).localCut) return original(session);
+        if (engine.sessionState?.get(key)?.enabled === false || !hybridSettings(engine.liveConfig).localCut) return original(session);
         engine.captureSession(session);
         const visibleIds = engine.surfaceToolIds(session);
         const shadow = shadowDirectory();

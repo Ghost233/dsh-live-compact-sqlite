@@ -52,7 +52,7 @@ const ENGINE_ENV = Object.freeze({
 });
 export const HYBRID_DEFAULTS = Object.freeze({
   penroPreset: "latest", activeWorkHysteresis: 2,
-  firstStepPrefix: false,
+  firstStepPrefix: false, showStatusPill: true,
   localCut: true, ingressOffload: true, ingressMinTokens: 0, stageFold: true, foldConservatism: "auto",
 });
 
@@ -86,6 +86,7 @@ export function hybridSettings(config = {}, env = process.env) {
   return {
     penroPreset: ["paper-v1", "experimental"].includes(preset) ? preset : HYBRID_DEFAULTS.penroPreset,
     activeWorkHysteresis: hysteresis > 0 ? hysteresis : HYBRID_DEFAULTS.activeWorkHysteresis,
+    showStatusPill: bool(config.showStatusPill, undefined, HYBRID_DEFAULTS.showStatusPill),
     firstStepPrefix: bool(config.firstStepPrefix, env?.SPINE_FIRST_STEP_PREFIX, HYBRID_DEFAULTS.firstStepPrefix),
     localCut: bool(config.localCut, env?.SPINE_LOCAL_CUT, true),
     ingressOffload: bool(config.ingressOffload, env?.SPINE_INGRESS_OFFLOAD, true),
@@ -221,6 +222,7 @@ export function configSchema(z, stockSchema) {
     forceCurrentModel: z.boolean().default(false)
       .description("强制官方大压缩跟随当前会话所选模型，覆盖专用摘要模型。开启后历史内容可能发送至新供应商。")
       .volatile(),
+    showStatusPill: z.boolean().description("显示输入栏压缩状态。关闭后停止轮询，不影响压缩和命令。").volatile(),
     firstStepPrefix: z.boolean().description("首轮前缀优化（默认关闭）。新会话和独立子代理优先写入工作区指令和技能目录，会改变首轮消息的保存顺序。").volatile(),
     localCut: z.boolean().description("启用本地确定性小切。默认 true（三层融合）适合前端调试、高频命令和测试循环，默认从 20K token 起在本地修剪旧工具轮，无需模型摘要。跨多轮重构、排障或调研需要保留更多原文时，设为 false（原生 Penro Loop），停用轮中和轮末小切，保留动态归档和阶段折叠。").volatile(),
     ingressOffload: z.boolean().description("在工具结果进入上下文前归档大型文本。").volatile(),

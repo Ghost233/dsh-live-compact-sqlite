@@ -190,7 +190,7 @@ test("slash controls survive state eviction, preserve history and block all thre
   assert.ok((await ingress()).content);
   assert.equal((await run("preset vnext")).kind, "success");
   assert.equal(x.controller().policy.settings.preset, "latest");
-  assert.deepEqual(readControls(x.session.id), { frozen: false, preset: "latest" });
+  assert.deepEqual(readControls(x.session.id), { enabled: true, frozen: false, preset: "latest" });
 });
 
 test("preset inherit persists the absence of an override across eviction while keeping freeze", async t => {
@@ -203,7 +203,7 @@ test("preset inherit persists the absence of an override across eviction while k
   assert.equal((await run("freeze")).kind, "success");
   assert.equal((await run("preset inherit")).kind, "success");
   assert.equal(x.controller().policy.settings.preset, "paper-v1");
-  assert.deepEqual(readControls(x.session.id), { frozen: true, preset: undefined });
+  assert.deepEqual(readControls(x.session.id), { enabled: true, frozen: true, preset: undefined });
   x.engine.sessionState.delete(x.session.id);
   const restored = await run("status");
   assert.match(restored.text, /"frozen": true/);
@@ -218,7 +218,7 @@ test("per-session state resists sanitized ID collisions and failed writes", asyn
   changeControls(a, null, "freeze");
   changeControls(b, null, "preset", "paper-v1");
   assert.equal(readControls(a.key).frozen, true);
-  assert.deepEqual(readControls(b.key), { frozen: false, preset: "paper-v1" });
+  assert.deepEqual(readControls(b.key), { enabled: true, frozen: false, preset: "paper-v1" });
   const blocked = join(x.root, "blocked");
   fs.writeFileSync(blocked, "file");
   process.env.SPINE_SHADOW_DIR = blocked;

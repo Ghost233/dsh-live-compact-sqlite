@@ -2,7 +2,7 @@
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 import { hybridSettings } from "./settings.js";
 import { MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
-import { changeControls, controlStatus } from "./penro-controls.js";
+import { changeControls, controlStatus, paused } from "./penro-controls.js";
 import { registerLiveCompactDock } from "./penro-dock.js";
 import { offload } from "./penro-ingress.js";
 
@@ -146,7 +146,7 @@ function wrap(llm, engines, pairing) {
         if (!agent || !owns(engine, agent)) continue;
         try {
           const controller = sessionController(engine, agent, pairing);
-          if (state.frozen || engine.appendOnlyGuard(agent, options) || !hybridSettings(engine.liveConfig).stageFold) {
+          if (paused(state) || engine.appendOnlyGuard(agent, options) || !hybridSettings(engine.liveConfig).stageFold) {
             controller.invalidateGrant();
             controller.configure(agent, options);
             break;
@@ -238,7 +238,7 @@ export function installHybrid(engine, pairing) {
 }
 
 const commandHubs = new WeakMap(), webHubs = new WeakMap();
-const hint = "status | preset latest|paper-v1|experimental|inherit | freeze | unfreeze";
+const hint = "status | preset latest|paper-v1|experimental|inherit | freeze | unfreeze | disable | enable";
 
 // A service can be shared by multiple preset revisions. Never use the first
 // engine's config, or accept a web session ID as an archive directory.
@@ -262,7 +262,7 @@ function controlsFor(engines, pairing) {
       const [action, preset, extra] = (String(rawInput ?? "").trim() || "status").split(/\s+/);
       if (extra || (action === "preset"
         ? !["latest", "vnext", "experimental", "paper-v1", "inherit"].includes(preset)
-        : preset || !["status", "freeze", "unfreeze"].includes(action)))
+        : preset || !["status", "freeze", "unfreeze", "disable", "enable"].includes(action)))
         return { kind: "error", text: "Usage: /live-compact " + hint };
       try {
         const status = await run(agent?.session?.id, action === "status" ? null : { action, preset }, agent);
@@ -289,7 +289,7 @@ export function installControls(engine, pairing) {
     }
   }
   bind("commands", commandHubs, (commands, controls) => commands.register({
-    name: "live-compact", description: "Live Compact session status, preset and freeze controls",
+    name: "live-compact", description: "Live Compact session status, preset, freeze and enable controls",
     input: { hint }, handler: controls.handler,
   }));
   bind("webServer", webHubs, (webServer, controls) => registerLiveCompactDock({ webServer }, controls));

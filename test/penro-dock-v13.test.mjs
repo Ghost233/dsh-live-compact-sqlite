@@ -536,3 +536,57 @@ test("popover fits a narrow viewport, works without portals and closes on outsid
   client.unmount();
   assert.equal(client.listenerCount(), 0);
 });
+
+test("#161 a hidden setting prevents slot installation and polling, including live config changes", () => {
+  let visible = false, update, registered = 0, active = 0, requests = 0, timers = 0;
+  const scope = {
+    getSnapshot: () => ({ value: { showStatusPill: visible } }),
+    subscribe(fn) { update = fn; return () => { update = null; }; },
+  };
+  const ctx = { slots: {
+    inject(name, install) { assert.equal(name, "conversation.composer.dock"); return install(); },
+    register() { registered++; active++; return () => { active--; }; },
+  } };
+  const context = vm.createContext({ fetch() { requests++; }, setInterval() { timers++; } });
+  vm.runInContext(clientSource, context);
+  const stop = context.registerLiveCompactPill(ctx, () => ({}), scope);
+  assert.deepEqual([registered, active, requests, timers], [0, 0, 0, 0]);
+  visible = true;
+  update(); update();
+  assert.equal(active, 1);
+  visible = false;
+  update();
+  assert.deepEqual([registered, active, requests, timers], [1, 0, 0, 0]);
+  stop();
+  assert.equal(update, null);
+});
+
+test("#161 a host visibility veto unmounts the UI and stops every refresh trigger", async () => {
+  const client = clientHarness();
+  client.render(liveProps());
+  client.respond(0, snapshot("session-a", { showStatusPill: false }));
+  await client.flush();
+  assert.equal(client.tree(), null);
+  assert.equal(client.timers.size, 0);
+  client.tick();
+  client.emit("document", "visibilitychange");
+  client.render(liveProps("session-a", false));
+  assert.equal(client.requests.length, 1);
+  client.unmount();
+});
+
+test("#161 per-session enable and disable in the panel leave freeze independent", async () => {
+  const client = await readyClient();
+  await openPanel(client);
+  button(client.tree(), "Disable for session").props.onClick();
+  assert.deepEqual(JSON.parse(client.requests[1].options.body), { sessionId: "session-a", action: "disable" });
+  client.respond(1, snapshot("session-a", { enabled: false }));
+  await client.flush();
+  assert.ok(button(client.tree(), "Freeze"));
+  button(client.tree(), "Enable for session").props.onClick();
+  assert.equal(JSON.parse(client.requests[2].options.body).action, "enable");
+  client.respond(2, snapshot("session-a", { enabled: true }));
+  await client.flush();
+  assert.ok(button(client.tree(), "Disable for session"));
+  client.unmount();
+});

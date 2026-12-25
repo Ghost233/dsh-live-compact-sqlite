@@ -3,6 +3,7 @@
 import { createHash } from "node:crypto";
 import { resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
+import { paused } from "./penro-controls.js";
 import { archive } from "./penro-vault.js";
 import { validArchiveId } from "./penro-ids.js";
 import { shadowDirectory } from "./shadow.js";
@@ -107,7 +108,7 @@ function pressureCandidate(exec, result, text, dispatches) {
 }
 
 export function offload(engine, exec, result, controller, settings) {
-  if (controller.state?.frozen) return;
+  if (paused(controller.state)) return;
   const { name, callId, agent } = exec;
   const dispatches = name === "run_code" ? ptcDispatches(agent?.session, callId) : [];
   const read = reads.has(name) || (dispatches.length > 0 && dispatches.every((event) => ptcReads.has(event.data.name)));

@@ -28,14 +28,14 @@ export function readControls(key, logger) {
     const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
     try {
       if (!shadowFileIdentity(file, fd)) throw Error("Invalid control file");
-      const { frozen, preset } = JSON.parse(fs.readFileSync(fd, "utf8"));
-      if (typeof frozen !== "boolean") throw Error("Invalid control data");
-      return { frozen, preset: preset === undefined ? undefined : resolvePreset(preset) };
+      const { frozen, preset, enabled = true } = JSON.parse(fs.readFileSync(fd, "utf8"));
+      if (typeof frozen !== "boolean" || typeof enabled !== "boolean") throw Error("Invalid control data");
+      return { frozen, enabled, preset: preset === undefined ? undefined : resolvePreset(preset) };
     } finally { fs.closeSync(fd); }
   } catch (error) {
-    if (error.code === "ENOENT") return { frozen: false };
+    if (error.code === "ENOENT") return { frozen: false, enabled: true };
     logger?.warn?.("Live Compact session controls unreadable. Frozen until explicitly resumed.");
-    return { frozen: true };
+    return { frozen: true, enabled: true };
   }
 }
 
@@ -60,18 +60,41 @@ function saveControls(key, value) {
   }
 }
 
+export const paused = state => state?.enabled === false || !!state?.frozen;
+
+// A command may be routed through a different engine from the maintenance
+// writer. Share control changes only within this Session, without pinning it.
+const bindings = new WeakMap();
+export function bindControls(state, session) {
+  if (!session || typeof session !== "object") return;
+  let refs = bindings.get(session);
+  if (!refs) bindings.set(session, refs = new Set());
+  for (const ref of refs) if (!ref.deref()) refs.delete(ref);
+  refs.add(new WeakRef(state));
+}
+
 export function changeControls(state, agent, action, value) {
-  const next = { frozen: !!state.frozen, preset: state.preset };
+  const next = { frozen: !!state.frozen, enabled: state.enabled !== false, preset: state.preset };
   if (action === "preset" && value) {
     next.preset = value === "inherit" ? undefined : resolvePreset(value);
     if (next.preset === state.preset) return;
   } else if (action === "freeze" || action === "unfreeze") next.frozen = action === "freeze";
+  else if (action === "enable" || action === "disable") next.enabled = action === "enable";
   else throw Error("Unsupported Live Compact action");
   saveControls(state.key, next);
+  const targets = new Set([state]);
+  for (const ref of bindings.get(agent?.session) ?? []) {
+    const peer = ref.deref();
+    if (peer?.statsPrefix?.session.deref() === agent.session) targets.add(peer);
+  }
+  for (const target of targets) applyControls(target, agent, next, action);
+}
+
+function applyControls(state, agent, next, action) {
   Object.assign(state, next);
   state.penro?.invalidateGrant();
   state.penro?.cancelCorrection();
-  if (next.frozen) {
+  if (paused(next)) {
     state.turnEndPending = false;
     state.penro?.readSteps.clear();
     state.penro?.lastRead.clear();
@@ -95,10 +118,11 @@ export async function controlStatus(engine, agent, controller, { dock = false } 
   const defaultPreset = hybridSettings(engine.liveConfig).penroPreset;
   return {
     sessionId: state.key, preset: state.preset ?? defaultPreset,
-    frozen: !!state.frozen, activeTokens, peakTokens: state.peakTokens,
+    frozen: !!state.frozen, enabled: state.enabled !== false, activeTokens, peakTokens: state.peakTokens,
     savedTokens: savedByLayer.offloads + savedByLayer.cuts + savedByLayer.folds,
     cacheHitRate: state.promptTokens ? state.cacheReads / state.promptTokens : null,
     ...(dock ? {
+      showStatusPill: hybridSettings(engine.liveConfig).showStatusPill,
       sessionTotals, savedByLayer, defaultPreset, presetOverride: state.preset != null,
       cacheReadTokens: state.promptTokens ? state.cacheReads : null,
       measuredPromptTokens: state.promptTokens || null,

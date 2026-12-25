@@ -231,11 +231,11 @@ function harness({ writable = true, accept = true, defaults: defaultOverrides = 
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 26);
+  assert.equal(ui.fields().length, 27);
   const floor = ui.fields().find(field => field.id === "live-compact-turnEndMinGain");
   assert.equal(floor.numeric, true);
   assert.equal(floor.text, "");
-  for (const name of ["firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "maxOverflowRetries"]) {
+  for (const name of ["showStatusPill", "firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "maxOverflowRetries"]) {
     assert.ok(ui.fields().some(field => field.id === "live-compact-" + name), name);
   }
   assert.equal(ui.fields().find(field => field.id === "live-compact-firstStepPrefix").label, "首轮前缀优化");
@@ -607,7 +607,7 @@ test("native select edits update all mode previews before saving and discard res
 });
 
 test("each boolean has three native choices and can force its inherited value explicitly", async () => {
-  for (const [name, inherited] of Object.entries({ localCut: true, firstStepPrefix: false, ingressOffload: true, stageFold: true, forceCurrentModel: false })) {
+  for (const [name, inherited] of Object.entries({ showStatusPill: true, localCut: true, firstStepPrefix: false, ingressOffload: true, stageFold: true, forceCurrentModel: false })) {
     const ui = harness({ base: { [name]: inherited } });
     assert.deepEqual(Array.from(selectOf(ui, name).children, option => option.props.value), ["", "true", "false"], name);
     assert.equal(selectOf(ui, name).props.value, "", name);
@@ -839,8 +839,8 @@ test("bundle and component pages have one edit session and display the saved pre
   assert.equal(row.options.key, "dsh-live-compact#compaction-spine");
   assert.equal(row.component, ui.entries.get(ui.entry.name).component);
   assert.equal(row.options.inject().hooks.liveCompact, ui.face.hooks.liveCompact);
-  assert.equal(ui.fields().length, 26);
-  assert.equal(new Set(ui.fields().map(f => f.id)).size, 26);
+  assert.equal(ui.fields().length, 27);
+  assert.equal(new Set(ui.fields().map(f => f.id)).size, 27);
   assert.deepEqual(ui.writes, []);
   assert.equal(changeText(ui), "");
   const select = () => ui.nodes("select").find(n => n.props.id === "live-compact-firstStepPrefix");
@@ -867,7 +867,7 @@ test("bundle and component pages have one edit session and display the saved pre
 test("a legacy component entry survives a missing bundle slot, and both depend on the form", () => {
   const old = harness({ bundleSlot: false });
   assert.deepEqual([...old.entries.keys()], ["plugins.row.config"]);
-  assert.equal(old.fields().length, 26);
+  assert.equal(old.fields().length, 27);
   old.dispose();
   const absent = harness({ served: false });
   assert.equal(absent.entries.size, 0);
@@ -904,8 +904,8 @@ test("first-step control is visible without expansion and collapsed groups flag 
 test("settings preview distinguishes a pending draft, a failed save and the saved value", async () => {
   const ui = harness({ selectedSlot: "plugins.bundle.config", accept: false });
   const banner = () => textContent(ui.render().children[0]).replace(/\s+/g, " ");
-  assert.deepEqual(ui.fields().slice(0, 8).map(f => f.id.replace("live-compact-", "")),
-    ["engineMode", "takeoverPresets", "localCut", "minTokens", "keepRounds", "pointerTokens", "appendOnlyReasoningGuard", "firstStepPrefix"]);
+  assert.deepEqual(ui.fields().slice(0, 9).map(f => f.id.replace("live-compact-", "")),
+    ["engineMode", "takeoverPresets", "showStatusPill", "localCut", "minTokens", "keepRounds", "pointerTokens", "appendOnlyReasoningGuard", "firstStepPrefix"]);
   assert.doesNotMatch(banner(), /首轮前缀/);
   assert.match(banner(), /入站归档 · 开启/);
   assert.doesNotMatch(banner(), /有未保存的改动/);
