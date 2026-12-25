@@ -1,6 +1,6 @@
 import { createRequire } from "node:module";
 import { contextProperty, entryOf, loadBase, rootContext, STOCK_ENGINE as STOCK } from "./adapter.js";
-import { configSnapshot, engineConfig, normalizeRetryConfig, stockRetryKeys } from "./settings.js";
+import { bindShadowCapacity, configSnapshot, engineConfig, normalizeRetryConfig, stockRetryKeys } from "./settings.js";
 
 const OURS = "dsh-live-compact";
 const PRESET_IDS = new Set(["standard", "ptc", "minimal", "cordis", "preset-standard", "preset-ptc", "preset-minimal", "preset-cordis"]);
@@ -338,11 +338,13 @@ export function installPresetGate(ctx, config = {}, { legacy = false, deferCommi
     if (legacy === previous.legacy && (depth > previous.depth || (depth === previous.depth && previous.active))) return;
   }
   const gate = { depth, legacy, active: false };
+  let releaseCapacity;
   let pending;
   let disposed = false;
   ctx.effect(() => () => {
     disposed = true;
     gate.active = false;
+    releaseCapacity?.();
     clearImmediate(pending);
   });
   const enabled = () => {
@@ -460,6 +462,7 @@ export function installPresetGate(ctx, config = {}, { legacy = false, deferCommi
   const commit = () => {
     if (disposed || gate.active || installedGates.get(root) !== previous) return;
     installedGates.set(root, gate);
+    releaseCapacity = bindShadowCapacity(config);
     gate.active = true;
     schedule();
     if (previous) {

@@ -1,3 +1,7 @@
+> **10.3.4 · 共享归档容量设置**
+>
+> 在插件设置中查看实际生效值，输入正整数 MiB 并保存即可覆盖环境变量。留空保存恢复继承，默认 256 MiB。
+
 > **10.3.3 · 仅按请求在下次 Host 启动时接管归档**
 
 仅当已为指定数据库登记下一次启动请求时，插件才在新 Host 中启动独立迁移线程。发起请求的进程不会在线迁移。旧进程必须退出，其他写入者必须停用。迁移时当前插件暂停压缩和决策追加，数据库备份、分批导入、内容核对和清理在工作线程中完成。不能同时运行手动迁移或回退工具。
@@ -40,7 +44,7 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 > **我们的优化（只换存储，不改压缩策略）**
 >
 > - **工具原文、元数据、原文保护记录（pins）和补录游标改存 SQLite**：每个归档根目录只用一个数据库（`spine.sqlite`），复用数据库连接和索引查询，不再为每条工具结果写 `raw-*.txt` / `.meta.json`，也不再产生 `.spine-raw-pin-*.json` 增量日志文件。插件卸载或热重载（HMR）时会主动关闭数据库连接，避免热升级过程中空闲连接句柄累积。
-> - **保持上游原有机制**：压缩算法、localCut / ingressOffload / stageFold、Penro 策略、容量上限与清理保护规则、提示词、设置项、Worker 协调和补录调度全部沿用上游。我们不新增 Worker、不新增设置页面、不新增日常管理命令、不做新旧双写。
+> - **保持上游压缩和回收策略**：保留容量轮转和清理保护规则。现有插件设置页新增共享归档容量覆盖项。
 > - **首次升级自动迁移**：检测到旧版原文文件时，通过上游统一的停机机制（`standDown`）自动暂停压缩（不影响 Host 其他功能），打包备份到 `<归档根>/backups/pre-sqlite-*/` 并校验可恢复后分批导入 SQLite；核验通过才清理已迁移的旧文件（备份始终保留），随后恢复压缩并由上游补录机制补齐暂停期间的记录。中断后下次启动自动续传；失败保留原数据并提示一次，绝不降级混写两套格式。
 > - **可离线退回官方版**：提供独立导出脚本，停写后可把 SQLite 中的全部记录（含最新数据）导出为上游兼容的文件格式，随时切回上游原版。
 > - **列表显示名区分**：在「插件」列表中的主标题显示为 **`dsh-live-compact-sqlite`**（通过官方 `locale` 元数据指定显示标题；内部包名 `name` 仍为上游 `dsh-live-compact`，`gate.js` 与上游测试零改动，方便跟随上游合并）。
@@ -48,11 +52,11 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 >
 > **个人版安装与版本**
 >
-> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.3.3`** 基于上游 `1.3.0`，支持离线接管归档与决策日志，使用事务计量容量，保留原有压缩策略），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
+> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.3.4`** 基于上游 `1.3.0`，支持离线接管归档与决策日志，使用事务计量容量，保留原有压缩策略），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
 >
-> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.3.3/dsh-live-compact-10.3.3.tgz
+> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.3.4/dsh-live-compact-10.3.4.tgz
 > - **Station 桌面端**：下载 `.tgz` 在插件设置中离线安装，或在插件管理中将 `dsh-live-compact` 依赖指定为上述 URL。
-> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.3.3/dsh-live-compact-10.3.3.tgz`
+> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.3.4/dsh-live-compact-10.3.4.tgz`
 >
 > 安装后无需任何配置，默认使用 SQLite。
 >
@@ -657,7 +661,11 @@ dsh-live-compact stats --review --json
 
 POSIX 备份目录所在的文件系统须实际强制 0700/0600 权限。插件会读回目录及文件的权限，并在写正文前拒绝权限不符的备份。
 
-改上限：
+在 Live Compact 插件设置的「共享归档容量」中查看当前生效值、内置默认值、有效环境变量和已保存设置。自定义容量使用正整数 MiB（例如 2048 表示 2 GiB），保存后供同一 Host 的所有会话后续容量检查使用。已派发的保存任务沿用提交时的阈值。调低可能在后续写入时回收旧归档。
+
+优先级为 `shadowMaxMiB` → `SPINE_SHADOW_MAX_BYTES` → `SPINE_SHADOW_MAX_MB` → 默认 256 MiB。清空自定义值并保存即可恢复继承。此阈值用于历史正文轮转，不预分配内存。
+
+也可以在没有页面覆盖时通过环境变量调整上限：
 
 ```sh
 export SPINE_SHADOW_MAX_BYTES=67108864

@@ -1,5 +1,28 @@
 /** 设置系统 */
 
+const MiB = 1024 * 1024;
+// All presets share one shadow root. Only the active root gate owns this setting.
+let capacityConfig;
+export function bindShadowCapacity(config) {
+  const binding = { config };
+  capacityConfig = binding;
+  return () => { if (capacityConfig === binding) capacityConfig = undefined; };
+}
+
+export function shadowCapacity(env = process.env) {
+  const defaultBytes = 256 * MiB;
+  const configured = plain(capacityConfig?.config?.shadowMaxMiB);
+  const overrideMiB = Number.isSafeInteger(configured) && configured > 0 &&
+    Number.isSafeInteger(configured * MiB) ? configured : null;
+  const valid = n => Number.isSafeInteger(n) && n > 0 ? n : null;
+  const bytes = valid(Math.floor(Number(env.SPINE_SHADOW_MAX_BYTES)));
+  const mb = valid(Math.floor(Number(env.SPINE_SHADOW_MAX_MB) * MiB));
+  const environmentBytes = bytes ?? mb;
+  const environmentKey = bytes ? "SPINE_SHADOW_MAX_BYTES" : mb ? "SPINE_SHADOW_MAX_MB" : null;
+  const effectiveBytes = overrideMiB ? overrideMiB * MiB : environmentBytes ?? defaultBytes;
+  return { defaultBytes, environmentBytes, environmentKey, overrideMiB, effectiveBytes };
+}
+
 /** 用户可调项。默认值与 1.1.1 的行为完全一致：不配置就一切照旧。 */
 export const DEFAULTS = Object.freeze({
   minTokens: 20000, // 轮后小切的起点
@@ -93,7 +116,7 @@ export function hybridSettings(config = {}, env = process.env) {
   };
 }
 
-const PLUGIN_KEYS = new Set([...Object.keys(HYBRID_DEFAULTS), "takeoverPresets", "forceCurrentModel", "engineMode", "appendOnlyReasoningGuard", ...Object.keys(DEFAULTS)]);
+const PLUGIN_KEYS = new Set([...Object.keys(HYBRID_DEFAULTS), "shadowMaxMiB", "takeoverPresets", "forceCurrentModel", "engineMode", "appendOnlyReasoningGuard", ...Object.keys(DEFAULTS)]);
 
 const RETRY_KEYS = ["compactionRetries", "maxOverflowRetries"];
 
@@ -213,6 +236,8 @@ export function configSchema(z, stockSchema) {
       .description("活跃工作首次折叠的触发倍率。默认 2，paper-v1 固定为 2。").volatile(),
     foldConservatism: z.union([z.const("auto"), z.const("light"), z.const("standard"), z.number().min(Number.MIN_VALUE)])
       .description("折叠策略 auto、light、standard 或正数倍率。").volatile(),
+    shadowMaxMiB: count(1).max(Math.floor(Number.MAX_SAFE_INTEGER / MiB))
+      .description("共享归档容量阈值（MiB），留空继承环境变量或默认 256 MiB。").volatile(),
     minTokens: count(1)
       .description("轮后小切的起点，上下文到这个 token 数才切一刀。")
       .volatile(),

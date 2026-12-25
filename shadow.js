@@ -9,6 +9,7 @@
  */
 import { archiveReady, archiveStat, archivePut, archiveDelete, archiveDeleteMany, archiveList, archiveEntries, archiveUsage, archiveName, decisionAppend } from "./sqlite-archive.js";
 import { execFileSync } from "node:child_process";
+import { shadowCapacity } from "./settings.js";
 import { isSqliteManagedDir, isSqliteUnavailableDir, isSqliteRawPath, sqliteDeleteRaw, withSqliteSessionDeletes, RAW_NAME_RE, sqliteUsageVersion, sqliteListRaws, sqliteRawBytes, sqliteRotationRaws, sqliteReadPins, sqliteReadPinSeq, sqliteRecordPin } from "./sqlite-store.js";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
@@ -4119,11 +4120,7 @@ export function writeShadowOwner(dir, access = {}, root, { exclusive = false, no
 }
 
 export function shadowMaxBytes(env = process.env) {
-  const bytes = Number(env.SPINE_SHADOW_MAX_BYTES);
-  if (Number.isFinite(bytes) && bytes > 0) return Math.floor(bytes);
-  const mb = Number(env.SPINE_SHADOW_MAX_MB);
-  if (Number.isFinite(mb) && mb > 0) return Math.floor(mb * 1024 * 1024);
-  return 256 * 1024 * 1024;
+  return shadowCapacity(env).effectiveBytes;
 }
 
 function readSessionKey(file) {

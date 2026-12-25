@@ -120,7 +120,7 @@ test("authenticated dock and slash command share one live session and clean up r
     return () => routes.delete(def.path);
   } });
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(routes.size, 2);
+  assert.deepEqual([...routes.keys()].sort(), ["action", "capacity", "status"].map(name => "/api/live-compact/" + name));
   async function request(action, preset, sessionId = x.session.id, principal = { kind: "owner" }) {
     const path = "/api/live-compact/" + (action ? "action" : "status");
     const req = { method: action ? "POST" : "GET", url: path + "?sessionId=" + sessionId,

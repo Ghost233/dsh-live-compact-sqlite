@@ -156,6 +156,25 @@ test("keepRounds schema rejects zero/fractions and legacy invalid values default
   assert.equal(readSettings(Entry.Config({ keepRounds: 1 }), {}).keepRounds, 1);
 });
 
+test("root archive capacity follows live overrides across preset engines and resets", async t => {
+  const { shadowMaxBytes } = await import("../shadow.js");
+  const { shadowCapacity } = await import("../settings.js");
+  const h = host(t);
+  const env = { SPINE_SHADOW_MAX_BYTES: "12345678", SPINE_SHADOW_MAX_MB: "512" };
+  const { config, engine } = h.engine({ shadowMaxMiB: 2048 });
+  assert.ok(engine instanceof Spine);
+  assert.equal(shadowMaxBytes(env), 2147483648);
+  assert.equal(shadowCapacity(env).environmentBytes, 12345678);
+  h.engine({ shadowMaxMiB: 42 });
+  updateVolatile(config.shadowMaxMiB, Entry.Config({ shadowMaxMiB: 1024 }).shadowMaxMiB);
+  assert.equal(shadowMaxBytes(env), 1073741824);
+  updateVolatile(config.shadowMaxMiB, Entry.Config({}).shadowMaxMiB);
+  assert.equal(shadowMaxBytes(env), 12345678);
+  assert.equal(shadowMaxBytes({ SPINE_SHADOW_MAX_MB: "512" }), 536870912);
+  assert.equal(shadowMaxBytes({}), 268435456);
+  for (const value of [0, -1, 1.2, 8589934592]) assert.throws(() => Entry.Config({ shadowMaxMiB: value }));
+});
+
 test("ordinary shell passes full config: 25000 prevents a real cut at 24000", async (t) => {
   const h = host(t);
   const { engine } = h.engine({ minTokens: 25000, chunkMin: 1500, bigGate: 600000, cooldownMs: 100 });

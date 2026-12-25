@@ -235,7 +235,7 @@ window.__ModuleLoader__.load({
       { id: "limits", keys: ["chunkMin", "chunkMax", "turnEndMinGain", "keepRoundTokens", "bigGate", "cooldownMs"] },
       { id: "summary", keys: ["thresholdRatio", "headroomTokens", "retainTokens", "compactionRetries", "maxOverflowRetries", "forceCurrentModel"] },
     ];
-    const KEYS = ["engineMode", "localCut", ...CUT_THRESHOLDS, "appendOnlyReasoningGuard", "firstStepPrefix",
+    const KEYS = ["engineMode", "localCut", ...CUT_THRESHOLDS, "appendOnlyReasoningGuard", "firstStepPrefix", "shadowMaxMiB",
       ...GROUPS.flatMap((group) => group.keys)];
     const BOOLEAN_DEFAULTS = {
       localCut: true, firstStepPrefix: false, ingressOffload: true, stageFold: true, forceCurrentModel: false,
@@ -252,7 +252,7 @@ window.__ModuleLoader__.load({
       appendOnlyReasoningGuard: { auto: "guardAuto", on: "guardOn", off: "guardOff" },
     };
     const NUMBER_MIN = {
-      minTokens: 1, pointerTokens: 0, keepRounds: 1, ingressMinTokens: 0, chunkMin: 0, chunkMax: 1,
+      shadowMaxMiB: 1, minTokens: 1, pointerTokens: 0, keepRounds: 1, ingressMinTokens: 0, chunkMin: 0, chunkMax: 1,
       turnEndMinGain: 0, keepRoundTokens: 0, bigGate: 1, cooldownMs: 0, headroomTokens: 0,
       retainTokens: 0, compactionRetries: 0, maxOverflowRetries: 0,
     };
@@ -302,6 +302,7 @@ window.__ModuleLoader__.load({
           const parsed = field.parse(text);
           if (!parsed || parsed.kind === "clear") return parsed;
           const value = parsed.value;
+          if (name === "shadowMaxMiB" && !Number.isSafeInteger(value * 1048576)) return undefined;
           if (name === "activeWorkHysteresis") return Number.isFinite(value) && value > 0 ? parsed : undefined;
           if (name === "thresholdRatio") return typeof value === "number" && value > 0 && value < 1 ? parsed : undefined;
           return Number.isSafeInteger(value) && value >= NUMBER_MIN[name] ? parsed : undefined;
@@ -322,6 +323,7 @@ window.__ModuleLoader__.load({
       appendOnlyReasoningGuard: [["Append-only 推理保护", "自动模式适用于 GPT-6.2+、Responses 或带签名的 thinking。"], ["Append-only reasoning guard", "Auto applies to GPT-6.2+, Responses, or signed thinking."]],
       minTokens: [["起切 token 数", "默认 20000，至少为 1。"], ["Minimum tokens before cutting", "Default 20000; at least 1."]],
       pointerTokens: [["大结果只留指针", "默认 0，跟随单刀上限。"], ["Pointer-only result threshold", "Default 0 follows the maximum cut size."]],
+      shadowMaxMiB: [["自定义容量（MiB）", "所有会话共用。填正整数，如 2048 表示 2 GiB。保存后优先于环境变量，留空保存恢复继承。调低后可能回收旧归档。"], ["Custom capacity (MiB)", "Shared by all sessions. Enter a positive integer, e.g. 2048 for 2 GiB. Save to override the environment or clear and save to inherit. Lowering may evict old archives."]],
       keepRounds: [["保留原文轮数", "至少 1 轮，默认 3。"], ["Rounds kept verbatim", "At least 1 round; default 3."]],
       chunkMin: [["一刀最小 token", "默认 1000。"], ["Minimum tokens per cut", "Default 1000."]],
       chunkMax: [["一刀最大 token", "至少为 1，默认 32000。"], ["Maximum tokens per cut", "At least 1; default 32000."]],
@@ -343,6 +345,7 @@ window.__ModuleLoader__.load({
       ])));
     }
     const zh = dictionary("zh", {
+      capTitle: "共享归档容量", capCurrent: "当前生效", capDefault: "内置默认", capEnv: "环境变量", capOverride: "已保存设置", notSet: "未设置", capRefresh: "刷新", capLoading: "正在读取…", capFailed: "无法读取生效值，请刷新重试。",
       latest: "latest", "paper-v1": "paper-v1", experimental: "experimental",
       loaded: "🟢 Live Compact v1.3.0 已加载",
       currentMode: "当前模式预览", modeHybrid: "三层融合模式（入站归档 + 本地小切 + 阶段折叠）", modePenro: "Pure Penro 模式（入站归档 + 阶段折叠）", modeIngress: "仅入站归档模式", modeCustom: "自定义模式",
@@ -366,6 +369,7 @@ window.__ModuleLoader__.load({
       engineAuto: "自动选择", engineCloud: "云端缓存计费", engineLocal: "纯本地", guardAuto: "自动（GPT-6.2+ / Responses / 带签名的 thinking）", guardOn: "强制开启", guardOff: "关闭",
     });
     const en = dictionary("en", {
+      capTitle: "Shared archive capacity", capCurrent: "Effective", capDefault: "Built-in default", capEnv: "Environment", capOverride: "Saved override", notSet: "Not set", capRefresh: "Refresh", capLoading: "Loading…", capFailed: "Unable to read capacity. Try refreshing.",
       latest: "latest", "paper-v1": "paper-v1", experimental: "experimental",
       loaded: "🟢 Live Compact v1.3.0 loaded",
       currentMode: "Current mode preview", modeHybrid: "3-layer fusion mode (ingress archival + local cuts + stage folding)", modePenro: "Pure Penro Loop mode (ingress archival + stage folding)", modeIngress: "Ingress-only mode", modeCustom: "Custom mode",
@@ -502,6 +506,36 @@ window.__ModuleLoader__.load({
       return t("savedValue") + " · " + format(saved) + " → " + t("pendingValue") + " · " + format(draft);
     }
 
+    function CapacityStatus({ t, revision }) {
+      const [data, setData] = React.useState(null);
+      const [retry, refresh] = React.useState(0);
+      React.useEffect(() => {
+        const request = new AbortController();
+        setData(null);
+        fetch("/api/live-compact/capacity", { credentials: "same-origin", cache: "no-store", signal: request.signal })
+          .then(response => response.ok ? response.json() : false)
+          .then(value => { if (!request.signal.aborted) setData(value || false); })
+          .catch(() => { if (!request.signal.aborted) setData(false); });
+        return () => request.abort();
+      }, [revision, retry]);
+      const size = bytes => bytes == null ? t("notSet") : bytes % 1048576 === 0
+        ? `${bytes / 1048576} MiB` : `${bytes} B`;
+      const source = data?.overrideMiB ? "capOverride" : data?.environmentKey ? "capEnv" : "capDefault";
+      return h("div", { className: "lc-settings" },
+        h("div", { className: "lc-box" },
+          h("div", { className: "lc-line lc-split" }, h("strong", null, t("capTitle")),
+            h("button", { type: "button", className: "lc-link", onClick: () => refresh(n => n + 1) }, t("capRefresh"))),
+          h("div", { role: "status" }, data ? [
+            h("div", { key: "current", className: "lc-line" }, t("capCurrent"),
+              h("strong", null, size(data.effectiveBytes)), " · ", t(source)),
+            h("div", { key: "values", className: "lc-pills" },
+              h("span", null, t("capDefault"), " · ", size(data.defaultBytes)),
+              h("span", null, t("capEnv"), " · ", size(data.environmentBytes)),
+              h("span", null, t("capOverride"), " · ", data.overrideMiB ? `${data.overrideMiB} MiB` : t("notSet"))),
+            data.environmentKey && h("code", { key: "env", style: { overflowWrap: "anywhere" } }, data.environmentKey),
+          ] : t(data === null ? "capLoading" : "capFailed"))));
+    }
+
     function SettingsPage(props) {
       const { t } = props;
       const state = props.useLiveCompact((snapshot) => snapshot);
@@ -578,6 +612,8 @@ window.__ModuleLoader__.load({
         h("div", { className: "lc-fields lc-thresholds" }, CUT_THRESHOLDS.map(renderField))),
       renderField("appendOnlyReasoningGuard"),
       renderField("firstStepPrefix"),
+      h(CapacityStatus, { t, revision: state.capacityRevision }),
+      renderField("shadowMaxMiB"),
       h("h4", { style: { margin: "12px 0 0" } }, t("advanced")), ...advanced);
     }
 
@@ -600,6 +636,7 @@ window.__ModuleLoader__.load({
           const mode = local && ingress && fold ? "modeHybrid" : !local && ingress && fold ? "modePenro" : !local && ingress && !fold ? "modeIngress" : "modeCustom";
           const savedSelections = Object.fromEntries(Object.keys(SELECT_DEFAULTS).map(name => [name, snapshot.user?.[name]]));
           return { ...model.shell(), ...fields, takeoverPresets: model.field("takeoverPresets"), inherited, savedSelections,
+            capacityRevision: snapshot.revision,
             preview: { mode, local, ingress, fold, engineMode: effective("engineMode"), appendOnlyReasoningGuard: effective("appendOnlyReasoningGuard") } };
         });
         ctx.effect(() => () => model.dispose(), "live-compact: form subscription");

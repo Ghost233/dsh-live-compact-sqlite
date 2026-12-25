@@ -35,6 +35,18 @@ function routesFor(controls = { getStatus: (id) => snapshot(id), action: ({ sess
   return { routes, host, stop, call };
 }
 
+test("capacity is read-only and owner-only without a session", async () => {
+  const { call, stop } = routesFor();
+  assert.equal((await call("capacity", "GET", undefined, { peer: null })).code, 401);
+  assert.equal((await call("capacity", "GET", undefined, { peer: { principal: { kind: "guest" } } })).code, 403);
+  assert.equal((await call("capacity", "POST")).code, 405);
+  const result = await call("capacity", "GET", undefined, { url: API + "capacity" });
+  assert.equal(result.code, 200);
+  assert.equal(result.data.defaultBytes, 268435456);
+  assert.equal(result.headers["Cache-Control"], "no-store");
+  stop();
+});
+
 test("dock routes are optional on old/headless hosts and their disposer is idempotent", () => {
   for (const host of [undefined, {}, { webServer: {} }, Object.defineProperty({}, "webServer", { get() { throw Error("unavailable"); } })]) {
     const stop = registerLiveCompactDock(host, {});
@@ -42,7 +54,7 @@ test("dock routes are optional on old/headless hosts and their disposer is idemp
     stop(); stop();
   }
   const { routes, stop } = routesFor();
-  assert.deepEqual([...routes.keys()], [API + "status", API + "action"]);
+  assert.deepEqual([...routes.keys()], [API + "capacity", API + "status", API + "action"]);
   stop(); stop();
   assert.equal(routes.size, 0);
 });

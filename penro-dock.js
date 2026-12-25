@@ -1,6 +1,8 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 
+import { shadowCapacity } from "./settings.js";
+
 const PRESETS = new Set(["latest", "paper-v1", "experimental"]);
 const BODY_LIMIT = 8192;
 
@@ -49,6 +51,11 @@ export function registerLiveCompactDock(host, controls) {
     if (typeof stop === "function") disposers.push(stop);
   };
   try {
+    register("/api/live-compact/capacity", (req, res, peer) => {
+      if (!authorize(res, peer)) return;
+      if (req.method !== "GET") return sendJson(res, 405, { error: "Method not allowed" }, "GET");
+      sendJson(res, 200, shadowCapacity());
+    });
     register("/api/live-compact/status", (req, res, peer) => {
       if (!authorize(res, peer)) return;
       if (req.method !== "GET") return sendJson(res, 405, { error: "Method not allowed" }, "GET");

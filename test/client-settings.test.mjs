@@ -126,7 +126,7 @@ if (upstream) {
   settingsNumberField = context.numberField;
 }
 
-function harness({ writable = true, accept = true, defaults: defaultOverrides = {}, base = {}, user = {},
+function harness({ capacity, writable = true, accept = true, defaults: defaultOverrides = {}, base = {}, user = {},
   bundleSlot = true, served = true, selectedSlot = "plugins.row.config" } = {}) {
   // Hybrid fields have no schema default: a fresh Host snapshot leaves them undefined.
   const defaults = { takeoverPresets: true, forceCurrentModel: false, minTokens: 20000, pointerTokens: 40000, keepRounds: 3,
@@ -180,7 +180,7 @@ function harness({ writable = true, accept = true, defaults: defaultOverrides = 
       },
     },
   };
-  const React = { createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }) };
+  const React = { useState: initial => [initial === null ? capacity : initial, () => {}], useEffect() {}, createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }) };
   const window = { __ModuleLoader__: { load: ({ factory }) => {
     bundle = factory((name) => {
       if (name === "react") return React;
@@ -228,10 +228,44 @@ function harness({ writable = true, accept = true, defaults: defaultOverrides = 
     dispose: () => { for (const dispose of effects.reverse()) dispose(); }, listeners };
 }
 
+test("capacity status displays host values separately from the unsaved input", () => {
+  const capacity = { defaultBytes: 268435456, effectiveBytes: 2147483648,
+    environmentBytes: 536870912, environmentKey: "SPINE_SHADOW_MAX_MB", overrideMiB: 2048 };
+  const ui = harness({ capacity, user: { shadowMaxMiB: 2048 } });
+  fieldOf(ui, "shadowMaxMiB").onEdit("1024");
+  const view = ui.render().children.find(n => n?.type?.name === "CapacityStatus");
+  const text = textContent(view.type(view.props));
+  assert.match(text, /当前生效\s+2048 MiB/);
+  assert.match(text, /内置默认.*256 MiB.*环境变量.*512 MiB.*已保存设置.*2048 MiB/);
+  assert.match(text, /SPINE_SHADOW_MAX_MB/);
+  assert.doesNotMatch(text, /1024/);
+  ui.dispose();
+});
+
+test("shared capacity is optional, editable, and resettable in either settings slot", async () => {
+  for (const selectedSlot of ["plugins.row.config", "plugins.bundle.config"]) {
+    const ui = harness({ selectedSlot });
+    const field = () => fieldOf(ui, "shadowMaxMiB");
+    assert.equal(field().text, "");
+    for (const invalid of ["0", "-1", "1.5", "8589934592"]) {
+      field().onEdit(invalid);
+      assert.equal(field().invalid, true);
+    }
+    field().onEdit("2048");
+    assert.equal(ui.snapshot().user.shadowMaxMiB, undefined);
+    await ui.save();
+    assert.equal(ui.snapshot().user.shadowMaxMiB, 2048);
+    field().onReset();
+    await ui.save();
+    assert.equal(ui.snapshot().user.shadowMaxMiB, undefined);
+    ui.dispose();
+  }
+});
+
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 26);
+  assert.equal(ui.fields().length, 27);
   const floor = ui.fields().find(field => field.id === "live-compact-turnEndMinGain");
   assert.equal(floor.numeric, true);
   assert.equal(floor.text, "");
@@ -839,8 +873,8 @@ test("bundle and component pages have one edit session and display the saved pre
   assert.equal(row.options.key, "dsh-live-compact#compaction-spine");
   assert.equal(row.component, ui.entries.get(ui.entry.name).component);
   assert.equal(row.options.inject().hooks.liveCompact, ui.face.hooks.liveCompact);
-  assert.equal(ui.fields().length, 26);
-  assert.equal(new Set(ui.fields().map(f => f.id)).size, 26);
+  assert.equal(ui.fields().length, 27);
+  assert.equal(new Set(ui.fields().map(f => f.id)).size, 27);
   assert.deepEqual(ui.writes, []);
   assert.equal(changeText(ui), "");
   const select = () => ui.nodes("select").find(n => n.props.id === "live-compact-firstStepPrefix");
@@ -867,7 +901,7 @@ test("bundle and component pages have one edit session and display the saved pre
 test("a legacy component entry survives a missing bundle slot, and both depend on the form", () => {
   const old = harness({ bundleSlot: false });
   assert.deepEqual([...old.entries.keys()], ["plugins.row.config"]);
-  assert.equal(old.fields().length, 26);
+  assert.equal(old.fields().length, 27);
   old.dispose();
   const absent = harness({ served: false });
   assert.equal(absent.entries.size, 0);
