@@ -69,10 +69,12 @@ function bool(cfgVal, envVal, fallback) {
 export function routeSettings(config = {}, env = process.env) {
   const mode = plain(config?.engineMode);
   const guard = plain(config?.appendOnlyReasoningGuard) ?? env.SPINE_APPEND_ONLY_GUARD?.trim().toLowerCase();
+  const routes = plain(config?.statelessResponsesRoutes);
   return {
     // Preserve absence so resolveEngine can still identify environment overrides.
     engineMode: ["auto", "local", "cloud"].includes(mode) ? mode : undefined,
     appendOnlyReasoningGuard: ["on", "off"].includes(guard) ? guard : "auto",
+    statelessResponsesRoutes: Array.isArray(routes) ? routes : [],
   };
 }
 
@@ -93,7 +95,10 @@ export function hybridSettings(config = {}, env = process.env) {
   };
 }
 
-const PLUGIN_KEYS = new Set([...Object.keys(HYBRID_DEFAULTS), "takeoverPresets", "forceCurrentModel", "engineMode", "appendOnlyReasoningGuard", ...Object.keys(DEFAULTS)]);
+const PLUGIN_KEYS = new Set([
+  ...Object.keys(HYBRID_DEFAULTS), "takeoverPresets", "forceCurrentModel", "engineMode",
+  "appendOnlyReasoningGuard", "statelessResponsesRoutes", ...Object.keys(DEFAULTS),
+]);
 
 const RETRY_KEYS = ["compactionRetries", "maxOverflowRetries"];
 
@@ -196,6 +201,9 @@ export function configSchema(z, stockSchema) {
       .description("引擎模式：auto 自动选择，cloud 使用云端策略，local 使用本地策略。").volatile(),
     appendOnlyReasoningGuard: z.union([z.const("auto"), z.const("on"), z.const("off")])
       .description("追加式推理保护：auto 自动判断，on 启用，off 关闭。").volatile(),
+    statelessResponsesRoutes: z.array(z.object({ provider: z.string().required(), model: z.string().required() }))
+      .description("仅 auto：声明可完全无状态重放的 Responses 路由（精确 provider 和 model）。仅纯文本与工具调用历史可用，默认不声明。")
+      .volatile(),
     takeoverPresets: z.union([z.boolean(), z.array(z.string())]).default(true)
       .description("接管官方预设中的压缩引擎；可填 false 或 preset ID 数组限制接管范围。修改后只影响新加载的预设，已有会话需重建。")
       .volatile(),

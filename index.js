@@ -3936,7 +3936,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               this.ctx.logger?.warn?.(`spine cut did not reduce ${before}; leaving the prefix for the gate`);
               break;
             }
-            if (midTurn || !drain) break;
+            // A stateless replay check covers one surface generation, not the next drain pass.
+            if (midTurn || !drain || this.appendOnlyGuard(agent)) break;
           }
           if (observation) observation.cuts = drainNotes.filter((note) => note.kind === "cut" && note.saved > 0).length;
           if (drainNotes.length) {
@@ -4846,12 +4847,13 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   appendOnlyGuard(agent, options) {
-    const { appendOnlyReasoningGuard: mode } = routeSettings(this.liveConfig);
+    const { appendOnlyReasoningGuard: mode, statelessResponsesRoutes } = routeSettings(this.liveConfig);
     let selected;
-    if (!options && mode === "auto") {
-      try { selected = agent.model?.current?.() ?? pendingModel(agent.session); } catch {}
+    if (mode === "auto" && (!options || statelessResponsesRoutes.length)) {
+      try { selected = agent.model?.current?.() ?? pendingModel(agent.session); }
+      catch { selected = null; }
     }
-    const reason = appendOnlyReason(this, agent, mode, options, selected);
+    const reason = appendOnlyReason(this, agent, mode, options, selected, statelessResponsesRoutes);
     const state = this.sessionState?.get(agent.session.id);
     if (reason) state?.penro?.invalidateGrant();
     if (state && (state.appendOnlyReason ?? null) !== reason) {
