@@ -2,8 +2,27 @@
 // reasoning text are not evidence of a signed or encrypted prefix.
 const present = value => typeof value === "string" && value.trim().length > 0;
 
+// DSH pi-ai keeps native replay flags in an index-aligned envelope,
+// separate from the model-visible reasoning text. Never decode or log it.
+const boundApis = new Set([
+  "anthropic-messages", "openai-responses", "azure-openai-responses", "openai-codex-responses",
+  "responses", "magpie-responses",
+]);
+
+function protectedReplay({ source, content }) {
+  const replay = source?.replayState, response = replay?.response;
+  if (source?.kind !== "model" || response?.kind !== "pi-ai" || response.version !== 2 ||
+      !boundApis.has(response.api) || !present(source.provider) || !present(source.model) ||
+      response.provider !== source.provider || response.model !== source.model ||
+      !Array.isArray(replay.blocks) || replay.blocks.length !== content.length ||
+      !replay.blocks.every((block, i) => block && block.type === content[i]?.type)) return false;
+  return replay.blocks.some(block => block.type === "reasoning" &&
+    (block.redacted === true || present(block.thinkingSignature)));
+}
+
 function protectedMessage(message) {
   if (message?.role !== "assistant" || !Array.isArray(message.content)) return false;
+  if (protectedReplay(message)) return true;
   return message.content.some(block => {
     if (block?.type === "redacted_thinking") return true;
     if (block?.type === "thinking") return present(block.signature);

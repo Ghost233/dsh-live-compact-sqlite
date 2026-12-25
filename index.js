@@ -3869,8 +3869,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               state.approvedCard = chunk.card;
               const committed = await this.commitSelectedSpan(agent, chunk, op, {
                 drain, turn: options.stoppingTurn, totalTokens: before, stepEndSeq: options.stepEndSeq,
-                midTurnBudget: budget, reservation,
-                turnEnd,
+                midTurnBudget: budget, reservation, turnEnd,
+                afterCommittedCut: drainNotes.length > 0,
               });
               if (committed === CUT_SKIPPED || !hybridSettings(this.liveConfig).localCut) break;
               if (committed === false) {
@@ -4043,7 +4043,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         stepEndSeq: options.stepEndSeq ?? options.reservation?.seq,
         reason, drain: options.drain === true,
       });
-      return false;
+      // A guard that activates during a later drain pass stops the batch.
+      // The earlier commit stands; other rejected commits still report failure.
+      return reason === "append-only" && options.afterCommittedCut ? CUT_SKIPPED : false;
     };
     const blocked = () => {
       if (state?.frozen) return "frozen";
