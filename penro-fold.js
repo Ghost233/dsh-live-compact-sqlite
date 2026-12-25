@@ -182,8 +182,18 @@ function ptcOnly(engine, agent, schemas) {
 const bridgeRoutes = new WeakMap();
 const bridgeError = "Fold is unavailable on out-of-band MCP bridge turns (no matching trailing tool call)";
 function markBridge(controller, session) {
-  bridgeRoutes.set(session, controller.routeKey);
+  let routes = bridgeRoutes.get(session);
+  if (!routes) bridgeRoutes.set(session, routes = new Set());
+  routes.add(controller.routeKey);
   controller.invalidateGrant();
+}
+
+// A parallel sibling may already have returned. Its result belongs to the
+// same trailing group and must not make a native call look like reverse MCP.
+function trailingCall(session, group, id) {
+  return id && group && session.surface.nodes.at(-1) === group.end &&
+    session.eventAt(group.start)?.type === "assistant/message" &&
+    calls(group.messages[0]).some(call => call.id === id);
 }
 
 function soloCall(controller, groups, exec) {
@@ -192,8 +202,7 @@ function soloCall(controller, groups, exec) {
   const nested = !!exec.parent || outerId !== exec.callId;
   const active = groups.at(-1);
   const outerCalls = calls(active?.messages[0]);
-  const matched = outerId && active && session.eventAt(active.start)?.type === "assistant/message" &&
-    session.surface.nodes.at(-1) === active.start && outerCalls.some(call => call.id === outerId);
+  const matched = trailingCall(session, active, outerId);
   if (!matched && (!nested || /^agy-mcp-/.test(exec.callId))) {
     markBridge(controller, session);
     throw Error(bridgeError);
@@ -564,7 +573,7 @@ export class PenroSessionController {
   notice(agent, options) {
     const session = agent.session;
     this.configure(agent, options);
-    if (paused(this.state) || bridgeRoutes.get(session) === this.routeKey) {
+    if (paused(this.state) || bridgeRoutes.get(session)?.has(this.routeKey)) {
       this.invalidateGrant();
       return;
     }
@@ -784,15 +793,15 @@ export class PenroSessionController {
       if (!exec.signal?.aborted) {
         if (error?.message === bridgeError) {
           // An unsupported transport cannot be repaired by retrying the prompt.
-          this.engine.recordDecision(this.state, { phase: "stage-fold", result: "rejected", reason: bridgeError });
+          try {
+            this.engine.recordDecision(this.state, { phase: "stage-fold", result: "rejected", reason: bridgeError });
+          } catch { /* Diagnostics must not mask the bridge error. */ }
           throw error;
         }
         // A bundled call consumes its own grant without earning a validation retry.
         const active = groups.at(-1);
         if (error?.message === "Fold must be called alone" && active && this.grant?.session.deref() === session &&
-            this.grant.user === activeUserSeq(groups) && active.start === session.surface.nodes.at(-1) &&
-            session.eventAt(active.start).type === "assistant/message" &&
-            calls(active.messages[0]).some((call) => call.id === (exec.rootCallId || exec.callId)))
+            this.grant.user === activeUserSeq(groups) && trailingCall(session, active, exec.rootCallId || exec.callId))
           this.invalidateGrant();
         this.recordFoldRejection(error?.message);
       }
