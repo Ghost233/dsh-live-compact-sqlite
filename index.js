@@ -26,7 +26,7 @@ import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { observeBatch, observeUsage } from "./penro-economics.js";
 import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext } from "./adapter.js";
-import { DEFAULTS, engineConfig, forceCurrentModel, hybridSettings, normalizeRetryConfig, readSettings, routeSettings } from "./settings.js";
+import { DEFAULTS, engineConfig, forceCurrentModel, hybridSettings, normalizeRetryConfig, readSettings, routeSettings, turnEndGainSetting } from "./settings.js";
 import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, hasPruneMarker, prunedTextContradictsOriginal, rawExcerptText, rawName, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
 import {
@@ -443,8 +443,9 @@ function projectedDrain(total, chunk, saved, following) {
   };
 }
 
-function lowGainBatch(batch, floor) {
-  return batch.estimatedSaved < floor && batch.estimatedRewrite > batch.estimatedSaved;
+function lowGainBatch(batch, guard) {
+  if (guard.maxRewriteRatio) return batch.estimatedRewrite > guard.maxRewriteRatio * batch.estimatedSaved;
+  return batch.estimatedSaved < guard.minGain && batch.estimatedRewrite > batch.estimatedSaved;
 }
 
 const cacheObservations = new WeakMap();
@@ -488,6 +489,13 @@ function routePressureLimit(agent, config, request) {
   const ratio = policy?.thresholdRatio ?? config.thresholdRatio;
   const headroom = policy?.headroomTokens ?? config.headroomTokens;
   return Math.floor(Math.min(window * ratio, window - reserve - headroom));
+}
+
+// A large window can have ample slack even above the fixed emergency line.
+function roomToDefer(agent, config, settings, total, growth) {
+  const limit = Math.min(routePressureLimit(agent, config), settings.bigGate);
+  if (limit === 0) return total < URGENT_TOKENS;
+  return total + Math.max(growth, limit * 0.1) < limit;
 }
 
 function turnEndGainFloor(agent, config, settings, total, growth) {
@@ -2107,7 +2115,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
         if (!useLong && ordinary && read && process.env.SPINE_CARD_USAGE !== "1" &&
             longEnd <= ordinaryEntry.endIndex && longChunk.prefix > ordinaryEntry.chunk.prefix &&
             total - Math.min(ordinary.estimatedSaved, read.estimatedSaved) <= settings.keepRoundTokens &&
-            !lowGainBatch(read, context.turnEnd.minGain) && read.estimatedRewrite < ordinary.estimatedRewrite) {
+            !lowGainBatch(read, context.turnEnd) && read.estimatedRewrite < ordinary.estimatedRewrite) {
           useLong = true;
         }
         context.turnEnd.following = (useLong ? read : ordinary)?.following;
@@ -3723,7 +3731,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           // because catalogProviders() was called before the import settled.
           if (this.catalogPromise) await this.catalogPromise;
           if (this.appendOnlyGuard(agent)) return;
-          const resolved = this.engineFor(agent);
+          const resolved = this.engineFor(agent, ev);
           if (state.engine !== resolved.engine || state.engineSource !== resolved.source) {
             this.ctx.logger?.info?.(`spine engine=${resolved.engine} source=${resolved.source}`);
             state.engine = resolved.engine;
@@ -3746,14 +3754,16 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           const configuredTurnEndMinGain = settings.turnEndMinGain;
           const effectiveTurnEndMinGain = midTurn ? 0 :
             turnEndGainFloor(agent, this.config, settings, last, state.maxTurnGrowth);
-          const gainGuardReason = !configuredTurnEndMinGain ? "disabled" : midTurn ? "mid-turn" :
+          const maxRewriteRatio = !midTurn && cacheEconomicsActive && turnEndGainSetting(this.liveConfig) == null &&
+            roomToDefer(agent, this.config, settings, last, state.maxTurnGrowth) ? 8 : 0;
+          const gainGuardReason = maxRewriteRatio ? "cache-rewrite" : !configuredTurnEndMinGain ? "disabled" : midTurn ? "mid-turn" :
             !effectiveTurnEndMinGain ? "pressure-or-unverified-route" :
             proxy ? "proxy-cache" : local ? "explicit-local" : "cloud";
           this.recordDecision(state, {
             phase: "engine", trigger: midTurn ? "mid-turn" : "turn-end",
             stepEndSeq: options.stepEndSeq ?? reservation?.seq,
             cacheEconomicsActive, appendOnlyGuard: false,
-            configuredTurnEndMinGain, effectiveTurnEndMinGain, gainGuardReason,
+            configuredTurnEndMinGain, effectiveTurnEndMinGain, gainGuardReason, maxRewriteRatio,
             engine: resolved.engine,
             source: resolved.source,
             provider: agent?.session?.requestHeader?.()?.config?.provider || "",
@@ -3773,8 +3783,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               break;
             }
             let historicalRetryable = false;
-            const turnEndMinGain = pass === 0 ? effectiveTurnEndMinGain : 0;
-            const turnEnd = turnEndMinGain > 0 ? { minGain: turnEndMinGain, id: CompactionId(randomUUID()) } : null;
+            const turnEnd = !pass && (effectiveTurnEndMinGain || maxRewriteRatio)
+              ? { minGain: effectiveTurnEndMinGain, maxRewriteRatio, id: CompactionId(randomUUID()) } : null;
             const diagnostics = {};
             const chunk = selectNewestChunk(agent.session, measured, state.key, {
               midTurn,
@@ -4264,7 +4274,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       const framed = this.ctx.tokenMeter.estimateMessage?.(makeSpineCheckpoint(blocks, source));
       const saved = chunk.tokens - framed;
       const batch = projectedDrain(options.totalTokens, chunk, saved, options.turnEnd.following);
-      if (Number.isSafeInteger(framed) && framed > 0 && saved > 0 && lowGainBatch(batch, options.turnEnd.minGain)) {
+      if (Number.isSafeInteger(framed) && framed > 0 && saved > 0 && lowGainBatch(batch, options.turnEnd)) {
         state.approvedCard = null;
         this.recordDecision(state, {
           phase: "cut-skip", trigger: "turn-end", reason: "turn-end-low-gain",
@@ -4900,9 +4910,13 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     return !!reason;
   }
 
-  engineFor(agent) {
+  engineFor(agent, events) {
     const { engineMode } = routeSettings(this.liveConfig);
-    return resolveEngine({ ...this.providerRoute(agent), engineMode });
+    const route = this.providerRoute(agent);
+    const resolved = resolveEngine({ ...route, engineMode });
+    if (resolved.source !== "unknown") return resolved;
+    const cacheObserved = events ? observedCache(agent.session, events) : cacheObservations.get(agent.session) === true;
+    return cacheObserved ? resolveEngine({ ...route, engineMode, cacheObserved }) : resolved;
   }
 
   listedProviders() {

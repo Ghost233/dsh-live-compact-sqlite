@@ -27,6 +27,11 @@ const MODEL_CATALOG = {
   "gpt-4o": { rates: [2.5, 1.25, 10] },
   "claude-sonnet-4-5": { rates: [3, 0.3, 15] },
   "claude-sonnet-4-6": { rates: [3, 0.3, 15] },
+  // Subscription aliases use Gemini family ratios for policy decisions only.
+  "gemini-helium": { rates: [1.25, 0.125, 10] },
+  "gemini-pro-orchestrator-neon": { rates: [1.25, 0.125, 10] },
+  "gemini-4-pro": { rates: [1.25, 0.125, 10] },
+  "gemini-4-flash": { rates: [0.3, 0.03, 2.5] },
   "gemini-2.5-flash-lite": { rates: [0.1, 0.01, 0.4] },
   "gemini-2.5-flash": { rates: [0.3, 0.03, 2.5] },
   "gemini-2.5-pro": { rates: [1.25, 0.125, 10], pricingCliffTokens: 200000 },
@@ -63,7 +68,8 @@ export function resolvePriceRates(model, explicit, cost) {
 
   // Only for models lacking exact cards. These are family estimates for
   // decisions, never billed rates. Explicit and host prices take precedence.
-  const proxy = /^step-5\b/.test(key)
+  const proxy = /^gemini-4-./.test(key) ? (key.includes("flash") ? "gemini-4-flash" : "gemini-4-pro")
+    : /^step-5\b/.test(key)
     ? "step-3.7-flash"
     : /^(?:tencent-)?hy4\b/.test(key)
       ? "hy4-preview"

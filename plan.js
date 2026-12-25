@@ -837,7 +837,7 @@ export function resolveProviderBaseURL({
   return catalogProviderURL(provider, catalog, model);
 }
 
-export function resolveEngine({ provider = "", baseURL = "", engineMode, env = process.env } = {}) {
+export function resolveEngine({ provider = "", baseURL = "", engineMode, cacheObserved = false, env = process.env } = {}) {
   if (engineMode === "cloud" || engineMode === "local") return { engine: engineMode, source: "config" };
   const override = engineMode === "auto" ? "" : String(env.SPINE_ENGINE || env.SPINE_ENGINE_MODE || "").trim().toLowerCase();
   if (override === "local" || override === "cloud") return { engine: override, source: "env" };
@@ -857,6 +857,8 @@ export function resolveEngine({ provider = "", baseURL = "", engineMode, env = p
     if (provider === "deepseek-account") return baseURL
       ? { engine: "local", source: "invalid-address" }
       : { engine: "cloud", source: "provider" };
+    if (/^(?:antigravity|workbuddy)/i.test(provider)) return { engine: "cloud", source: "provider" };
+    if (cacheObserved) return { engine: "cloud", source: "observed-cache" };
     return { engine: "local", source: "unknown" };
   }
   if (isLocalHost(host)) return { engine: "local", source: "address" };

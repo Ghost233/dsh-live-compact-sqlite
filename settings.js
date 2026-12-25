@@ -160,13 +160,24 @@ export function forceCurrentModel(config) {
   return plain(config?.forceCurrentModel) === true;
 }
 
+// Explicit zero opts out of both turn-end guards. Preserve absence through volatile config.
+export function turnEndGainSetting(config = {}, env = process.env) {
+  for (const raw of [config?.turnEndMinGain, env?.[ENV.turnEndMinGain]]) {
+    const value = finite(raw);
+    if (Number.isSafeInteger(value) && value >= 0) return value;
+  }
+}
+
 export function readSettings(config = {}, env = process.env) {
   const next = {};
   for (const [key, fallback] of Object.entries(DEFAULTS)) {
     const envName = ENV[key];
+    if (key === "turnEndMinGain") {
+      next[key] = turnEndGainSetting(config, env) ?? fallback;
+      continue;
+    }
     const numeric = (value) => {
       const number = finite(value);
-      if (key === "turnEndMinGain" && (!Number.isSafeInteger(number) || number < 0)) return undefined;
       return key === "keepRounds" && (!Number.isInteger(number) || number < 1) ? undefined : number;
     };
     next[key] =
