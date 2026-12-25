@@ -233,7 +233,14 @@ test("capacity status displays host values separately from the unsaved input", (
     environmentBytes: 536870912, environmentKey: "SPINE_SHADOW_MAX_MB", overrideMiB: 2048 };
   const ui = harness({ capacity, user: { shadowMaxMiB: 2048 } });
   fieldOf(ui, "shadowMaxMiB").onEdit("1024");
-  const view = ui.render().children.find(n => n?.type?.name === "CapacityStatus");
+  const findNode = (node, pred) => {
+    if (!node || typeof node !== "object") return null;
+    if (pred(node)) return node;
+    for (const child of node.children ?? []) { const hit = findNode(child, pred); if (hit) return hit; }
+    return null;
+  };
+  const view = findNode(ui.render(), n => n?.type?.name === "CapacityStatus");
+  assert.ok(view, "CapacityStatus must render inside the fork section");
   const text = textContent(view.type(view.props));
   assert.match(text, /当前生效\s+2048 MiB/);
   assert.match(text, /内置默认.*256 MiB.*环境变量.*512 MiB.*已保存设置.*2048 MiB/);
@@ -986,5 +993,51 @@ test("all selection changes stay beside their controls and clear on discard", ()
   assert.equal(changeText(ui, "localCut"), "");
   ui.render().props.onDiscard();
   assert.equal(ui.nodes("div").filter(n => n.props.className === "lc-change").length, 0);
+  ui.dispose();
+});
+
+test("giant divider and dedicated fork section cleanly separate upstream settings from SQLite fork extensions", () => {
+  const ui = harness({ selectedSlot: "plugins.bundle.config" });
+  const findNode = (node, pred) => {
+    if (!node || typeof node !== "object") return null;
+    if (pred(node)) return node;
+    for (const child of node.children ?? []) { const hit = findNode(child, pred); if (hit) return hit; }
+    return null;
+  };
+  const collectFieldIds = (node, acc = []) => {
+    if (!node || typeof node !== "object") return acc;
+    if (typeof node.props?.id === "string" && node.props.id.startsWith("live-compact-") &&
+        (node.type?.name === "SettingsValueField" || node.type?.name === "SettingsSelectField")) {
+      acc.push(node.props.id.replace("live-compact-", ""));
+    }
+    for (const child of node.children ?? []) collectFieldIds(child, acc);
+    return acc;
+  };
+  for (const locale of ["zh", "en"]) {
+    const tree = ui.render("page", locale);
+    const children = tree.children;
+    const advIdx = children.findIndex(n => n?.props?.id === "live-compact-group-summary" || findNode(n, c => c?.props?.id === "live-compact-group-summary"));
+    const divIdx = children.findIndex(n => n?.props?.id === "live-compact-fork-divider");
+    const forkWrapperIdx = children.findIndex(n => Boolean(findNode(n, c => c?.props?.id === "live-compact-fork-section")));
+    assert.ok(advIdx >= 0 && divIdx > advIdx && forkWrapperIdx > divIdx, `${locale}: divider must sit between upstream advanced groups and fork section`);
+    assert.equal(children[divIdx].props.role, "separator");
+    const forkSection = findNode(children[forkWrapperIdx], c => c?.props?.id === "live-compact-fork-section");
+    assert.ok(findNode(forkSection, c => c?.type?.name === "CapacityStatus"), `${locale}: CapacityStatus belongs in fork section`);
+    assert.deepEqual(collectFieldIds(forkSection), ["shadowMaxMiB", "precisePreview", "preciseQuery"]);
+    const allIds = ui.fields(locale).map(f => f.id.replace("live-compact-", ""));
+    assert.deepEqual(allIds.slice(-3), ["shadowMaxMiB", "precisePreview", "preciseQuery"]);
+    const upstreamIds = allIds.slice(0, -3);
+    for (const forkKey of ["shadowMaxMiB", "precisePreview", "preciseQuery"]) {
+      assert.equal(upstreamIds.includes(forkKey), false, `${locale}: ${forkKey} must not appear in upstream section`);
+    }
+  }
+  // Toggling fork switches updates live pills in the fork section without polluting the upstream status banner.
+  const forkBanner = () => textContent(findNode(ui.render(), c => c?.props?.id === "live-compact-fork-section")).replace(/\s+/g, " ");
+  const upstreamBanner = () => textContent(ui.render().children[0]).replace(/\s+/g, " ");
+  assert.match(forkBanner(), /精准入站预览 · 关闭/);
+  assert.match(forkBanner(), /长行按列回读 · 关闭/);
+  ui.fields().find(f => f.id === "live-compact-precisePreview").onEdit("true");
+  assert.match(forkBanner(), /精准入站预览 · 开启/);
+  assert.doesNotMatch(upstreamBanner(), /精准入站预览/);
   ui.dispose();
 });

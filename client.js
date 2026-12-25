@@ -235,9 +235,9 @@ window.__ModuleLoader__.load({
       { id: "limits", keys: ["chunkMin", "chunkMax", "turnEndMinGain", "keepRoundTokens", "bigGate", "cooldownMs"] },
       { id: "summary", keys: ["thresholdRatio", "headroomTokens", "retainTokens", "compactionRetries", "maxOverflowRetries", "forceCurrentModel"] },
     ];
-    const KEYS = ["engineMode", "localCut", ...CUT_THRESHOLDS, "appendOnlyReasoningGuard", "firstStepPrefix", "shadowMaxMiB",
-      "precisePreview", "preciseQuery",
-      ...GROUPS.flatMap((group) => group.keys)];
+    const KEYS = ["engineMode", "localCut", ...CUT_THRESHOLDS, "appendOnlyReasoningGuard", "firstStepPrefix",
+      ...GROUPS.flatMap((group) => group.keys),
+      "shadowMaxMiB", "precisePreview", "preciseQuery"];
     const BOOLEAN_DEFAULTS = {
       localCut: true, firstStepPrefix: false, precisePreview: false, preciseQuery: false, ingressOffload: true, stageFold: true, forceCurrentModel: false,
     };
@@ -349,6 +349,15 @@ window.__ModuleLoader__.load({
     }
     const zh = dictionary("zh", {
       capTitle: "共享归档容量", capCurrent: "当前生效", capDefault: "内置默认", capEnv: "环境变量", capOverride: "已保存设置", notSet: "未设置", capRefresh: "刷新", capLoading: "正在读取…", capFailed: "无法读取生效值，请刷新重试。",
+      upstreamSectionTag: "原版 Live Compact 设置（上游 v1.3.0）",
+      forkDividerBadge: "▼ 以下为个人 SQLite 分支扩展（与上方原版完全隔离） ▼",
+      forkTitle: "个人分支扩展 · Live Compact SQLite",
+      forkTag: "个人分支独有 · 非上游原版",
+      forkSubtitle: "以下设置仅属于你的个人 SQLite 分支，与上方上游 Live Compact v1.3.0 原版设置彻底分离。两项增强优化开关默认关闭，随时关闭或恢复继承即可完整还原上游原版行为。",
+      forkStorageTitle: "SQLite 共享归档存储",
+      forkOptTitle: "可选增强优化（可随时关闭还原原版）",
+      precisePreviewShort: "精准入站预览",
+      preciseQueryShort: "长行按列回读",
       latest: "latest", "paper-v1": "paper-v1", experimental: "experimental",
       loaded: "🟢 Live Compact v1.3.0 已加载",
       currentMode: "当前模式预览", modeHybrid: "三层融合模式（入站归档 + 本地小切 + 阶段折叠）", modePenro: "Pure Penro 模式（入站归档 + 阶段折叠）", modeIngress: "仅入站归档模式", modeCustom: "自定义模式",
@@ -373,6 +382,15 @@ window.__ModuleLoader__.load({
     });
     const en = dictionary("en", {
       capTitle: "Shared archive capacity", capCurrent: "Effective", capDefault: "Built-in default", capEnv: "Environment", capOverride: "Saved override", notSet: "Not set", capRefresh: "Refresh", capLoading: "Loading…", capFailed: "Unable to read capacity. Try refreshing.",
+      upstreamSectionTag: "Upstream Live Compact settings (v1.3.0)",
+      forkDividerBadge: "▼ Personal SQLite Fork Extensions (Isolated From Upstream Above) ▼",
+      forkTitle: "Personal Fork Extensions · Live Compact SQLite",
+      forkTag: "Fork-only · Not upstream",
+      forkSubtitle: "These settings belong exclusively to your personal SQLite fork and are separated from the upstream Live Compact v1.3.0 settings above. Both optimization toggles default to off and restore exact upstream behavior when turned off or reset.",
+      forkStorageTitle: "SQLite shared archive storage",
+      forkOptTitle: "Opt-in enhancements (reversible to upstream)",
+      precisePreviewShort: "Precise preview",
+      preciseQueryShort: "Anchored query",
       latest: "latest", "paper-v1": "paper-v1", experimental: "experimental",
       loaded: "🟢 Live Compact v1.3.0 loaded",
       currentMode: "Current mode preview", modeHybrid: "3-layer fusion mode (ingress archival + local cuts + stage folding)", modePenro: "Pure Penro Loop mode (ingress archival + stage folding)", modeIngress: "Ingress-only mode", modeCustom: "Custom mode",
@@ -451,9 +469,22 @@ window.__ModuleLoader__.load({
       .lc-settings .lc-fields > .lc-settings { grid-column: 1/-1 }
       .lc-settings .lc-fields .lc-row { grid-column: 1/-1; padding: 3px 0 }
       .lc-settings .lc-thresholds { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 16px }
+      .lc-settings .lc-origin-bar { display: inline-flex; align-items: center; gap: 6px; margin: 10px 0 2px; padding: 3px 10px; border-radius: 999px; font-size: .84em; font-weight: 600; opacity: .82; background: var(--soft); border: 1px solid var(--line) }
+      .lc-settings .lc-fork-divider { display: flex; align-items: center; gap: 14px; margin: 36px 0 20px; padding: 10px 0 }
+      .lc-settings .lc-fork-divider::before, .lc-settings .lc-fork-divider::after { content: ""; flex: 1 1 0; height: 4px; border-radius: 999px; background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--accent) 75%, transparent)) }
+      .lc-settings .lc-fork-divider::after { background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 75%, transparent), transparent) }
+      .lc-settings .lc-fork-divider-badge { padding: 7px 18px; border-radius: 999px; font-size: .92em; font-weight: 700; letter-spacing: .03em; color: var(--accent); border: 2px solid color-mix(in srgb, var(--accent) 60%, transparent); background: color-mix(in srgb, var(--accent) 12%, transparent); text-align: center }
+      .lc-settings .lc-fork-zone { display: grid; gap: 14px; padding: 20px 22px; border-radius: 16px; border: 2px solid color-mix(in srgb, var(--accent) 42%, transparent); border-inline-start: 6px solid var(--accent); background: color-mix(in srgb, var(--accent) 6%, transparent) }
+      .lc-settings .lc-fork-head { display: grid; gap: 6px; padding-bottom: 12px; border-bottom: 1px solid color-mix(in srgb, var(--accent) 25%, transparent) }
+      .lc-settings .lc-fork-title { margin: 0; font-size: 1.12em; font-weight: 700 }
+      .lc-settings .lc-fork-tag { padding: 2px 10px; border-radius: 999px; font-size: .82em; font-weight: 600; color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); background: color-mix(in srgb, var(--accent) 12%, transparent) }
+      .lc-settings .lc-fork-sub { margin: 4px 0 0; font-size: .95em; font-weight: 650; opacity: .92 }
+      .lc-settings .lc-fork-subsep { border: 0; border-top: 1px dashed color-mix(in srgb, var(--accent) 32%, transparent); margin: 4px 0 }
       @container livecompact (max-width: 600px) {
         .lc-settings .lc-row, .lc-settings .lc-fields { grid-template-columns: minmax(0,1fr); gap: 9px }
         .lc-settings .lc-box { padding: 12px }
+        .lc-settings .lc-fork-zone { padding: 14px }
+        .lc-settings .lc-fork-divider { gap: 8px; margin: 28px 0 16px }
         .lc-settings .lc-row { padding: 10px 0 }
       }
     `;
@@ -601,6 +632,8 @@ window.__ModuleLoader__.load({
             h("div", null, t("preSlim")),
             h("div", null, t("reviewHint"), " ", h("code", null, "npx dsh-live-compact stats --review"))))),
       h("style", null, styles),
+      h("div", { id: "live-compact-upstream-header", className: "lc-settings" },
+        h("span", { className: "lc-origin-bar" }, t("upstreamSectionTag"))),
       h("h4", { style: { margin: "8px 0 0" } }, t("basic")),
       renderField("engineMode"),
       h(SettingsValueField, {
@@ -615,11 +648,27 @@ window.__ModuleLoader__.load({
         h("div", { className: "lc-fields lc-thresholds" }, CUT_THRESHOLDS.map(renderField))),
       renderField("appendOnlyReasoningGuard"),
       renderField("firstStepPrefix"),
-      h(CapacityStatus, { t, revision: state.capacityRevision }),
-      renderField("shadowMaxMiB"),
-      renderField("precisePreview"),
-      renderField("preciseQuery"),
-      h("h4", { style: { margin: "12px 0 0" } }, t("advanced")), ...advanced);
+      h("h4", { style: { margin: "12px 0 0" } }, t("advanced")), ...advanced,
+      h("div", { id: "live-compact-fork-divider", role: "separator", "aria-label": t("forkDividerBadge"), className: "lc-settings" },
+        h("div", { className: "lc-fork-divider" },
+          h("span", { className: "lc-fork-divider-badge" }, t("forkDividerBadge")))),
+      h("div", { className: "lc-settings" },
+        h("section", { id: "live-compact-fork-section", "aria-labelledby": "live-compact-fork-title", className: "lc-fork-zone" },
+          h("div", { className: "lc-fork-head" },
+            h("div", { className: "lc-line lc-split" },
+              h("h3", { id: "live-compact-fork-title", className: "lc-fork-title" }, t("forkTitle")),
+              h("span", { className: "lc-fork-tag" }, t("forkTag"))),
+            h("div", { className: "lc-pills", style: { margin: "4px 0 2px" } },
+              pill("precisePreviewShort", state.preview.precisePreview),
+              pill("preciseQueryShort", state.preview.preciseQuery)),
+            h("p", { className: "lc-hint", style: { margin: 0 } }, t("forkSubtitle"))),
+          h("h4", { className: "lc-fork-sub" }, t("forkStorageTitle")),
+          h(CapacityStatus, { t, revision: state.capacityRevision }),
+          renderField("shadowMaxMiB"),
+          h("hr", { className: "lc-fork-subsep" }),
+          h("h4", { className: "lc-fork-sub" }, t("forkOptTitle")),
+          renderField("precisePreview"),
+          renderField("preciseQuery"))));
     }
 
     return {
@@ -642,7 +691,8 @@ window.__ModuleLoader__.load({
           const savedSelections = Object.fromEntries(Object.keys(SELECT_DEFAULTS).map(name => [name, snapshot.user?.[name]]));
           return { ...model.shell(), ...fields, takeoverPresets: model.field("takeoverPresets"), inherited, savedSelections,
             capacityRevision: snapshot.revision,
-            preview: { mode, local, ingress, fold, engineMode: effective("engineMode"), appendOnlyReasoningGuard: effective("appendOnlyReasoningGuard") } };
+            preview: { mode, local, ingress, fold, engineMode: effective("engineMode"), appendOnlyReasoningGuard: effective("appendOnlyReasoningGuard"),
+              precisePreview: effective("precisePreview"), preciseQuery: effective("preciseQuery") } };
         });
         ctx.effect(() => () => model.dispose(), "live-compact: form subscription");
         // Register independently so hosts without a bundle slot keep the component page.
