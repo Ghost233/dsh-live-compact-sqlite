@@ -550,7 +550,7 @@ window.__ModuleLoader__.load({
       keepRounds: [["保留原文轮数", "至少 1 轮，默认 3。"], ["Rounds kept verbatim", "At least 1 round; default 3."]],
       chunkMin: [["一刀最小 token", "默认 1000。"], ["Minimum tokens per cut", "Default 1000."]],
       chunkMax: [["一刀最大 token", "至少为 1，默认 32000。"], ["Maximum tokens per cut", "At least 1; default 32000."]],
-      turnEndMinGain: [["轮末批次净减下限", "默认 0 关闭；本地和云端均在窗口有余量且预计重写量大于净减量时推迟。"], ["Minimum turn-end token reduction", "Zero disables the floor. Local and cloud routes defer costly rewrites only with window headroom."]],
+      turnEndMinGain: [["轮末批次净减下限", "留空时，缓存路由在有余量时推迟重写量超过净减量 8 倍的批次。显式 0 关闭，正数指定净减下限。"], ["Minimum turn-end token reduction", "Blank defers cached rewrites above 8× savings when there is headroom. Zero disables deferral. Positive values set the gain floor."]],
       keepRoundTokens: [["收尾停止线", "默认 32000。"], ["Turn-end stop threshold", "Default 32000."]],
       bigGate: [["绝对停切线", "默认 650000。"], ["Absolute cut ceiling", "Default 650000."]],
       cooldownMs: [["官方压缩后冷却 ms", "默认 0，仅跳过一次。"], ["Cooldown after official compaction (ms)", "Default 0 skips once."]],
@@ -569,7 +569,7 @@ window.__ModuleLoader__.load({
     }
     const zh = dictionary("zh", {
       latest: "latest", "paper-v1": "paper-v1", experimental: "experimental",
-      loaded: "🟢 Live Compact v1.3.0 已加载",
+      loaded: "🟢 Live Compact v1.3.1 已加载",
       currentMode: "当前模式预览", modeHybrid: "三层融合模式（入站归档 + 本地小切 + 阶段折叠）", modePenro: "Pure Penro 模式（入站归档 + 阶段折叠）", modeIngress: "仅入站归档模式", modeCustom: "自定义模式",
       appendReady: "GPT-6.2+ append-only 已就绪", appendOn: "GPT-6.2+ append-only 已强制开启", appendOff: "GPT-6.2+ append-only 已关闭", preSlim: "官方大压缩路径：自动 pre-slim 已开启",
       previewHint: "保存后请重载预设，已有会话可能仍沿用原配置。", reviewHint: "查看压缩审查报告：",
@@ -592,7 +592,7 @@ window.__ModuleLoader__.load({
     });
     const en = dictionary("en", {
       latest: "latest", "paper-v1": "paper-v1", experimental: "experimental",
-      loaded: "🟢 Live Compact v1.3.0 loaded",
+      loaded: "🟢 Live Compact v1.3.1 loaded",
       currentMode: "Current mode preview", modeHybrid: "3-layer fusion mode (ingress archival + local cuts + stage folding)", modePenro: "Pure Penro Loop mode (ingress archival + stage folding)", modeIngress: "Ingress-only mode", modeCustom: "Custom mode",
       appendReady: "GPT-6.2+ append-only ready", appendOn: "GPT-6.2+ append-only forced on", appendOff: "GPT-6.2+ append-only disabled", preSlim: "Official summary path: auto pre-slim enabled",
       previewHint: "Reload presets after saving. Existing sessions may still use their previous settings.", reviewHint: "Review compaction statistics:",

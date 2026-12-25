@@ -559,8 +559,8 @@ function textContent(node) {
 test("the leading status banner and every field are localized", () => {
   const ui = harness();
   for (const [locale, loaded, mode, ready, slim] of [
-    ["zh", /🟢 Live Compact v1\.3\.0 已加载/, /当前模式预览: 三层融合/, /GPT-6\.2\+ append-only 已就绪/, /自动 pre-slim 已开启/],
-    ["en", /🟢 Live Compact v1\.3\.0 loaded/, /Current mode preview: 3-layer fusion/, /GPT-6\.2\+ append-only ready/, /auto pre-slim enabled/],
+    ["zh", /🟢 Live Compact v1\.3\.1 已加载/, /当前模式预览: 三层融合/, /GPT-6\.2\+ append-only 已就绪/, /自动 pre-slim 已开启/],
+    ["en", /🟢 Live Compact v1\.3\.1 loaded/, /Current mode preview: 3-layer fusion/, /GPT-6\.2\+ append-only ready/, /auto pre-slim enabled/],
   ]) {
     const page = ui.render("page", locale);
     assert.equal(page.children[0].props.id, "live-compact-status");

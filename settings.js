@@ -7,7 +7,7 @@ export const DEFAULTS = Object.freeze({
   keepRoundTokens: 32000, // 云端收尾停止线
   pointerTokens: 0, // 0 = 跟随 chunkMax
   chunkMin: 1000, // 不够这一刀就不切
-  turnEndMinGain: 0, // 轮末批次的最低预计净减量；0 沿用原策略
+  turnEndMinGain: 0, // 轮末净减下限，未显式设置时另用缓存倍率保护
   chunkMax: 32000, // 一刀上限，等于卡片轨道
   bigGate: 650000, // 绝对停切线
   cooldownMs: 0, // 0 = 只用 seq 一次性跳过
@@ -250,7 +250,7 @@ export function configSchema(z, stockSchema) {
       .description("一刀的最小量，不够就不切，避免每轮一张碎卡片。")
       .volatile(),
     turnEndMinGain: count(0)
-      .description("本地和云端轮末有余量时，推迟预计净减低于此值且重写量更大的批次。0 关闭。")
+      .description("留空时，缓存路由有余量时推迟重写量超过净减量 8 倍的批次。显式 0 关闭，正整数指定净减下限。")
       .volatile(),
     chunkMax: count(1)
       .description("一刀的最大量，和卡片轨道同为 32000。")

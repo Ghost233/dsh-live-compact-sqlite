@@ -21,15 +21,15 @@ Live Compact 是 DSH 的上下文压缩插件。它先备份原文，再在本�
 
 **方式一：DSH 应用内直接添加（桌面端 / Web 网页端推荐）**
 
-左侧边栏 → **插件** → 右上角 **添加插件** → 输入 `dsh-live-compact@1.3.0` → **安装** → **立即启用**（安装或升级后建议重启一次 DSH 以接管已有会话；检测到 `penro-loop`、`billion-context`、`dsh-lcm` 或 `dsh-compaction-weave` 正在加载或运行时，Live Compact 自动让位）。
+左侧边栏 → **插件** → 右上角 **添加插件** → 输入 `dsh-live-compact@1.3.1` → **安装** → **立即启用**（安装或升级后建议重启一次 DSH 以接管已有会话；检测到 `penro-loop`、`billion-context`、`dsh-lcm` 或 `dsh-compaction-weave` 正在加载或运行时，Live Compact 自动让位）。
 
 **方式二：命令行安装**
 
 `headless` 和 `web` 是独立的 profile，按需运行对应命令。两端都用就各装一次。
 
 ```sh
-dsh plugin --profile headless add dsh-live-compact@1.3.0
-dsh plugin --profile web add dsh-live-compact@1.3.0
+dsh plugin --profile headless add dsh-live-compact@1.3.1
+dsh plugin --profile web add dsh-live-compact@1.3.1
 ```
 
 支持 DSH `>=0.2.0-rc.2 <0.3.0-0 || >=0.3.0-rc.2 <=0.3.0 || >=0.4.0-alpha.1 <=0.4.0`。
@@ -41,7 +41,7 @@ dsh plugin --profile web add dsh-live-compact@1.3.0
 **全局 CLI（可选）** 可查看版本、用 `stats` 和 `stats --review` 检查小切、用 `economics` 分析用量，或用 `repair-v4` 修复旧会话。
 
 ```sh
-npm install -g dsh-live-compact@1.3.0
+npm install -g dsh-live-compact@1.3.1
 dsh-live-compact --version
 ```
 
@@ -63,6 +63,8 @@ dsh-live-compact --version
 
 ### 在会话中切换策略或冻结压缩
 
+设置中的「显示压缩状态」（`showStatusPill`，默认 `true`）设为 `false` 后，输入栏不再挂载胶囊或轮询状态。压缩功能与会话命令保持可用。
+
 点击 DSH Web 输入栏的叠层图标打开 **会话压缩**。栏中的两个数是当前用量和峰值；面板中的进度条按当前用量与上下文窗口计算。**缓存读取 / 统计输入** 展示命中率的分子和分母，只计算上报缓存读取量的请求。统计输入包含普通输入、缓存读取和缓存写入。
 
 **本会话累计** 按当前会话保存的事件统计。重启、重新加载或回收会话状态后，第一次查看时从本会话历史恢复次数、预计节省量、历史输入峰值和缓存读数，后续只累加新操作。同一会话由多个引擎处理时，Web 面板和命令都按实际提交的小切计数，每次只计一次。分叉会话不重复统计从父会话继承的事件。历史不可读时暂时显示「本次接管以来」。
@@ -82,13 +84,15 @@ dsh-live-compact --version
 
 | 会话命令 | 作用 |
 | --- | --- |
-| `/live-compact status` | 查看当前策略、冻结状态和计数。 |
+| `/live-compact status` | 分行查看启用状态、策略、冻结状态和计数。 |
+| `/live-compact disable` | 等同于面板中的「禁用本会话」。停用入站归档、轮中和轮末小切、折叠提示及提交。仍可用 `read` 和 `find` 回查，宿主原生压缩保持可用。 |
+| `/live-compact enable` | 启用本会话。原有冻结状态和策略保持不变，已冻结时另用 `/live-compact unfreeze` 恢复。 |
 | `/live-compact preset latest` | 切换当前会话的预设。也可将 `latest` 换成 `paper-v1` 或 `experimental`。 |
 | `/live-compact preset inherit` | 清除当前会话的策略覆盖，重新跟随插件设置。 |
 | `/live-compact freeze` | 等同于面板中的 **暂停压缩**。保留已有卡片和摘要，暂停新的入站归档、本地小切、折叠提示和提交。仍可回查原文，宿主原生压缩保持可用。 |
 | `/live-compact unfreeze` | 在当前表面上恢复处理。 |
 
-命令需要宿主提供命令服务。面板与命令共用一份会话状态。冻结和预设覆盖保存在该会话的 Shadow 目录，重新加载后继续生效。预设按会话覆盖、插件设置 `penroPreset`、`SPINE_PENRO_PRESET`、`PENRO_PRESET`、默认值 `latest` 的顺序解析。设置页的 `activeWorkHysteresis` 接受正数，默认 2。
+命令需要宿主提供命令服务。面板与命令共用一份会话状态。启用状态、冻结和预设覆盖保存在该会话的 Shadow 目录，重新加载后继续生效。预设按会话覆盖、插件设置 `penroPreset`、`SPINE_PENRO_PRESET`、`PENRO_PRESET`、默认值 `latest` 的顺序解析。设置页的 `activeWorkHysteresis` 接受正数，默认 2。
 
 在 DSH 0.4 打开「插件 → 我的 → dsh-live-compact → 设置」。插件详情页 `plugins.bundle.config` 与组件入口 `plugins.row.config` 共用同一份草稿（#147）。高级设置按入站归档与阶段折叠、小切限制与冷却、大压缩与重试分组。`penroPreset` 和 `activeWorkHysteresis` 都在第一组。
 
@@ -281,7 +285,7 @@ dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 各自宿主实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <=0.4.0`，headless / 网页端 / 桌面端) | `v1.3.0` | 默认融合动态归档、本地小切和阶段折叠，支持 `repair-v4` 修复旧会话 | `dsh plugin --profile headless add dsh-live-compact@1.3.0` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
+| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <=0.4.0`，headless / 网页端 / 桌面端) | `v1.3.1` | 默认融合动态归档、本地小切和阶段折叠，支持 `repair-v4` 修复旧会话 | `dsh plugin --profile headless add dsh-live-compact@1.3.1` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
 | **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.3.0` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 0.1.8 历史实测，整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
 
 > DSH 每组含四模型的 80 场前端构建和 24 场后端排障。Pi 使用三模型 WebUniverse 固定 20 题，每组连续运行并持久化会话。任务集和会话方式不同，绝对通过率不宜跨宿主比较。
@@ -445,11 +449,11 @@ Issue #19 里下一轮输入回到 21 万到 24 万、前缀被打掉的那一�
 
 默认停切线是 65 万 token。轮中小切要求预计净减量覆盖预计重写量，并受频率和累计预算限制。轮末维护可以连切，重写量按第一刀后需重写的后缀减去后续各刀净减量估算，下限为零，每次维护只记一次。
 
-轮末批次净减下限（可选）：高级设置 → 小切限制与冷却 `turnEndMinGain`，默认 `0` 沿用原调度。正整数（例如 `2000`）在轮末第一刀之前生效，本地和代理也遵守显式设置。`chunkMin` 看原段大小；这里复用已有候选规划，扣除各张卡片的提示与原文指针，累计互不重叠的预计净减，整批只计一次后缀重写。只有预计净减为正、低于设定值且预计重写更大时才考虑等下次正常维护。第一刀很小、后续还有足够收益的批次仍可执行。后续每一刀仍按实际会话重新选段、校验。
+轮末批次净减下限（可选）：高级设置 → 小切限制与冷却 `turnEndMinGain`。留空时，启用缓存计价的路由在余量充足时推迟预计重写量超过净减量 8 倍的批次。无 HTTP 地址的 `antigravity*`、`workbuddy*` 及已观察到有效缓存读写的未知地址路由也适用。窗口预算未知时只在低于 48,000 token 时启动此保护。显式 `0` 关闭推迟。正整数（例如 `2000`）在轮末第一刀之前生效，本地和代理也遵守显式设置。`chunkMin` 看原段大小；这里复用已有候选规划，扣除各张卡片的提示与原文指针，累计互不重叠的预计净减，整批只计一次后缀重写。只有预计净减为正、低于设定值且预计重写更大时才考虑等下次正常维护。第一刀很小、后续还有足够收益的批次仍可执行。后续每一刀仍按实际会话重新选段、校验。
 
 如果一个较窄的长读候选和普通计划都能达到 `keepRoundTokens` 停止线，且长读候选位于原候选内、保留更多前缀并减少重写，可优先选择它。开启 `SPINE_CARD_USAGE=1` 时保留原排序。部分重叠、还有无法定价的尾段时不猜测收益。
 
-只有路由一致、窗口和输出预留明确，当前用量加上本轮增长量与设定值中较大者仍低于宿主压力线和停切线时，才采用上述调度。等待切换模型或余量不足时走原流程。推迟不写小切备份；已有决策日志记 `phase=cut-skip`、`trigger=turn-end`、`reason=turn-end-low-gain`、`plannedCuts`、`estimatedSaved` 和 `estimatedRewrite`。日志中的 `configuredTurnEndMinGain`、`effectiveTurnEndMinGain` 和 `gainGuardReason` 分别说明配置值、生效值和判断原因。这些估算不代表实际费用。
+显式设置正整数时，只有路由一致、窗口和输出预留明确，当前用量加上本轮增长量与设定值中较大者仍低于宿主压力线和停切线时，才采用上述调度。等待切换模型或余量不足时走原流程。推迟不写小切备份；已有决策日志记 `phase=cut-skip`、`trigger=turn-end`、`reason=turn-end-low-gain`、`plannedCuts`、`estimatedSaved` 和 `estimatedRewrite`。日志中的 `configuredTurnEndMinGain`、`effectiveTurnEndMinGain` 和 `gainGuardReason` 分别说明配置值、生效值和判断原因。这些估算不代表实际费用。
 
 提交小切前重新检查 checkpoint、用户边界和工具配对；等待期间出现的新消息也会重新检查。
 
@@ -537,7 +541,7 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 | `SPINE_KEEP_ROUNDS` | 3 | 原处保留的最近已结束工具轮数，至少 1 轮；旧非法值回退。 |
 | `SPINE_KEEP_ROUND_TOKENS` | 32000 | 云端收尾的停止线；最近 3 个已结束工具轮始终留在原文。 |
 | `SPINE_CHUNK_MIN` | 1000 | 一刀至少包含的 token 数。 |
-| `SPINE_TURN_END_MIN_GAIN` | 0 | 轮末批次的预计净减下限（含本地和代理）；正整数启用，显式设置优先。 |
+| `SPINE_TURN_END_MIN_GAIN` | 自动 | 轮末批次的预计净减下限（含本地和代理）。显式 0 关闭推迟，正整数覆盖默认倍率保护。 |
 | `SPINE_CHUNK_MAX` | 32000（`RAIL_TOKENS`） | 一刀最多包含的 token 数，也是指针阈值的默认值。 |
 | `SPINE_COOLDOWN_MS` | 0 | 官方压缩后的额外时间窗口；仅正数开启，未设置、空串、非数字、0 或负数均关闭。 |
 | `SPINE_SHADOW_DIR` | `~/.dsh/compaction-spine/shadow` | 备份目录；设了 `DSH_HOME` 时以它替代 `~/.dsh`。 |
@@ -571,6 +575,8 @@ Windows 会重新设置备份访问权限，失败时停止写备份并保留原
 每个新的 `compact-checkpoint` 只让下一次小切跳过一次，`spine-checkpoint` 不触发这个跳过。
 
 `gate.js` 的官方压缩预设默认使用 `thresholdRatio: 0.8`、`headroomTokens: 65536`、`retainTokens: 8192`，可在启动前用对应环境变量覆盖。这些数值只管官方大压缩，不改小切切点。DSH 0.4.0-alpha.1 默认引用近期对话，需在宿主配置中开启 `retainTail` 才会按 `retainTokens` 或 `retainRatio` 保留尾部原文。
+
+子代理的原生自动压缩由 DSH 按所用预设和模型计算。接管的预设继承根配置 `thresholdRatio`，预设显式值优先，匹配的 `modelPolicies` 可进一步覆盖。插件没有子代理专用的 `0.25` 默认值，也不读取 `compactRatio` 或 `autoCompactThreshold`。触发线为 `floor(min(contextWindow × thresholdRatio, contextWindow − 输出预留 − headroomTokens))`。例如窗口为 200,000、比例为 0.25 时，若预留空间允许，50,000 token 触发。修改后需重新加载相应预设。
 
 云端默认仍是 `0.8`、`65536`、`8192`，不按地址改小。TUI 的 `/settings` 没有这一项。`cordis.patch.yml` 本身不插值环境变量；未显式填写的字段由引擎按环境变量和默认值补齐。若直接在配置块填写，显式值优先，例如：
 
