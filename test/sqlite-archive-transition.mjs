@@ -303,6 +303,12 @@ test("interrupted post-activation cleanup is resumable without double counting o
   assert.equal(first.ok, true, JSON.stringify(first));
   const beforeEntries = archiveEntries(root).map(entry => ({ path: entry.path, size: entry.size }));
 
+  // A crash before cleanup has not committed the final flag. Reopen the connection.
+  const interrupt = () => {
+    openSqliteStore(root).prepare("DELETE FROM meta_kv WHERE key = 'archives_migration_complete'").run();
+    closeAllSqliteStores();
+  };
+  interrupt();
   // Simulate a crash before unlink finished: copy old sources back from the verified backup.
   const restore = (rel) => {
     const dst = join(root, rel);
@@ -342,6 +348,7 @@ test("interrupted post-activation cleanup is resumable without double counting o
   }
 
   // A leftover disk file whose bytes differ from the database is never deleted.
+  interrupt();
   const foreignAbs = join(root, "sess-a", "cut-77-12345678.txt");
   writeFileSync(foreignAbs, "new or conflicting disk content");
   const conflict = await migrateLegacyArchivesToSqlite(root);

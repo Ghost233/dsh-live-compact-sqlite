@@ -1,3 +1,9 @@
+> **10.3.3 · 仅按请求在下次 Host 启动时接管归档**
+
+仅当已为指定数据库登记下一次启动请求时，插件才在新 Host 中启动独立迁移线程。发起请求的进程不会在线迁移。旧进程必须退出，其他写入者必须停用。迁移时当前插件暂停压缩和决策追加，数据库备份、分批导入、内容核对和清理在工作线程中完成。不能同时运行手动迁移或回退工具。
+
+`archives_ready=1` 表示归档读取已切换。`archives_migration_complete=1` 才表示归档已核验、旧文件已清理，且容量核对通过。完成后每个数据库连接只在首次打开时加载状态，不再启动迁移或在普通读写时重复检查旧版表结构。若失败，保留请求并暂停压缩，下一次启动可重试；冲突和未知持有者需要先核查。未登记请求的旧库保持下文的离线接管行为。
+
 > **10.3.2 · 归档接管与容量计量**
 
 普通安装保留原有原文 SQLite 和文件归档组合。已运行的旧库不会在启动时自动迁移切片和归档。归档接管须安排离线维护，全部旧版 Host、Worker 和其他写入者退出后再操作，后续所有写入者须支持同一数据库版本。不要用单进程环境变量绕过检查，也不要在同一个目录混跑文件版。
@@ -42,11 +48,11 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 >
 > **个人版安装与版本**
 >
-> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.3.2`** 基于上游 `1.3.0`，支持离线接管归档与决策日志，使用事务计量容量，保留原有压缩策略），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
+> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.3.3`** 基于上游 `1.3.0`，支持离线接管归档与决策日志，使用事务计量容量，保留原有压缩策略），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
 >
-> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.3.2/dsh-live-compact-10.3.2.tgz
+> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.3.3/dsh-live-compact-10.3.3.tgz
 > - **Station 桌面端**：下载 `.tgz` 在插件设置中离线安装，或在插件管理中将 `dsh-live-compact` 依赖指定为上述 URL。
-> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.3.2/dsh-live-compact-10.3.2.tgz`
+> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.3.3/dsh-live-compact-10.3.3.tgz`
 >
 > 安装后无需任何配置，默认使用 SQLite。
 >

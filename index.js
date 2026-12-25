@@ -30,6 +30,7 @@ import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId
 import { captureOwnedToolResult, contentHash, PRUNE_MARKER, prunedTextContradictsOriginal, rawExcerptText, rawName, rawRecordExists, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
 import { closeAllSqliteStores, isSqliteManagedDir, isSqliteUnavailableDir, sqliteReadCursor, sqliteWriteCursor } from "./sqlite-store.js";
 import { sqliteMigrationHold } from "./sqlite-migrate.js";
+import { startArchiveUpgrade } from "./sqlite-startup.js";
 import { archiveReady, archiveStat } from "./sqlite-archive.js";
 import {
   ensureShadowDir,
@@ -2536,7 +2537,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
 
   registerLifecycle(ctx, strictActivation) {
     try {
+      this.archiveUpgrade = startArchiveUpgrade(shadowDirectory(), ctx.logger);
       ctx.effect(() => async () => {
+        await this.archiveUpgrade?.done;
         await Promise.allSettled([...this.pendingCuts, ...this.pendingCaptures, ...this.pendingCatchupJobs]);
         this.restorePruneGuard();
         await retireAllShadowWorkers();
@@ -2706,13 +2709,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   standDown() {
-    if (sqliteMigrationHold(shadowDirectory(), this.ctx?.logger)) return true;
+    if (this.archiveUpgrade?.hold || sqliteMigrationHold(shadowDirectory(), this.ctx?.logger)) return true;
     const peers = activeCompactionPeers(this.ctx);
     if (peers.length) warnCompactionStandDown(this.ctx);
     return peers.length > 0;
   }
 
   recordDecision(state, record = {}) {
+    if (this.archiveUpgrade?.hold) return false;
     const key = state?.key || DEFAULT_KEY;
     const session = liveAgentOf(state)?.session;
     return appendDecision(shadowDirectory(), { sid: key, ...record }, this.shadowProtection(state, session));

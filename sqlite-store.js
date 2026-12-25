@@ -151,6 +151,25 @@ export function openSqliteStore(root, { create = true } = {}) {
   return storeEntry(canonDir(root), create)?.db ?? null;
 }
 
+// Only a verified final cutover can bypass legacy probes. The cache belongs
+// to the open connection, never to a path that could later be reused.
+const completed = new WeakMap();
+export function archivesComplete(db) { return completed.has(db); }
+export function completedRoot(root) {
+  if (!root || sqliteDisabledByEnv()) return false;
+  const entry = connections.get(canonDir(root));
+  return !!entry && completed.has(entry.db);
+}
+export function rememberCompletion(db) {
+  const meta = Object.fromEntries(db.prepare("SELECT key,value FROM meta_kv WHERE key IN ('schema_version','archives_ready','archives_migration_complete','ready')").all().map(row=>[row.key,row.value]));
+  if (meta.archives_migration_complete !== "1") return false;
+  if (meta.schema_version !== ARCHIVE_SCHEMA_VERSION || meta.archives_ready !== "1" || meta.ready !== "1") throw new Error("inconsistent archive completion flag");
+  const schema = sqliteArchiveSchema(db);
+  if (!schema.complete) throw new Error("incomplete archive ledger at cutover");
+  completed.set(db, Object.freeze(schema));
+  return true;
+}
+
 function storeEntry(canonical, create) {
   const cached = connections.get(canonical);
   if (cached) return cached;
@@ -162,13 +181,14 @@ function storeEntry(canonical, create) {
     const connection = new DatabaseSync(sqliteDbPath(canonical));
     try {
       initializeStore(connection);
+      rememberCompletion(connection);
       return connection;
     } catch (error) {
       try { connection.close(); } catch {}
       throw error;
     }
   });
-  const entry = { db };
+  const entry = { db, ready: completed.has(db) };
   connections.set(canonical, entry);
   return entry;
 }
@@ -220,6 +240,7 @@ function initializeStore(db) {
 
 // Read-only inspection of the archive extension. Never creates or upgrades.
 export function sqliteArchiveSchema(db) {
+  if (completed.has(db)) return completed.get(db);
   const rows = db.prepare("SELECT type, name FROM sqlite_schema WHERE type IN ('table', 'trigger')").all();
   const tables = new Set(rows.filter(row => row.type === "table").map(row => row.name));
   const triggers = new Set(rows.filter(row => row.type === "trigger").map(row => row.name));
@@ -299,6 +320,7 @@ export function sqliteStoreReady(root) {
   const canonical = canonDir(root);
   try {
     const db = openSqliteStore(canonical);
+    if (completed.has(db)) return true;
     const ready = db.prepare("SELECT value FROM meta_kv WHERE key = 'ready'").get()?.value === "1";
     if (ready) confirmSqliteReady(canonical);
     return ready;

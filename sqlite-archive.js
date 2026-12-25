@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import {
-  ARCHIVE_SCHEMA_VERSION,
+  ARCHIVE_SCHEMA_VERSION, archivesComplete, completedRoot, rememberCompletion,
   canonicalSessionDir,
   contentSha256,
   openSqliteStore,
@@ -241,9 +241,11 @@ export function archiveReady(root) {
   if (!root || typeof root !== "string") return false;
   if (sqliteDisabledByEnv()) return false;
   const dir = cleanDir(root);
+  if (completedRoot(dir)) return true;
   if (!existsSync(sqliteDbPath(dir))) return false;
   const db = openSqliteStore(dir, { create: false });
   if (!db) return false;
+  if (archivesComplete(db)) return true;
   const {version, marker} = db.prepare(`SELECT
     (SELECT value FROM meta_kv WHERE key = 'schema_version') AS version,
     (SELECT value FROM meta_kv WHERE key = 'archives_ready') AS marker`).get();
@@ -255,6 +257,17 @@ export function archiveReady(root) {
   if (marker !== "1") throw integrityError("archive schema version 2 requires archives_ready=1");
   if (!sqliteArchiveSchema(db).complete) throw integrityError("archive schema is incomplete");
   return true;
+}
+
+export function finishArchiveMigration(root) {
+  if (!archiveReady(root)) throw integrityError("archive not activated");
+  const db = openSqliteStore(root, {create:false});
+  withSqliteTx(db, () => {
+    verifyArchiveForActivation(db, sqliteCanonicalDir(root));
+    if (db.prepare("SELECT value FROM meta_kv WHERE key = 'ready'").get()?.value !== "1") throw integrityError("raw not ready");
+    db.prepare("INSERT OR REPLACE INTO meta_kv(key,value) VALUES ('archives_migration_complete','1')").run();
+  }, "migration-complete");
+  rememberCompletion(db);
 }
 
 export function activateArchives(root) {

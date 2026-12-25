@@ -2,9 +2,9 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSy
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { setImmediate as nextTick } from "node:timers";
 import { archiveMaintenanceBusy, isLiveOtherSessionOwner, sessionDir } from "./shadow.js";
-import { archiveEntries, archiveName, archivePut, archiveRead, archiveReady, activateArchives } from "./sqlite-archive.js";
+import { archiveEntries, archiveName, archivePut, archiveRead, archiveReady, activateArchives, finishArchiveMigration } from "./sqlite-archive.js";
 import {
-  BUSY_REASON, sqliteRawName, canonicalSessionDir, contentSha256, hasLegacyData, legacySessionFiles,
+  BUSY_REASON, archivesComplete, completedRoot, sqliteRawName, canonicalSessionDir, contentSha256, hasLegacyData, legacySessionFiles,
   markSqliteStoreReady, openSqliteStore, sqliteBusy, sqliteDisabledByEnv, sqliteStoreReady, withSqliteTx,
   RAW_NAME_RE as RAW_RE, JOURNAL_RE, CURSOR_RE,
 } from "./sqlite-store.js";
@@ -300,6 +300,7 @@ export function migrateLegacyToSqlite(root, { logger } = {}) {
 
 export function sqliteMigrationHold(root, logger) {
   if (!root || sqliteDisabledByEnv()) return false;
+  if (completedRoot(root)) return false;
   const canonical = resolve(root);
   try {
     const deadline = retryAfter.get(canonical);
@@ -621,6 +622,8 @@ async function activateArchiveStore(root) {
 
 async function runArchiveUpgrade(root, { logger } = {}) {
   if (sqliteDisabledByEnv()) return { ok: false, reason: "sqlite-disabled" };
+  const existing = openSqliteStore(root,{create:false});
+  if (existing && archivesComplete(existing)) return {ok:true, alreadyReady:true, complete:true, cleaned:0, migrated:0};
   if (archiveMaintenanceBusy(root) || hasActiveLegacyWriters(root)) return { ok: false, reason: "active-writer" };
   let ready;
   try {
@@ -710,6 +713,13 @@ export function migrateLegacyArchivesToSqlite(root, { logger } = {}) {
   const canonical = resolve(root);
   if (archiveRunning.has(canonical)) return archiveRunning.get(canonical);
   const p = runArchiveUpgrade(canonical, { logger })
+    .then(result => {
+      if (!result.ok || result.complete) return result;
+      if (archiveMaintenanceBusy(canonical) || hasActiveLegacyWriters(canonical)) return {ok:false, reason:"active-writer"};
+      if (scanArchiveSources(canonical).length) return {ok:false, reason:"cleanup-incomplete"};
+      finishArchiveMigration(canonical);
+      return {...result, complete:true};
+    })
     .catch((error) => {
       if (error?.reason) {
         return { ok: false, reason: error.reason, ...(error.file ? { file: error.file } : {}),
