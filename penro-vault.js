@@ -349,6 +349,31 @@ export function readArchive(session, args, estimate, origin, onContent, options 
   const fits = () => estimate(JSON.stringify(details
     ? { ...result, pageHits: 16000, nextMatchColumn: text.length, nextColumn: text.length, nextOffset: end }
     : result)) <= 3900;
+  // Try complete short rows with their real cursor. A nonmonotonic meter can
+  // make us conservative, but finish() always remeasures the actual response.
+  if (!query && !column) {
+    const count = Math.min(limitRows, end - offset + 1);
+    const rows = lines.slice(0, count);
+    if (count > 1 && rows.reduce((n, s) => n + s.length, 0) <= 16000) {
+      const candidates = rows.map((text, i) => ({line: offset + i, text}));
+      const take = n => {
+        result.lines = candidates.slice(0, n);
+        result.nextOffset = offset + n <= end ? offset + n : null;
+      };
+      let low = 0, high = count;
+      take(count);
+      if (fits()) return finish();
+      while (high - low > 1) {
+        const mid = Math.floor((low + high) / 2);
+        take(mid);
+        if (fits()) low = mid;
+        else high = mid;
+      }
+      take(low);
+      if (low) return finish();
+      result.nextOffset = null;
+    }
+  }
   if (!options?.preciseQuery && !details) {
     for (let i = offset - 1; i < end; i++) {
       const line = lines[i - base];

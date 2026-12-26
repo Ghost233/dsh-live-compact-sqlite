@@ -407,3 +407,19 @@ test("plain pages retain absolute offsets, CRLF and a trailing empty line in lar
     assert.throws(() => read({offset:50003}));
   }
 });
+
+test("ordinary short rows use a bounded number of full-page estimates without shrinking results", async t => {
+  const x = await setup(t);
+  x.begin();
+  await ingress(x, "many-short", Array(5000).fill("example short line").join("\n"));
+  const target = "ingress:many-short";
+  for (const limit of [160, 500]) {
+    let calls = 0;
+    const meter = s => { calls++; return Math.ceil(s.length / 4); };
+    const page = readArchive(x.session, {target, limit}, meter);
+    assert.ok(page.lines.length >= Math.min(limit, 350));
+    assert.equal(page.nextOffset, page.lines.length + 1);
+    assert.ok(JSON.stringify(page).length <= 15600);
+    assert.ok(calls < 16, `estimates: ${calls}`);
+  }
+});
