@@ -353,3 +353,57 @@ test("precise query: off by default and volatile toggle ON/OFF cleanly restores 
   const off2 = await x.context({ action: "read", target, query: "NEEDLE" });
   assert.deepEqual(off2, off1);
 });
+
+test("final cursor counts against the budget on ordinary and precise pages", async t => {
+  const x = await setup(t);
+  x.begin();
+  await ingress(x, "axxxx", Array(15000).fill("example short line").join("\n"));
+  const meter = x.controller().estimate;
+  for (const preciseQuery of [false, true]) {
+    const args = { target: "ingress:axxxx", offset: 10000, limit: 360 };
+    const page = readArchive(x.session, args, meter, undefined, undefined, { preciseQuery });
+    assert.ok(meter(JSON.stringify(page)) <= 3900);
+    assert.ok(page.lines.length >= 359);
+    assert.equal(page.nextOffset, page.lines.at(-1).line + 1);
+    const next = await x.context({ ...args, action: "read", offset: page.nextOffset });
+    assert.equal(next.lines[0].line, page.nextOffset);
+  }
+});
+
+test("column cursor overhead never breaks a continuous original or an anchored match", async t => {
+  const x = await setup(t);
+  x.begin();
+  const text = "a".repeat(65000) + "MATCH" + "😀".repeat(30000);
+  await ingress(x, "cursor-long", text);
+  const target = "ingress:cursor-long";
+  const meter = s => s.includes('"nextColumn"') ? s.length + 1800 : s.length;
+  for (const preciseQuery of [false, true]) {
+    const page = readArchive(x.session, {target}, meter, undefined, undefined, {preciseQuery});
+    assert.ok(meter(JSON.stringify(page)) <= 3900);
+    assert.ok(page.nextColumn > 0);
+    assert.equal(page.lines[0].text, text.slice(0, page.nextColumn));
+  }
+  const match = readArchive(x.session, {target, query: "MATCH"}, meter, undefined, undefined, {preciseQuery:true});
+  assert.ok(meter(JSON.stringify(match)) <= 3900);
+  assert.ok(match.lines[0].text.includes("MATCH"));
+  assert.equal(match.nextColumn, match.lines[0].column + match.lines[0].text.length);
+});
+
+test("plain pages retain absolute offsets, CRLF and a trailing empty line in large archives", async t => {
+  const x = await setup(t);
+  x.begin();
+  const text = "line\r\n".repeat(50000) + "末行😀\n";
+  await ingress(x, "range", text);
+  const target = "ingress:range";
+  for (const preciseQuery of [false, true]) {
+    const read = args => readArchive(x.session, {target, ...args}, x.controller().estimate, undefined, undefined, {preciseQuery});
+    const first = read({offset:50000, limit:1});
+    assert.equal(first.totalLines, 50002);
+    assert.deepEqual(first.lines, [{line:50000, text:"line\r"}]);
+    assert.equal(first.nextOffset, 50001);
+    const last = read({offset:first.nextOffset});
+    assert.deepEqual(last.lines, [{line:50001, text:"末行😀"}, {line:50002, text:""}]);
+    assert.equal(last.nextOffset, null);
+    assert.throws(() => read({offset:50003}));
+  }
+});

@@ -327,7 +327,8 @@ export function readArchive(session, args, estimate, origin, onContent, options 
         break;
       }
       const start = i === offset - 1 ? column : 0;
-      const row = { line: i + 1, text: lines[i].slice(start, start + 16000) };
+      const endColumn = snapEnd(lines[i], start, Math.min(lines[i].length, start + 16000));
+      const row = { line: i + 1, text: lines[i].slice(start, endColumn) };
       result.lines.push(row);
       if (start + row.text.length < lines[i].length || !fits()) {
         result.nextOffset = i + 1;
@@ -342,8 +343,7 @@ export function readArchive(session, args, estimate, origin, onContent, options 
         break;
       }
     }
-    if (source && result.lines.some(row => row.text.length)) onContent?.(source);
-    return result;
+    return finish();
   }
   for (let i = offset - 1; i < end; i++) {
     const line = lines[i];
@@ -385,7 +385,48 @@ export function readArchive(session, args, estimate, origin, onContent, options 
       }
     }
   }
-  if (details) {
+  return finish();
+
+  function finish() {
+    // Cursor digits and match metadata can change the price of the last page.
+    const withinBudget = () => {
+      if (details) updateHits();
+      return estimate(JSON.stringify(result)) <= 3900;
+    };
+    while (!withinBudget()) {
+      if (result.lines.length > 1) {
+        result.nextOffset = result.lines.pop().line;
+        delete result.nextColumn;
+        continue;
+      }
+      const row = result.lines[0];
+      if (!row?.text) denied();
+      if (query && row.column != null && !(row.line === offset && column > 0)) {
+        trimAnchoredRow(row, query, () => {
+          const next = row.column + row.text.length;
+          if (next < lines[row.line - 1].length) {
+            result.nextOffset = row.line;
+            result.nextColumn = next;
+          } else {
+            delete result.nextColumn;
+            result.nextOffset = row.line < end ? row.line + 1 : null;
+          }
+          return withinBudget();
+        }, find);
+      } else {
+        const start = row.column ?? (row.line === offset ? column : 0);
+        const end = snapEnd(row.text, 0, Math.floor(row.text.length / 2));
+        if (!end) denied();
+        row.text = row.text.slice(0, end);
+        result.nextOffset = row.line;
+        result.nextColumn = start + end;
+      }
+    }
+    if (source && result.lines.some(row => row.text.length)) onContent?.(source);
+    return result;
+  }
+
+  function updateHits() {
     result.pageHits = 0;
     result.nextMatchColumn = null;
     for (const row of result.lines) {
@@ -403,12 +444,7 @@ export function readArchive(session, args, estimate, origin, onContent, options 
         if (next >= 0) result.nextMatchColumn = start + next;
       }
     }
-    if (estimate(JSON.stringify(result)) > 3900) denied();
   }
-  // Report the verified source, not the spelling of its alias. Empty searches
-  // and navigation pages are not evidence of discarded work being needed.
-  if (source && result.lines.some(row => row.text.length)) onContent?.(source);
-  return result;
 }
 
 const isHighSurrogate = (text, index) => { const u = text.charCodeAt(index); return u >= 0xd800 && u <= 0xdbff; };
@@ -431,7 +467,10 @@ function trimAnchoredRow(row, query, fits, find) {
       row.column += shift;
       continue;
     }
-    if (hit >= 0 && current > floor && next < floor) next = floor;
+    if (hit >= 0 && next < floor) {
+      if (current === floor) denied();
+      next = floor;
+    }
     if (next < 1) denied();
     const end = snapEnd(row.text, 0, next);
     if (end < 1) denied();

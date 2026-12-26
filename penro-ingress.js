@@ -64,15 +64,42 @@ function touchesVault(name, args) {
   return false;
 }
 
-function structured(text, lines) {
+function jsonFailure(value) {
+  if (!value || typeof value !== "object") return;
+  const error = value.error ?? value.failure ?? (Array.isArray(value.errors) ? value.errors[0] : undefined);
+  if (typeof error === "string" && error.trim() && !/^(?:0|false|none|null)$/i.test(error.trim())) return error;
+  if (typeof error?.message === "string" && error.message.trim()) return error.message;
+  const severe = typeof value.level === "string" && /^(?:error|fatal|critical)$/i.test(value.level);
+  if (severe || (Number.isFinite(value.failed) && value.failed > 0)) {
+    if (typeof value.message === "string" && value.message) return value.message;
+    return severe ? `level=${value.level}` : `failed=${value.failed}`;
+  }
+}
+
+function structured(text, lines, settings) {
   if (!/^\s*[[{]/.test(text)) return;
-  const sample = (v) => JSON.stringify(v).slice(0, 500);
-  const keys = (v) => Object.keys(v).slice(0, 32).join(", ").slice(0, 500);
+  const enhanced = settings.precisePreview || settings.multiDiagnostics;
+  const maxExamples = settings.multiDiagnostics ? 3 : 1;
+  const diagnostics = new Map();
+  const collect = (value, position) => {
+    const failure = jsonFailure(value);
+    if (!failure || diagnostics.size >= maxExamples) return;
+    const snippet = sliceSafe(failure, 0, 200);
+    if (!diagnostics.has(snippet)) diagnostics.set(snippet, position);
+  };
+  const suffix = () => Array.from(diagnostics, ([message, pos]) => `\n[diagnostic @ ${pos}] ${message}`).join("");
+  const sample = (v) => sliceSafe(JSON.stringify(v) ?? "", 0, 500);
+  const keys = (v) => sliceSafe(Object.keys(v).slice(0, 32).join(", "), 0, 500);
   try {
     const obj = JSON.parse(text);
-    if (Array.isArray(obj))
-      return `JSON array (${obj.length})\nFirst: ${sample(obj[0])}\nLast: ${sample(obj.at(-1))}`;
-    return `JSON object keys: ${keys(obj)}\nSample: ${text.trimStart().slice(0, 1000)}`;
+    if (Array.isArray(obj)) {
+      if (enhanced) {
+        for (let i = 0; i < obj.length && diagnostics.size < maxExamples; i++) collect(obj[i], `index ${i}`);
+      }
+      return `JSON array (${obj.length})${suffix()}\nFirst: ${sample(obj[0])}\nLast: ${sample(obj.at(-1))}`;
+    }
+    if (enhanced) collect(obj, "root");
+    return `JSON object keys: ${keys(obj)}${suffix()}\nSample: ${sliceSafe(text.trimStart(), 0, 1000)}`;
   } catch {}
   const records = lines.filter((s) => s.trim());
   if (records.length < 2) return;
@@ -84,18 +111,34 @@ function structured(text, lines) {
       )
     )
       return;
-    return `NDJSON (${records.length} records) keys: ${keys(first)}\nFirst: ${records[0].slice(0, 700)}\nLast: ${records.at(-1).slice(0, 700)}`;
+    // Check record shape without parsing every row. Never renumber blank lines.
+    if (enhanced) {
+      let remaining = 1024 * 1024, attempts = 32;
+      for (const [index, raw] of lines.entries()) {
+        const line = raw.trim();
+        if (!line) continue;
+        if (!line.startsWith("{") || !line.endsWith("}")) return;
+        if (diagnostics.size === maxExamples || attempts <= 0 || line.length > remaining ||
+            !/"(?:error|errors|failure|failed)"\s*:\s*(?!\s|false|null|0\b|\[\s*\]|"")|"level"\s*:\s*"(?:error|fatal|critical)"/i.test(line)) continue;
+        attempts--;
+        remaining -= line.length;
+        collect(JSON.parse(line), `line ${index + 1}`);
+      }
+    }
+    const sampled = enhanced && records.length > 32 ? " [sampled]" : "";
+    return `NDJSON (${records.length} records) keys: ${keys(first)}${sampled}${suffix()}\nFirst: ${sliceSafe(records[0], 0, 700)}\nLast: ${sliceSafe(records.at(-1), 0, 700)}`;
   } catch {}
 }
 
 function stockExcerpt(lines, headLimit) {
-  const head = lines.slice(0, 30).join("\n").slice(0, headLimit);
-  const tail = lines.slice(-35).join("\n").slice(-1750);
+  const head = sliceSafe(lines.slice(0, 30).join("\n"), 0, headLimit);
+  const last = lines.slice(-35).join("\n");
+  const tail = sliceSafe(last, Math.max(0, last.length - 1750), last.length);
   const error = lines.findIndex((line) => stockDiagnostic.test(line));
   const parts = [head];
   if (error >= 0) {
     const at = lines[error].search(stockDiagnostic);
-    parts.push(`[first error @ line ${error + 1}] ${lines[error].slice(Math.max(0, at - 150), at + 450)}`);
+    parts.push(`[first error @ line ${error + 1}] ${sliceSafe(lines[error], Math.max(0, at - 150), at + 450)}`);
   }
   parts.push(
     lines.length > 65 ? `[omitted lines 31–${lines.length - 35}, edges may be clipped]` : "[middle omitted]",
@@ -131,10 +174,27 @@ function mixedOutline(lines) {
   return [...patches, ...records].join("\n");
 }
 
+// Excerpt widths are measured after ANSI removal. Archive columns refer to raw UTF-16.
+function rawColumn(line, visible) {
+  if (!line.includes("\x1b")) return visible;
+  let column = visible;
+  for (const match of line.matchAll(ansi)) {
+    if (match.index > column) break;
+    column += match[0].length;
+  }
+  return column;
+}
+
 function preciseExcerpt(lines, multiple, headLimit) {
   const head = sliceSafe(lines.slice(0, 30).map(stripAnsi).join("\n"), 0, headLimit);
   const tailJoined = lines.slice(-35).map(stripAnsi).join("\n");
   const tail = tailJoined.length > 1750 ? sliceSafe(tailJoined, tailJoined.length - 1750, tailJoined.length) : tailJoined;
+  const prefix = head.split("\n"), suffix = tail.split("\n");
+  const left = prefix.length - 1, right = lines.length - suffix.length;
+  const from = rawColumn(lines[left], prefix.at(-1).length);
+  const to = rawColumn(lines[right], stripAnsi(lines[right]).length - suffix[0].length);
+  if (left > right || (left === right && from >= to)) return lines.map(stripAnsi).join("\n");
+  const gap = `[omitted [L${left + 1}:C${from}, L${right + 1}:C${to}) UTF-16, zero-based columns]`;
   let firstWeak = null;
   const examples = new Map();
   let strongLines = 0;
@@ -173,10 +233,7 @@ function preciseExcerpt(lines, multiple, headLimit) {
     const snippet = `${start > 0 ? "… " : ""}${sliceSafe(line, start, end)}${end < line.length ? " …" : ""}`;
     parts.push(`[${label} @ line ${hit.line + 1}] ${snippet}`);
   }
-  parts.push(
-    lines.length > 65 ? `[omitted lines 31–${lines.length - 35}, edges may be clipped]` : "[middle omitted]",
-    tail,
-  );
+  parts.push(gap, tail);
   return parts.join("\n");
 }
 
@@ -285,7 +342,7 @@ function pressureCandidate(exec, result, text, dispatches) {
 }
 
 export function previewBody(text, lines, isError, settings) {
-  const structuredBody = !isError && structured(text, lines);
+  const structuredBody = !isError && structured(text, lines, settings);
   if (structuredBody) return structuredBody;
   const outline = settings.mixedPreview && mixedOutline(lines);
   // Spend the head budget on the outline, retaining diagnostics and terminal output.

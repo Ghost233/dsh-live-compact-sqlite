@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { previewBody } from "../penro-ingress.js";
 import { setup } from "./helpers/hybrid.mjs";
 import { hybridSettings, engineConfig } from "../settings.js";
 
@@ -276,4 +277,44 @@ test("precise preview: off by default and volatile toggle ON/OFF cleanly restore
     const page = await x.context({ action: "read", target: `ingress:${id}#L6401` });
     assert.equal(page.lines[0].text, "Error: database locked");
   }
+});
+
+test("excerpt boundaries describe original UTF-16 gaps without repeating overlapping text", () => {
+  const preview = (text, precisePreview = true) => previewBody(text, text.split("\n"), false, { precisePreview });
+  assert.equal(preview("x".repeat(2000)), "x".repeat(2000));
+  const long = "a".repeat(1499) + "😀" + "x".repeat(10000);
+  assert.ok(preview(long, false).isWellFormed());
+  assert.match(preview("\x1b[31m" + long + "\x1b[0m"), /omitted \[L1:C1504, L1:C9756\)/);
+  const rows = Array.from({length:100}, (_,i) => String(i)).join("\r\n");
+  assert.match(preview(rows), /omitted \[L30:C3, L66:C0\)/);
+});
+
+test("structured samples keep original error positions and distinguish clean records", () => {
+  const rows = Array(100).fill('{"ok":true}');
+  rows[20] = "";
+  const show = (record, enabled = true) => {
+    rows[50] = record;
+    return previewBody(rows.join("\n"), rows, false, { precisePreview: enabled });
+  };
+  assert.match(show('{"error":"db locked"}'), /line 51\].*db locked/);
+  assert.match(show('{"level":"error","message":"timeout"}'), /line 51\].*timeout/);
+  assert.match(show("Error: test failed"), /line 51\].*test failed/);
+  assert.doesNotMatch(show("Error: test failed"), /NDJSON/);
+  const clean = show('{"error":null,"errors":[],"failed":0,"message":"ok"}');
+  assert.match(clean, /sampled/);
+  assert.doesNotMatch(clean, /diagnostic @/);
+  assert.doesNotMatch(show('{"error":"db locked"}', false), /sampled|db locked/);
+});
+
+test("enhanced preview points back to the exact archived ANSI and emoji boundary", async t => {
+  const x = await setup(t, { precisePreview: true });
+  x.begin();
+  const text = "\x1b[31m" + "a".repeat(1499) + "😀" + "x".repeat(210000) + "\x1b[0m";
+  const preview = (await ingress(x, "gap", text)).content[0].text;
+  const gap = /omitted \[L1:C(\d+), L1:C(\d+)\)/.exec(preview);
+  assert.ok(gap);
+  assert.equal(Number(gap[2]), text.length - 1754);
+  const page = await x.context({ action: "read", target: "ingress:gap", offset: 1, column: Number(gap[1]) });
+  assert.ok(page.lines[0].text.startsWith("😀"));
+  assert.equal(page.lines[0].text, text.slice(Number(gap[1]), page.nextColumn));
 });
