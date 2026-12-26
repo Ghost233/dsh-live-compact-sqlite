@@ -318,3 +318,20 @@ test("enhanced preview points back to the exact archived ANSI and emoji boundary
   assert.ok(page.lines[0].text.startsWith("😀"));
   assert.equal(page.lines[0].text, text.slice(Number(gap[1]), page.nextColumn));
 });
+
+test("adaptive preview responds once per recalled archive and respects cache prices", async t => {
+  const x = await setup(t, { adaptivePreview: true });
+  x.begin();
+  const text = Array.from({length:500}, (_,i) => i === 200 ? "Error: important" : "x".repeat(120)).join("\n");
+  const get = async id => (await ingress(x, id, text)).content[0].text;
+  const first = await get("adapt-one");
+  assert.match(first, /line 201\] Error: important/);
+  const args = {action:"read",target:"ingress:adapt-one",offset:201,limit:1};
+  await x.context(args);
+  const again = await get("adapt-two");
+  assert.ok(again.length > first.length);
+  await x.context(args);
+  assert.equal((await get("adapt-tri")).length, again.length);
+  x.controller().cacheWriteMultiplier = 4;
+  assert.ok((await get("adapt-exp")).length < again.length);
+});

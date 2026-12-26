@@ -272,7 +272,7 @@ test("shared capacity is optional, editable, and resettable in either settings s
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 36);
+  assert.equal(ui.fields().length, 37);
   const floor = ui.fields().find(field => field.id === "live-compact-turnEndMinGain");
   assert.equal(floor.numeric, true);
   assert.equal(floor.text, "");
@@ -436,7 +436,7 @@ test("localCut scenario guidance follows its field in both locales", () => {
   ui.dispose();
 });
 
-for (const name of ["localCut", "firstStepPrefix", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails", "sqliteZstd", "sqliteReclaim", "ingressOffload", "stageFold", "forceCurrentModel"]) {
+for (const name of ["localCut", "firstStepPrefix", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails", "adaptivePreview", "sqliteZstd", "sqliteReclaim", "ingressOffload", "stageFold", "forceCurrentModel"]) {
   test(`${name} validates boolean edits, saves both values, and resets to an unset`, async () => {
     const ui = harness({ defaults: { forceCurrentModel: undefined } });
     const field = () => ui.fields().find(entry => entry.id === `live-compact-${name}`);
@@ -884,8 +884,8 @@ test("bundle and component pages have one edit session and display the saved pre
   assert.equal(row.options.key, "dsh-live-compact#compaction-spine");
   assert.equal(row.component, ui.entries.get(ui.entry.name).component);
   assert.equal(row.options.inject().hooks.liveCompact, ui.face.hooks.liveCompact);
-  assert.equal(ui.fields().length, 36);
-  assert.equal(new Set(ui.fields().map(f => f.id)).size, 36);
+  assert.equal(ui.fields().length, 37);
+  assert.equal(new Set(ui.fields().map(f => f.id)).size, 37);
   assert.deepEqual(ui.writes, []);
   assert.equal(changeText(ui), "");
   const select = () => ui.nodes("select").find(n => n.props.id === "live-compact-firstStepPrefix");
@@ -912,7 +912,7 @@ test("bundle and component pages have one edit session and display the saved pre
 test("a legacy component entry survives a missing bundle slot, and both depend on the form", () => {
   const old = harness({ bundleSlot: false });
   assert.deepEqual([...old.entries.keys()], ["plugins.row.config"]);
-  assert.equal(old.fields().length, 36);
+  assert.equal(old.fields().length, 37);
   old.dispose();
   const absent = harness({ served: false });
   assert.equal(absent.entries.size, 0);
@@ -1023,11 +1023,11 @@ test("giant divider and dedicated fork section cleanly separate upstream setting
     assert.equal(children[divIdx].props.role, "separator");
     const forkSection = findNode(children[forkWrapperIdx], c => c?.props?.id === "live-compact-fork-section");
     assert.ok(findNode(forkSection, c => c?.type?.name === "CapacityStatus"), `${locale}: CapacityStatus belongs in fork section`);
-    assert.deepEqual(collectFieldIds(forkSection), ["shadowMaxMiB", "sqliteZstd", "sqliteReclaim", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails"]);
+    assert.deepEqual(collectFieldIds(forkSection), ["shadowMaxMiB", "sqliteZstd", "sqliteReclaim", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails", "adaptivePreview"]);
     const allIds = ui.fields(locale).map(f => f.id.replace("live-compact-", ""));
-    assert.deepEqual(allIds.slice(-9), ["shadowMaxMiB", "sqliteZstd", "sqliteReclaim", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails"]);
-    const upstreamIds = allIds.slice(0, -9);
-    for (const forkKey of ["shadowMaxMiB", "sqliteZstd", "sqliteReclaim", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails"]) {
+    assert.deepEqual(allIds.slice(-10), ["shadowMaxMiB", "sqliteZstd", "sqliteReclaim", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails", "adaptivePreview"]);
+    const upstreamIds = allIds.slice(0, -10);
+    for (const forkKey of ["shadowMaxMiB", "sqliteZstd", "sqliteReclaim", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails", "adaptivePreview"]) {
       assert.equal(upstreamIds.includes(forkKey), false, `${locale}: ${forkKey} must not appear in upstream section`);
     }
   }

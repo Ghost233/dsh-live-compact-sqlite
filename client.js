@@ -461,9 +461,9 @@ window.__ModuleLoader__.load({
     ];
     const KEYS = ["engineMode", "showStatusPill", "localCut", ...CUT_THRESHOLDS, "appendOnlyReasoningGuard", "firstStepPrefix",
       ...GROUPS.flatMap((group) => group.keys),
-      "shadowMaxMiB", "sqliteZstd", "sqliteReclaim", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails"];
+      "shadowMaxMiB", "sqliteZstd", "sqliteReclaim", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails", "adaptivePreview"];
     const BOOLEAN_DEFAULTS = {
-      showStatusPill: true, localCut: true, firstStepPrefix: false, precisePreview: false, preciseQuery: false, mixedPreview: false, extendedReads: false, multiDiagnostics: false, queryDetails: false, sqliteZstd: false, sqliteReclaim: false, ingressOffload: true, stageFold: true, forceCurrentModel: false,
+      showStatusPill: true, localCut: true, firstStepPrefix: false, precisePreview: false, preciseQuery: false, mixedPreview: false, extendedReads: false, multiDiagnostics: false, queryDetails: false, adaptivePreview: false, sqliteZstd: false, sqliteReclaim: false, ingressOffload: true, stageFold: true, forceCurrentModel: false,
     };
     const SELECT_DEFAULTS = { ...BOOLEAN_DEFAULTS, engineMode: "auto", appendOnlyReasoningGuard: "auto", penroPreset: "latest", foldConservatism: "auto" };
     const OPTIONS = {
@@ -546,6 +546,7 @@ window.__ModuleLoader__.load({
       extendedReads: [["扩展只读保护","保护成功完成的 PTC 搜索、OpenViking 查询和指定 OPS 读取。"],["Extended read protection","Protect completed PTC searches, OpenViking lookups and selected OPS reads."]],
       multiDiagnostics: [["多条诊断","统计强诊断行，最多展示三条不同的诊断。"],["Multiple diagnostics","Count strong diagnostic lines and show up to three distinct examples."]],
       queryDetails: [["回读命中详情","按列定位并统计本页命中，提示下一处位置。仅传入 ignoreCase 时忽略大小写。"],["Query details","Anchor matches, count page hits and locate the next match. Pass ignoreCase for case-insensitive reads."]],
+      adaptivePreview: [["自适应预览","依据已归档内容的回读概率和缓存写入倍率调整摘录长度，保留诊断和终端状态。默认关闭。"],["Adaptive preview","Adjust excerpt length using archive rereads and cache write prices. Keep diagnostics and terminal status. Off by default."]],
       preciseQuery: [["长行关键词按列回读", "默认关闭（沿用上游从第 0 列分页）。开启后按关键词回读超长行时首屏直接定位命中列并返回 column 偏移；关闭后还原原版行为（已挂载预设需重载生效）。"], ["Anchored long-line query", "Off by default (keeps upstream column-0 pagination). When enabled, query reads jump directly to the first matching column on long lines and return column offsets; turn off to restore upstream behavior (reload mounted presets to apply)."]],
       ingressOffload: [["大结果入站归档", "独立控制大工具结果的入站归档。"], ["Archive large results on ingress", "Controls archival of large tool results independently."]],
       ingressMinTokens: [["工具结果归档附加下限", "默认 0，由 Penro 动态计算。"], ["Additional ingress token floor", "Default 0 lets Penro calculate the threshold dynamically."]],
@@ -906,7 +907,8 @@ window.__ModuleLoader__.load({
           renderField("mixedPreview"),
           renderField("extendedReads"),
           renderField("multiDiagnostics"),
-          renderField("queryDetails"))));
+          renderField("queryDetails"),
+          renderField("adaptivePreview"))));
     }
 
     return {

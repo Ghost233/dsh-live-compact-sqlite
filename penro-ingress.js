@@ -78,7 +78,7 @@ function jsonFailure(value) {
 
 function structured(text, lines, settings) {
   if (!/^\s*[[{]/.test(text)) return;
-  const enhanced = settings.precisePreview || settings.multiDiagnostics;
+  const enhanced = settings.adaptivePreview || settings.precisePreview || settings.multiDiagnostics;
   const maxExamples = settings.multiDiagnostics ? 3 : 1;
   const diagnostics = new Map();
   const collect = (value, position) => {
@@ -185,10 +185,10 @@ function rawColumn(line, visible) {
   return column;
 }
 
-function preciseExcerpt(lines, multiple, headLimit) {
+function preciseExcerpt(lines, multiple, headLimit, tailLimit) {
   const head = sliceSafe(lines.slice(0, 30).map(stripAnsi).join("\n"), 0, headLimit);
   const tailJoined = lines.slice(-35).map(stripAnsi).join("\n");
-  const tail = tailJoined.length > 1750 ? sliceSafe(tailJoined, tailJoined.length - 1750, tailJoined.length) : tailJoined;
+  const tail = tailJoined.length > tailLimit ? sliceSafe(tailJoined, tailJoined.length - tailLimit, tailJoined.length) : tailJoined;
   const prefix = head.split("\n"), suffix = tail.split("\n");
   const left = prefix.length - 1, right = lines.length - suffix.length;
   const from = rawColumn(lines[left], prefix.at(-1).length);
@@ -341,14 +341,15 @@ function pressureCandidate(exec, result, text, dispatches) {
   return pending.size === 0;
 }
 
-export function previewBody(text, lines, isError, settings) {
+export function previewBody(text, lines, isError, settings, scale = 1) {
   const structuredBody = !isError && structured(text, lines, settings);
   if (structuredBody) return structuredBody;
   const outline = settings.mixedPreview && mixedOutline(lines);
   // Spend the head budget on the outline, retaining diagnostics and terminal output.
-  const headLimit = outline ? Math.max(0, 1499 - outline.length) : 1500;
-  const body = settings.precisePreview || settings.multiDiagnostics
-    ? preciseExcerpt(lines, settings.multiDiagnostics, headLimit) : stockExcerpt(lines, headLimit);
+  const head = Math.round(1500 * scale);
+  const headLimit = outline ? Math.max(0, head - 1 - outline.length) : head;
+  const body = settings.adaptivePreview || settings.precisePreview || settings.multiDiagnostics
+    ? preciseExcerpt(lines, settings.multiDiagnostics, headLimit, Math.round(1750 * scale)) : stockExcerpt(lines, headLimit);
   return outline ? outline + "\n" + body : body;
 }
 
@@ -398,7 +399,12 @@ export function offload(engine, exec, result, controller, settings) {
   const receipt = !result.isError && (!result.value?.kind || result.value.kind === "promoted")
     ? backgroundJobReceipt(text, name) : undefined;
   const marker = receipt ? "\n" + receipt.marker : shellExitMarker(name, result, text);
-  let body = previewBody(text, lines, result.isError, settings);
+  // Reuse Penro’s deduplicated feedback. More rereads buy more context; a
+  // higher cache write price reduces only the optional half of the excerpt.
+  const prior = settings.adaptivePreview ? policy.getOffloadPrior() : 0;
+  const scale = settings.adaptivePreview
+    ? 0.5 + 0.5 * Math.sqrt(prior / POLICY_PRIORS.OFFLOAD_Q_MAX / Math.max(1, cw)) : 1;
+  let body = previewBody(text, lines, result.isError, settings, scale);
   // Keep the terminal status last, even when the tail was clipped or summarized.
   if (marker) {
     const trimmed = body.trimEnd();
@@ -433,6 +439,7 @@ export function offload(engine, exec, result, controller, settings) {
     while (controller.pending.size > MAX_TRACKED_OFFLOADS)
       controller.pending.delete(controller.pending.keys().next().value);
   controller.log("ingress-offload", {
+    ...(settings.adaptivePreview ? { previewTokens: cost, rereadPrior: prior, cacheWriteMultiplier: cw, previewScale: scale } : {}),
     target, ingressSavedTokens: total - cost, ...(!priced ? { reason: "append-only-pressure" } : {}),
   });
   return {

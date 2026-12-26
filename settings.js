@@ -82,7 +82,7 @@ export const HYBRID_DEFAULTS = Object.freeze({
   penroPreset: "latest", activeWorkHysteresis: 2,
   firstStepPrefix: false, showStatusPill: true,
   precisePreview: false, preciseQuery: false,
-  mixedPreview: false, extendedReads: false, multiDiagnostics: false, queryDetails: false,
+  mixedPreview: false, extendedReads: false, multiDiagnostics: false, queryDetails: false, adaptivePreview: false,
   localCut: true, ingressOffload: true, ingressMinTokens: 0, stageFold: true, foldConservatism: "auto",
 });
 
@@ -124,6 +124,7 @@ export function hybridSettings(config = {}, env = process.env) {
     extendedReads: bool(config.extendedReads, undefined, false),
     multiDiagnostics: bool(config.multiDiagnostics, undefined, false),
     queryDetails: bool(config.queryDetails, undefined, false),
+    adaptivePreview: bool(config.adaptivePreview, env?.SPINE_ADAPTIVE_PREVIEW, false),
     localCut: bool(config.localCut, env?.SPINE_LOCAL_CUT, true),
     ingressOffload: bool(config.ingressOffload, env?.SPINE_INGRESS_OFFLOAD, true),
     ingressMinTokens: Number.isSafeInteger(floor) && floor >= 0 ? floor : HYBRID_DEFAULTS.ingressMinTokens,
@@ -266,6 +267,7 @@ export function configSchema(z, stockSchema) {
     extendedReads: z.boolean().description("扩展只读保护。保护成功完成的 PTC 搜索、OpenViking 查询和指定 OPS 读取。").volatile(),
     multiDiagnostics: z.boolean().description("多条诊断。统计强诊断行，最多展示三条不同的诊断。").volatile(),
     queryDetails: z.boolean().description("回读命中详情。按列定位并统计本页命中，提示下一处位置。仅传入 ignoreCase 时忽略大小写。").volatile(),
+    adaptivePreview: z.boolean().description("自适应预览，按回读概率与缓存写入倍率缩放摘录，默认关闭。").volatile(),
     localCut: z.boolean().description("启用本地确定性小切。默认 true（三层融合）适合前端调试、高频命令和测试循环，默认从 20K token 起在本地修剪旧工具轮，无需模型摘要。跨多轮重构、排障或调研需要保留更多原文时，设为 false（原生 Penro Loop），停用轮中和轮末小切，保留动态归档和阶段折叠。").volatile(),
     ingressOffload: z.boolean().description("在工具结果进入上下文前归档大型文本。").volatile(),
     ingressMinTokens: count(0).description("工具结果动态归档的附加下限；0（默认）表示完全由 Penro 信息流缓存经济学动态计算。").volatile(),
