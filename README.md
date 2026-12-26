@@ -2,7 +2,7 @@
 
 个人分区新增六个独立开关，默认关闭。编辑后手动保存，已挂载的预设请重载。清空覆盖值会恢复继承。
 
-- `sqliteZstd` 对 1 KiB 至 64 MiB 的新原文和归档尝试 zstd，只保存更小的结果。决策日志保持原样。容量和校验都按原文字节计算。关闭后仍解码已压缩记录，不自动重写历史。
+- `sqliteZstd` 对 1 至 65,536 KiB 的新原文和归档尝试 zstd，超出范围仍完整保存，只保存更小的结果。决策日志保持原样。容量和校验都按原文字节计算。关闭后仍解码已压缩记录，不自动重写历史。
 - `sqliteReclaim` 在新库创建时选择增量模式，删除事务提交后每次尝试回收最多 32 页。关闭后停止主动回收，保留库模式。空闲页可由 SQLite 复用，WAL 检查点前磁盘文件未必立即缩小。
 - `mixedPreview` 在普通摘录中标出带标签的单行 JSON、补丁文件和 hunk 的行号。最多解析 32 个候选、合计 1 Mi 个 UTF-16 代码单元，展示最多三条记录及四个补丁位置。
 - `extendedReads` 对成功的 OPS 文件读取，以及全部子调用均成功配对的 PTC 读取提供读取保护。扩展范围为 grep、glob、OpenViking read/find 与 OPS inspect_local_file、read_files、read_table、read_docx、read_pdf。其他命令不参与扩展。
