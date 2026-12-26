@@ -75,6 +75,42 @@ export let sqliteUsageVersion = 0;
 const connections = new Map();
 const unavailableRoots = new Set();
 const lastWarning = new Map();
+// Optional performance service binding. It is only a resolver: every call
+// re-reads the current switch/service so unload or toggle-off falls back now.
+const storageFixBindings = [];
+
+export function bindCompactStorage(resolveFix) {
+  const binding = () => {
+    try { return typeof resolveFix === "function" ? resolveFix() : undefined; } catch { return undefined; }
+  };
+  storageFixBindings.push(binding);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const index = storageFixBindings.lastIndexOf(binding);
+    if (index >= 0) storageFixBindings.splice(index, 1);
+  };
+}
+
+// Fixed, small metadata statements only. Large BLOB writes and iterators stay
+// on the original path so a cached statement never retains their values.
+export function prepareStorageStatement(db, sql) {
+  const resolveFix = storageFixBindings.at(-1);
+  if (resolveFix) {
+    try {
+      const fix = resolveFix();
+      if (fix?.enabled?.("compactStorage") === true && typeof fix.prepareStorageStatement === "function") {
+        const stmt = fix.prepareStorageStatement(db, sql);
+        if (stmt && typeof stmt.get === "function" && typeof stmt.run === "function" &&
+            typeof stmt.all === "function" && typeof stmt.iterate === "function") return stmt;
+      }
+    } catch {
+      // Fall back to the stock statement path when the optional service fails.
+    }
+  }
+  return db.prepare(sql);
+}
 
 export const SQLITE_BUSY = 5;
 export const BUSY_REASON = "sqlite-busy";
@@ -241,7 +277,7 @@ function initializeStore(db) {
 // Read-only inspection of the archive extension. Never creates or upgrades.
 export function sqliteArchiveSchema(db) {
   if (completed.has(db)) return completed.get(db);
-  const rows = db.prepare("SELECT type, name FROM sqlite_schema WHERE type IN ('table', 'trigger')").all();
+  const rows = prepareStorageStatement(db, "SELECT type, name FROM sqlite_schema WHERE type IN ('table', 'trigger')").all();
   const tables = new Set(rows.filter(row => row.type === "table").map(row => row.name));
   const triggers = new Set(rows.filter(row => row.type === "trigger").map(row => row.name));
   const archives = tables.has("archives");
@@ -249,7 +285,7 @@ export function sqliteArchiveSchema(db) {
   const ledger = tables.has("usage_ledger");
   const triggersPresent = ARCHIVE_TRIGGERS.every(name => triggers.has(name));
   let ledgerRow = false;
-  if (ledger) ledgerRow = Boolean(db.prepare("SELECT 1 AS x FROM usage_ledger WHERE id = 1").get());
+  if (ledger) ledgerRow = Boolean(prepareStorageStatement(db, "SELECT 1 AS x FROM usage_ledger WHERE id = 1").get());
   return {
     archives, decisions, ledger, triggers: triggersPresent, ledgerRow,
     complete: archives && decisions && ledger && triggersPresent && ledgerRow,
@@ -507,7 +543,7 @@ export function sqliteRawExists(filePath) {
   const dir = canonSessionDir(dirname(filePath));
   const db = dbForDir(dir);
   if (!db) return false;
-  return Boolean(db.prepare("SELECT 1 AS x FROM raws WHERE dir = ? AND name = ?").get(dir, basename(filePath)));
+  return Boolean(prepareStorageStatement(db, "SELECT 1 AS x FROM raws WHERE dir = ? AND name = ?").get(dir, basename(filePath)));
 }
 
 export function sqliteReadBodyBuffer(filePath) {
@@ -529,7 +565,7 @@ export function sqliteRecordPin(inputDir, name) {
 
 export function sqliteReadPinSeq(inputDir) {
   const db = dbForDir(inputDir);
-  const state = db.prepare("SELECT seq FROM pin_state WHERE dir = ?").get(canonSessionDir(inputDir));
+  const state = prepareStorageStatement(db, "SELECT seq FROM pin_state WHERE dir = ?").get(canonSessionDir(inputDir));
   return Number(state?.seq || 0);
 }
 
@@ -537,9 +573,9 @@ export function sqliteReadPins(inputDir) {
   const dir = canonSessionDir(inputDir);
   const db = dbForDir(inputDir);
   if (!db) return { ok: false, missing: false, seq: -1, floorSeq: 0, pins: Object.create(null), journalFiles: [] };
-  const state = db.prepare("SELECT seq, floor_seq FROM pin_state WHERE dir = ?").get(dir);
+  const state = prepareStorageStatement(db, "SELECT seq, floor_seq FROM pin_state WHERE dir = ?").get(dir);
   const pins = Object.create(null);
-  for (const row of db.prepare("SELECT name, seq FROM pins WHERE dir = ?").all(dir)) pins[row.name] = Number(row.seq);
+  for (const row of prepareStorageStatement(db, "SELECT name, seq FROM pins WHERE dir = ?").all(dir)) pins[row.name] = Number(row.seq);
   return { ok: true, missing: !state, seq: Number(state?.seq || 0), floorSeq: Number(state?.floor_seq || 0), pins, journalFiles: [] };
 }
 

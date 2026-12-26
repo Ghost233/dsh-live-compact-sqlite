@@ -39,3 +39,69 @@ test("known header URL and adapter bypass configuration without bypassing protec
   assert.ok(decide()); config.api = "responses"; assert.equal(decide(), undefined);
   assert.equal(state.reads, 0);
 });
+
+test("compactRoutes uses the projected provider layers and falls back immediately", () => {
+  let configurationReads = 0;
+  let projectedReads = 0;
+  let enabled = true;
+  let fail = false;
+  const original = [{
+    entry: { options: { id: "proxy" } },
+    override: { providers: { proxy: { api: "openai-completions", baseURL: "https://raw.example" } } },
+    inherited: { baseURL: "https://ignored.example" },
+  }];
+  const projected = [{
+    settingsNs: "proxy",
+    override: { providers: { proxy: { api: "openai-completions", baseURL: "https://example.org" } } },
+    inherited: {},
+  }];
+  const editor = { configuration() { configurationReads += 1; return original; } };
+  const fix = {
+    enabled: key => key === "compactRoutes" && enabled,
+    readProviderLayers(seen) {
+      projectedReads += 1;
+      if (seen !== editor) throw new Error("wrong editor");
+      if (fail) throw new Error("projection failed");
+      return projected;
+    },
+  };
+  const engine = Object.assign(Object.create(Engine.prototype), {
+    hostService: key => key === "configEditor" ? editor : key === "ghostPerformanceFix" ? fix : undefined,
+  });
+  assert.deepEqual(engine.providerLayers(), projected);
+  assert.equal(projectedReads, 1);
+  assert.equal(configurationReads, 0);
+  fail = true;
+  assert.equal(engine.providerLayers()[0].settingsNs, "proxy");
+  assert.equal(engine.providerLayers()[0].override.providers.proxy.baseURL, "https://raw.example");
+  assert.equal(projectedReads, 3);
+  assert.equal(configurationReads, 2);
+  fail = false;
+  enabled = false;
+  assert.equal(engine.providerLayers()[0].override.providers.proxy.baseURL, "https://raw.example");
+  assert.equal(projectedReads, 3);
+  assert.equal(configurationReads, 3);
+});
+
+test("compactRoutes rejects malformed projections and enabled() failures", () => {
+  let configurationReads = 0;
+  const original = [{ entry: { options: { id: "proxy" } }, override: { providers: { proxy: { baseURL: "https://raw.example" } } }, inherited: {} }];
+  const editor = { configuration() { configurationReads += 1; return original; } };
+  let result = [null];
+  let enabledThrows = false;
+  const fix = {
+    enabled() { if (enabledThrows) throw new Error("switch failed"); return true; },
+    readProviderLayers: () => result,
+  };
+  const engine = Object.assign(Object.create(Engine.prototype), {
+    hostService: key => key === "configEditor" ? editor : key === "ghostPerformanceFix" ? fix : undefined,
+  });
+  assert.equal(engine.providerLayers()[0].settingsNs, "proxy");
+  result = [{ bad: true }];
+  assert.equal(engine.providerLayers()[0].override.providers.proxy.baseURL, "https://raw.example");
+  result = [{ settingsNs: "proxy", override: { providers: {} }, inherited: {} }];
+  assert.deepEqual(engine.providerLayers()[0].override, { providers: {} });
+  enabledThrows = true;
+  assert.equal(engine.providerLayers()[0].override.providers.proxy.baseURL, "https://raw.example");
+  assert.equal(configurationReads, 3);
+});

@@ -28,7 +28,7 @@ import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, load
 import { DEFAULTS, engineConfig, forceCurrentModel, hybridSettings, normalizeRetryConfig, readSettings, routeSettings } from "./settings.js";
 import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, PRUNE_MARKER, prunedTextContradictsOriginal, rawExcerptText, rawName, rawRecordExists, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
-import { closeAllSqliteStores, isSqliteManagedDir, isSqliteUnavailableDir, sqliteReadCursor, sqliteWriteCursor } from "./sqlite-store.js";
+import { bindCompactStorage, closeAllSqliteStores, isSqliteManagedDir, isSqliteUnavailableDir, sqliteReadCursor, sqliteWriteCursor } from "./sqlite-store.js";
 import { sqliteMigrationHold } from "./sqlite-migrate.js";
 import { startArchiveUpgrade } from "./sqlite-startup.js";
 import { archiveReady, archiveStat } from "./sqlite-archive.js";
@@ -2543,6 +2543,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   registerLifecycle(ctx, strictActivation) {
     try {
       this.archiveUpgrade = startArchiveUpgrade(shadowDirectory(), ctx.logger);
+      ctx.effect(() => bindCompactStorage(() => this.hostService("ghostPerformanceFix")));
       ctx.effect(() => async () => {
         await this.archiveUpgrade?.done;
         await Promise.allSettled([...this.pendingCuts, ...this.pendingCaptures, ...this.pendingCatchupJobs]);
@@ -4920,9 +4921,18 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   providerLayers() {
+    const editor = this.hostService("configEditor");
     try {
-      const rows = this.hostService("configEditor")?.configuration?.() || [];
-      return rows.map((row) => ({ settingsNs: row?.entry?.options?.id, override: row?.override, inherited: row?.inherited }));
+      const fix = this.hostService("ghostPerformanceFix");
+      if (fix?.enabled?.("compactRoutes") === true && typeof fix.readProviderLayers === "function") {
+        const rows = fix.readProviderLayers(editor);
+        if (Array.isArray(rows) && rows.every(row => row && typeof row === "object" && !Array.isArray(row) &&
+            (Object.hasOwn(row, "override") || Object.hasOwn(row, "inherited")))) return rows;
+      }
+    } catch { /* Optional optimizations must not bypass provider protection. */ }
+    try {
+      const rows = editor?.configuration?.() || [];
+      return rows.map(row => ({ settingsNs: row?.entry?.options?.id, override: row?.override, inherited: row?.inherited }));
     } catch {
       return [];
     }

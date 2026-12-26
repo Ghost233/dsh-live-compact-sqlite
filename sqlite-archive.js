@@ -5,6 +5,7 @@ import {
   canonicalSessionDir,
   contentSha256,
   openSqliteStore,
+  prepareStorageStatement,
   sqliteArchiveSchema,
   sqliteCanonicalDir,
   sqliteDbPath,
@@ -161,7 +162,7 @@ function verifyRowBody(row, label) {
 }
 
 function ledgerTotal(db) {
-  const row = db.prepare("SELECT raw_bytes, archive_bytes, decision_bytes FROM usage_ledger WHERE id = 1").get();
+  const row = prepareStorageStatement(db, "SELECT raw_bytes, archive_bytes, decision_bytes FROM usage_ledger WHERE id = 1").get();
   if (!row) throw integrityError("archive usage ledger is missing");
   const parts = [row.raw_bytes, row.archive_bytes, row.decision_bytes].map(Number);
   if (parts.some((part) => !Number.isSafeInteger(part) || part < 0)) {
@@ -327,7 +328,7 @@ export function archiveStat(filePath) {
     return rowStat(row.size, last?.mtime_ms ?? 0);
   }
   if (!schema.archives) return null;
-  const row = db.prepare("SELECT bytes, mtime_ms FROM archives WHERE dir = ? AND name = ?").get(loc.dir, loc.name);
+  const row = prepareStorageStatement(db, "SELECT bytes, mtime_ms FROM archives WHERE dir = ? AND name = ?").get(loc.dir, loc.name);
   if (!row) return null;
   return rowStat(row.bytes, row.mtime_ms);
 }
@@ -388,10 +389,10 @@ export function archiveDelete(filePath) {
   const schema = sqliteArchiveSchema(db);
   if (loc.kind === "decisions") {
     if (!schema.decisions) return false;
-    return withSqliteTx(db, () => db.prepare("DELETE FROM decisions WHERE root = ?").run(loc.root).changes > 0, "archive-delete");
+    return withSqliteTx(db, () => prepareStorageStatement(db, "DELETE FROM decisions WHERE root = ?").run(loc.root).changes > 0, "archive-delete");
   }
   if (!schema.archives) return false;
-  return withSqliteTx(db, () => db.prepare("DELETE FROM archives WHERE dir = ? AND name = ?").run(loc.dir, loc.name).changes > 0, "archive-delete");
+  return withSqliteTx(db, () => prepareStorageStatement(db, "DELETE FROM archives WHERE dir = ? AND name = ?").run(loc.dir, loc.name).changes > 0, "archive-delete");
 }
 
 export function archiveDeleteMany(paths) {
@@ -421,11 +422,11 @@ export function archiveDeleteMany(paths) {
     for (const { loc, filePath } of locs) {
       if (loc.kind === "decisions") {
         if (!schema.decisions) throw missingError(filePath);
-        const changes = db.prepare("DELETE FROM decisions WHERE root = ?").run(loc.root).changes;
+        const changes = prepareStorageStatement(db, "DELETE FROM decisions WHERE root = ?").run(loc.root).changes;
         if (!changes) throw missingError(filePath);
       } else {
         if (!schema.archives) throw missingError(filePath);
-        const changes = db.prepare("DELETE FROM archives WHERE dir = ? AND name = ?").run(loc.dir, loc.name).changes;
+        const changes = prepareStorageStatement(db, "DELETE FROM archives WHERE dir = ? AND name = ?").run(loc.dir, loc.name).changes;
         if (!changes) throw missingError(filePath);
       }
       deleted += 1;
@@ -503,7 +504,7 @@ export function decisionAppend(rootArg, body, options = {}) {
   const chunks = splitDecisionLines(body);
   return withSqliteTx(db, () => {
     sqliteEnsureArchiveSchemaInTx(db);
-    const maxRow = db.prepare("SELECT COALESCE(MAX(seq), 0) AS seq FROM decisions WHERE root = ?").get(canonicalRoot);
+    const maxRow = prepareStorageStatement(db, "SELECT COALESCE(MAX(seq), 0) AS seq FROM decisions WHERE root = ?").get(canonicalRoot);
     let seq = Number(maxRow.seq);
     if (!Number.isSafeInteger(seq) || seq < 0) throw integrityError("invalid decision sequence");
     const insert = db.prepare("INSERT INTO decisions(root, seq, body, sha256, bytes, mtime_ms) VALUES (?, ?, ?, ?, ?, ?)");

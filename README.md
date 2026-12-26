@@ -1,3 +1,7 @@
+> **10.3.8 · 可选的 Provider 查询与 SQLite 固定语句优化**
+>
+> 由 Ghost Performance Fix 独立开关控制，默认关闭；未安装、开关关闭、接口抛错或返回异常时立即回退原路径。`compactRoutes` 在 `providerLayers()` 中调用 `fix.readProviderLayers(editor)` 复用最小路由投影，仍保留「请求头 > listed > 配置层 > patch > 目录 > 内置目录」优先级与追加式推理保护；SQLite 不跨请求缓存 Provider 配置或凭据。新增 `compactStorage` 独立开关：仅对固定、小元数据、无游标冲突的 SQL 调用 `fix.prepareStorageStatement(db, sql)`（如 pin 序号、归档元数据/容量、删除、决策最大序号、原文存在检查），带大 BLOB 的写入/读取及游标查询继续走原路径。锁、事务、WAL、`synchronous=FULL`、崩溃恢复与多写者一致性不变；未找到无损的连续同根 `withShadowRoot` 成对调用，因此不合并锁范围。
+
 > **10.3.7 · 设置页原版与个人分支大分割**
 >
 > 重构插件设置页布局：上方完整保留上游 Live Compact v1.3.0 原版设置（「常用」+「高级设置」），下方通过醒目大分割线与独立卡片区「个人分支扩展 · Live Compact SQLite」将个人分支独有配置（共享归档容量状态与自定义上限、`precisePreview` 精准入站预览、`preciseQuery` 长行关键词按列回读）彻底隔开，并附带独立状态徽标。
