@@ -2646,15 +2646,20 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           job = new Promise((resolve) => {
             scheduleImmediate(async () => {
               try {
+                const root = shadowDirectory();
+                const deadline = performance.now() + 4000;
                 for (let attempt = 0; ; attempt++) {
+                  if (attempt && (shadowDirectory() !== root || this.tablesFor(session.id, false) !== bucket || bucket.retiredRawIds.has(id))) return;
                   if (paused(state) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
                   const current = this.cachedCaptureFor(session, event);
                   const record = current && !current.retryable
                     ? this.pinCachedRaw(session, current) : this.captureOne(session, event);
                   this.noteCaptureResult(session, event, record);
-                  if (!record?.retryable || (record.sqliteCode & 255) !== SQLITE_BUSY || attempt >= CAPTURE_RETRY_LIMIT) break;
+                  if (!record?.retryable || performance.now() >= deadline) break;
+                  if (!record.coordinationBusy && (record.sqliteCode & 255) !== SQLITE_BUSY) break;
                   // Keep ownership of this pending key. Never block the host thread on SQLite.
-                  const delay = Math.min(250, 10 * 2 ** attempt);
+                  const delay = Math.min(120, 5 * 2 ** Math.min(attempt, 5), deadline - performance.now());
+                  if (delay <= 0) break;
                   await new Promise(done => setTimeout(done, Math.ceil(delay * (0.5 + Math.random() / 2))));
                 }
               } catch (error) {

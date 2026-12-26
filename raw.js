@@ -1111,7 +1111,7 @@ export function captureOwnedToolResult(options) {
       return withSqliteSessionOwner(dir, access, root, () => sqliteCaptureRaw(options));
     } catch (error) {
       if (error?.code !== "ESHADOWBUSY") throw error;
-      return { ok: false, reason: "unwritable", toolCallId: options.toolCallId, retryable: true };
+      return { ok: false, reason: "unwritable", toolCallId: options.toolCallId, retryable: true, coordinationBusy: true };
     }
   }
   ensureShadowDir(dir, access);

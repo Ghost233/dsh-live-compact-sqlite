@@ -269,3 +269,31 @@ test("busy live capture stops on disposal without a cut, pin or unpublished orig
   assert.equal(blocker.prepare("SELECT count(*) AS n FROM pins").get().n, 0);
   assert.equal(h.pruneCalls, 0);
 });
+
+test("first capture waits for a foreign rotation guard and does not publish early", async t => {
+  const h = runtime(t);
+  markSqliteStoreReady(h.root);
+  const {ctx, engine} = h.engine();
+  const f = h.use(sessionFixture());
+  const child = spawn(process.execPath, ["--input-type=module", "-e", [
+    'import { withShadowRoot } from "./shadow.js";',
+    'import { readSync } from "node:fs";',
+    'withShadowRoot(process.env.SPINE_SHADOW_DIR, () => {',
+    '  process.stdout.write("locked"); readSync(0, Buffer.alloc(1));',
+    '});',
+  ].join("\n")], {stdio:["pipe","pipe","inherit"]});
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  const exited = once(child, "exit");
+  const [locked] = await Promise.race([once(child.stdout,"data"), exited]);
+  assert.equal(String(locked),"locked");
+  const event = f.session.eventAt(f.longRound[1]);
+  ctx.emit("session/event", f.session, event);
+  await new Promise(resolve => setImmediate(resolve));
+  const key = engine.rawKey(f.session,"long");
+  assert.equal(engine.rawSeen.get(key)?.coordinationBusy,true);
+  assert.equal(openSqliteStore(h.root).prepare("SELECT count(*) n FROM raws").get().n,0);
+  child.stdin.end("1");
+  assert.equal((await exited)[0],0);
+  await Promise.all(engine.pendingCaptures);
+  assert.equal(engine.rawSeen.get(key)?.ok,true);
+});
