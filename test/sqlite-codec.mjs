@@ -1,3 +1,6 @@
+import { Worker } from "node:worker_threads";
+import { once } from "node:events";
+
 import test from "node:test";
 import assert from "node:assert/strict";
 import { join, basename } from "node:path";
@@ -9,6 +12,26 @@ import { activateArchives, archivePut, archiveRead } from "../sqlite-archive.js"
 import { exportSqliteToLegacyDir } from "../sqlite-export.js";
 
 const text = "历史归档🙂".repeat(40000);
+test("save worker observes the compression policy on each queued write", async t => {
+  const { root } = runtime(t);
+  const db = openSqliteStore(root);
+  markSqliteStoreReady(root);
+  activateArchives(root);
+  const worker = new Worker(new URL("../shadow-save-worker.mjs", import.meta.url));
+  t.after(() => worker.terminate());
+  for (const id of [1, 2]) {
+    const file = join(root, "session", `cut-${id}-11111111.txt`);
+    const payload = { shadow: root, file, body: text, required: true, protectPaths: [],
+      sessionKey: "session", cap: 4000000, access: {}, rotationIO: {}, sqliteOptions: { sqliteZstd: id === 1 } };
+    worker.postMessage({ id, payload });
+    const [reply] = await once(worker, "message");
+    assert.ok(reply.result?.ok, JSON.stringify(reply));
+    const row = db.prepare("SELECT bytes, length(body) AS n FROM archives WHERE name=?").get(basename(file));
+    assert.equal(row.n < row.bytes, id === 1);
+    assert.equal(archiveRead(file).toString(), text);
+  }
+});
+
 test("mixed raw and archive storage survives disable, reopen and offline export", t => {
   const {root} = runtime(t);
   const dir = join(root, "mixed");

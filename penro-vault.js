@@ -293,6 +293,9 @@ export function readArchive(session, args, estimate, origin, onContent, options 
     session = { id, [inheritedEvent]: event, snapshotEvents: () => [event] };
   }
   const { target, query, limit = 160, column = 0 } = args;
+  const details = Boolean(options?.queryDetails && query);
+  if (args.ignoreCase !== undefined && (typeof args.ignoreCase !== "boolean" || (args.ignoreCase && !details)))
+    throw Error("ignoreCase requires queryDetails and a non-empty read query");
   if (
     typeof target !== "string" ||
     target.length > 300 ||
@@ -308,9 +311,15 @@ export function readArchive(session, args, estimate, origin, onContent, options 
   const end = Math.min(lines.length, Number(last ?? first ?? lines.length));
   if (offset > end || (first && offset < Number(first))) denied();
   const result = { target, totalLines: lines.length, offset, nextOffset: null, lines: [] };
-  const fits = () => estimate(JSON.stringify(result)) <= 3900;
+  // Match on the original UTF-16 text. Lowercasing the line can shift offsets.
+  const pattern = args.ignoreCase ? new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu") : null;
+  const find = text => pattern ? text.search(pattern) : text.indexOf(query);
+  // Reserve metadata space while trimming. Never publish temporary cursor values.
+  const fits = () => estimate(JSON.stringify(details
+    ? { ...result, pageHits: 16000, nextMatchColumn: text.length, nextColumn: text.length, nextOffset: end }
+    : result)) <= 3900;
   const limitRows = Math.min(500, limit);
-  if (!options?.preciseQuery) {
+  if (!options?.preciseQuery && !details) {
     for (let i = offset - 1; i < end; i++) {
       if (query && !lines[i].includes(query)) continue;
       if (result.lines.length >= limitRows) {
@@ -338,7 +347,7 @@ export function readArchive(session, args, estimate, origin, onContent, options 
   }
   for (let i = offset - 1; i < end; i++) {
     const line = lines[i];
-    const hit = query ? line.indexOf(query) : -1;
+    const hit = query ? find(line) : -1;
     if (query && hit < 0) continue;
     if (result.lines.length >= limitRows) {
       result.nextOffset = i + 1;
@@ -361,7 +370,7 @@ export function readArchive(session, args, estimate, origin, onContent, options 
         break;
       }
       if (!fits()) {
-        if (anchored) trimAnchoredRow(row, query, fits);
+        if (anchored) trimAnchoredRow(row, query, fits, find);
         else {
           while (!fits() && row.text.length) row.text = row.text.slice(0, Math.floor(row.text.length / 2));
           row.text = line.slice(start, snapEnd(line, start, start + row.text.length));
@@ -376,6 +385,26 @@ export function readArchive(session, args, estimate, origin, onContent, options 
       }
     }
   }
+  if (details) {
+    result.pageHits = 0;
+    result.nextMatchColumn = null;
+    for (const row of result.lines) {
+      let from = 0;
+      for (;;) {
+        const hit = find(row.text.slice(from));
+        if (hit < 0) break;
+        result.pageHits++;
+        from += hit + query.length;
+      }
+      if (result.nextColumn != null) {
+        const line = lines[row.line - 1];
+        const start = Math.max(row.column + from, result.nextColumn - query.length + 1);
+        const next = find(line.slice(start));
+        if (next >= 0) result.nextMatchColumn = start + next;
+      }
+    }
+    if (estimate(JSON.stringify(result)) > 3900) denied();
+  }
   // Report the verified source, not the spelling of its alias. Empty searches
   // and navigation pages are not evidence of discarded work being needed.
   if (source && result.lines.some(row => row.text.length)) onContent?.(source);
@@ -389,10 +418,10 @@ const snapStart = (text, index) =>
 const snapEnd = (text, start, end) =>
   end > start && end < text.length && isHighSurrogate(text, end - 1) && isLowSurrogate(text, end) ? end - 1 : end;
 
-function trimAnchoredRow(row, query, fits) {
+function trimAnchoredRow(row, query, fits, find) {
   while (!fits()) {
     const current = row.text.length;
-    const hit = row.text.indexOf(query);
+    const hit = find(row.text);
     const floor = hit >= 0 ? Math.max(1, hit + query.length) : 1;
     let next = Math.floor(current / 2);
     if (hit > 0 && next < floor) {

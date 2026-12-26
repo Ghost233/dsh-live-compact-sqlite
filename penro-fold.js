@@ -698,8 +698,8 @@ export class PenroSessionController {
     if (/^agy-mcp-/.test(exec.callId) && ["read", "find"].includes(args.action)) markBridge(this, session);
     if (args.action === "read") {
       const base = archiveTarget(args.target)?.key ?? "";
-      const { preciseQuery } = hybridSettings(this.engine.liveConfig);
-      const readOptions = preciseQuery ? { preciseQuery: true } : undefined;
+      const { preciseQuery, queryDetails } = hybridSettings(this.engine.liveConfig);
+      const readOptions = { preciseQuery, queryDetails };
       if (base === "fold:index") return readArchive(session, args, this.estimate, undefined, undefined, readOptions);
       let origin, page, source;
       try {

@@ -21,6 +21,7 @@ const parameters = {
     offset: integer,
     limit: integer,
     query: string,
+    ignoreCase: { type: "boolean", description: "Optional literal query ignoring case. Requires queryDetails in plugin settings." },
     column: integer,
     queries: { type: "array", items: string },
     changes: {

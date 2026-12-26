@@ -461,9 +461,9 @@ window.__ModuleLoader__.load({
     ];
     const KEYS = ["engineMode", "showStatusPill", "localCut", ...CUT_THRESHOLDS, "appendOnlyReasoningGuard", "firstStepPrefix",
       ...GROUPS.flatMap((group) => group.keys),
-      "shadowMaxMiB", "sqliteZstd", "sqliteReclaim", "precisePreview", "preciseQuery"];
+      "shadowMaxMiB", "sqliteZstd", "sqliteReclaim", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails"];
     const BOOLEAN_DEFAULTS = {
-      showStatusPill: true, localCut: true, firstStepPrefix: false, precisePreview: false, preciseQuery: false, sqliteZstd: false, sqliteReclaim: false, ingressOffload: true, stageFold: true, forceCurrentModel: false,
+      showStatusPill: true, localCut: true, firstStepPrefix: false, precisePreview: false, preciseQuery: false, mixedPreview: false, extendedReads: false, multiDiagnostics: false, queryDetails: false, sqliteZstd: false, sqliteReclaim: false, ingressOffload: true, stageFold: true, forceCurrentModel: false,
     };
     const SELECT_DEFAULTS = { ...BOOLEAN_DEFAULTS, engineMode: "auto", appendOnlyReasoningGuard: "auto", penroPreset: "latest", foldConservatism: "auto" };
     const OPTIONS = {
@@ -542,6 +542,10 @@ window.__ModuleLoader__.load({
       precisePreview: [["精准入站预览", "默认关闭（沿用上游原版预览规则）。开启后过滤源码、路径、零计数与异常捕获噪音，去 ANSI 并优先展示真实诊断；关闭后还原原版行为（已挂载预设需重载生效）。"], ["Precise ingress preview", "Off by default (keeps upstream preview rules). When enabled, filters source, path, zero-count and exception-handler noise, strips ANSI and prioritizes concrete diagnostics; turn off to restore upstream behavior (reload mounted presets to apply)."]],
       sqliteZstd: [["SQLite 原文压缩","只压缩新写入的原文和归档。关闭后仍能读取，降级前请离线导出。配额按原文计算。"],["SQLite zstd compression","New raw and archive writes only. Reads still work when off. Export before downgrade. Quota counts original bytes."]],
       sqliteReclaim: [["增量回收空闲页","新库启用增量模式，每次删除后最多回收 32 页。旧库需先离线转换。"],["Incremental reclamation","New databases use incremental mode. Release up to 32 pages per deletion transaction. Convert older databases offline first."]],
+      mixedPreview: [["混合 JSON 与补丁预览","列出日志中 JSON 的键、错误字段及补丁文件与区块位置。"],["Mixed JSON and patch preview","Show JSON keys, error fields, patch files and hunk locations."]],
+      extendedReads: [["扩展只读保护","保护成功完成的 PTC 搜索、OpenViking 查询和指定 OPS 读取。"],["Extended read protection","Protect completed PTC searches, OpenViking lookups and selected OPS reads."]],
+      multiDiagnostics: [["多条诊断","统计强诊断行，最多展示三条不同的诊断。"],["Multiple diagnostics","Count strong diagnostic lines and show up to three distinct examples."]],
+      queryDetails: [["回读命中详情","按列定位并统计本页命中，提示下一处位置。仅传入 ignoreCase 时忽略大小写。"],["Query details","Anchor matches, count page hits and locate the next match. Pass ignoreCase for case-insensitive reads."]],
       preciseQuery: [["长行关键词按列回读", "默认关闭（沿用上游从第 0 列分页）。开启后按关键词回读超长行时首屏直接定位命中列并返回 column 偏移；关闭后还原原版行为（已挂载预设需重载生效）。"], ["Anchored long-line query", "Off by default (keeps upstream column-0 pagination). When enabled, query reads jump directly to the first matching column on long lines and return column offsets; turn off to restore upstream behavior (reload mounted presets to apply)."]],
       ingressOffload: [["大结果入站归档", "独立控制大工具结果的入站归档。"], ["Archive large results on ingress", "Controls archival of large tool results independently."]],
       ingressMinTokens: [["工具结果归档附加下限", "默认 0，由 Penro 动态计算。"], ["Additional ingress token floor", "Default 0 lets Penro calculate the threshold dynamically."]],
@@ -580,7 +584,7 @@ window.__ModuleLoader__.load({
       forkDividerBadge: "▼ 以下为个人 SQLite 分支扩展（与上方原版完全隔离） ▼",
       forkTitle: "个人分支扩展 · Live Compact SQLite",
       forkTag: "个人分支独有 · 非上游原版",
-      forkSubtitle: "以下设置仅属于你的个人 SQLite 分支，与上方上游 Live Compact v1.3.1 原版设置彻底分离。所有增强优化开关默认关闭，随时关闭或恢复继承即可完整还原上游原版行为。",
+      forkSubtitle: "个人增强默认关闭。保存后请重载已挂载的预设。关闭压缩只影响新写入，旧数据仍可回读。",
       forkStorageTitle: "SQLite 共享归档存储",
       forkOptTitle: "可选增强优化（可随时关闭还原原版）",
       precisePreviewShort: "精准入站预览",
@@ -613,7 +617,7 @@ window.__ModuleLoader__.load({
       forkDividerBadge: "▼ Personal SQLite Fork Extensions (Isolated From Upstream Above) ▼",
       forkTitle: "Personal Fork Extensions · Live Compact SQLite",
       forkTag: "Fork-only · Not upstream",
-      forkSubtitle: "These settings belong exclusively to your personal SQLite fork and are separated from the upstream Live Compact v1.3.1 settings above. All opt-in optimization toggles default to off and restore exact upstream behavior when turned off or reset.",
+      forkSubtitle: "Personal enhancements default to off. Reload mounted presets after saving. Disabling compression affects new writes only.",
       forkStorageTitle: "SQLite shared archive storage",
       forkOptTitle: "Opt-in enhancements (reversible to upstream)",
       precisePreviewShort: "Precise preview",
@@ -898,7 +902,11 @@ window.__ModuleLoader__.load({
           h("hr", { className: "lc-fork-subsep" }),
           h("h4", { className: "lc-fork-sub" }, t("forkOptTitle")),
           renderField("precisePreview"),
-          renderField("preciseQuery"))));
+          renderField("preciseQuery"),
+          renderField("mixedPreview"),
+          renderField("extendedReads"),
+          renderField("multiDiagnostics"),
+          renderField("queryDetails"))));
     }
 
     return {

@@ -226,6 +226,26 @@ test("v1.3 pure PTC reads preserve the exact 12000-token floor and archive only 
   }
 });
 
+test("extended reads require matching, successful, read-only dispatches", async t => {
+  const x = await setup(t, { extendedReads: true });
+  x.begin();
+  x.notice({ contextWindow: 200000, cost: [2, 0.5, 8] });
+  x.controller().latest = 90000;
+  const medium = exactTokens(x.controller(), 4000);
+  for (const [id, name, options, protect] of [
+    ["ops", "ops_inspect_local_file", {}, true], ["lookup", "mcp__openviking__find", {}, true],
+    ["search", "grep", {}, true], ["failed", "glob", { failed: true }, false],
+    ["pending", "ops_read_pdf", { settled: false }, false], ["mixed", "grep", {}, false],
+    ["unknown", "ops_read_unverified", {}, false],
+  ]) {
+    const outer = outerCall(x, { id, name: "run_code" });
+    dispatch(x, id, name, 1, undefined, options);
+    if (id === "mixed") dispatch(x, id, "write", 2);
+    assert.equal(Boolean((await ingress(x, id, medium)).content), !protect, id);
+    outer.finish();
+  }
+});
+
 test("v1.3 mixed, empty and unrelated PTC evidence keep normal ingress pricing", async (t) => {
   const x = await setup(t);
   x.begin();

@@ -88,8 +88,8 @@ function structured(text, lines) {
   } catch {}
 }
 
-function stockExcerpt(lines) {
-  const head = lines.slice(0, 30).join("\n").slice(0, 1500);
+function stockExcerpt(lines, headLimit) {
+  const head = lines.slice(0, 30).join("\n").slice(0, headLimit);
   const tail = lines.slice(-35).join("\n").slice(-1750);
   const error = lines.findIndex((line) => stockDiagnostic.test(line));
   const parts = [head];
@@ -104,19 +104,52 @@ function stockExcerpt(lines) {
   return parts.join("\n");
 }
 
-function preciseExcerpt(lines) {
-  const head = sliceSafe(lines.slice(0, 30).map(stripAnsi).join("\n"), 0, 1500);
+// Only parse complete, bounded records. Keep coordinates in the original output.
+function mixedOutline(lines) {
+  const patches = [], records = [];
+  let attempts = 0, remaining = 1024 * 1024;
+  for (const [i, raw] of lines.entries()) {
+    if (patches.length === 4 && records.length === 3) break;
+    const line = stripAnsi(raw).trim();
+    if (patches.length < 4 && /^(?:diff --git |@@ -\d+|\*\*\* (?:Update|Add|Delete) File: )/.test(line))
+      patches.push(`L${i + 1} ${sliceSafe(line, 0, 125)}`);
+    if (records.length >= 3 || attempts >= 32 || line.length > remaining || !/[}\]]$/.test(line)) continue;
+    const start = line.search(/[[{]/);
+    if (start < 0 || start > 120) continue;
+    remaining -= line.length;
+    attempts++;
+    try {
+      const value = JSON.parse(line.slice(start));
+      const array = Array.isArray(value);
+      const item = array ? value[0] : value;
+      const keys = item && typeof item === "object" ? Object.keys(item).slice(0, 12) : [];
+      const error = item?.error ?? item?.message ?? item?.failure;
+      const detail = typeof error === "string" ? ` ${sliceSafe(error, 0, 100)}` : "";
+      records.push(`L${i + 1} JSON${array ? `[${value.length}]` : ""} keys: ${sliceSafe(keys.join(", "), 0, 100)}${detail}`);
+    } catch { /* Not a complete JSON record. */ }
+  }
+  return [...patches, ...records].join("\n");
+}
+
+function preciseExcerpt(lines, multiple, headLimit) {
+  const head = sliceSafe(lines.slice(0, 30).map(stripAnsi).join("\n"), 0, headLimit);
   const tailJoined = lines.slice(-35).map(stripAnsi).join("\n");
   const tail = tailJoined.length > 1750 ? sliceSafe(tailJoined, tailJoined.length - 1750, tailJoined.length) : tailJoined;
   let firstWeak = null;
+  const examples = new Map();
+  let strongLines = 0;
   let firstStrong = null;
   for (let i = 0; i < lines.length; i++) {
     const line = stripAnsi(lines[i]);
     if (!diagnosticHint.test(line)) continue;
     const strong = matchDiagnostics(line, strongDiagnostics);
     if (strong) {
-      firstStrong = { line: i, ...strong };
-      break;
+      firstStrong ??= { line: i, ...strong };
+      if (!multiple) break;
+      strongLines++;
+      const snippet = sliceSafe(line, Math.max(0, strong.index - 32), strong.index + 130).trim();
+      if (examples.size < 3 && !examples.has(snippet)) examples.set(snippet, i + 1);
+      continue;
     }
     if (!firstWeak) {
       const weak = matchDiagnostics(line, weakDiagnostics);
@@ -129,7 +162,10 @@ function preciseExcerpt(lines) {
       ? { ...firstWeak, first: true }
       : null;
   const parts = [head];
-  if (hit) {
+  if (multiple && strongLines > 1) {
+    parts.push(`[strong diagnostic lines: ${strongLines}]`);
+    for (const [snippet, number] of examples) parts.push(`[diagnostic @ line ${number}] ${snippet}`);
+  } else if (hit) {
     const line = stripAnsi(lines[hit.line]);
     const start = Math.max(0, hit.index - 150);
     const end = Math.min(line.length, hit.index + hit.length + 450);
@@ -213,6 +249,22 @@ function shellExitMarker(name, result, text) {
 }
 
 const searches = new Set(["grep", "glob", "fs_search", "ls"]);
+const opsReads = new Set(["ops_inspect_local_file", "ops_read_files", "ops_read_table", "ops_read_docx", "ops_read_pdf"]);
+const extended = new Set([...ptcReads, ...opsReads, "grep", "glob", "mcp__openviking__read", "mcp__openviking__find"]);
+
+function completedReads(events) {
+  const pending = new Map(), seen = new Set();
+  for (const { type, data } of events) {
+    const { name, subCallId: id } = data;
+    if (!extended.has(name) || !id || data.error || data.isError) return false;
+    if (type === "tool/ptc-dispatch-start") {
+      if (seen.has(id)) return false;
+      seen.add(id);
+      pending.set(id, name);
+    } else if (data.isError !== false || pending.get(id) !== name || !pending.delete(id)) return false;
+  }
+  return seen.size > 0 && pending.size === 0;
+}
 
 // A pressure exception may only shorten a new, successful text result. For
 // PTC use the outer result and require evidence of completed searches only.
@@ -232,11 +284,24 @@ function pressureCandidate(exec, result, text, dispatches) {
   return pending.size === 0;
 }
 
+export function previewBody(text, lines, isError, settings) {
+  const structuredBody = !isError && structured(text, lines);
+  if (structuredBody) return structuredBody;
+  const outline = settings.mixedPreview && mixedOutline(lines);
+  // Spend the head budget on the outline, retaining diagnostics and terminal output.
+  const headLimit = outline ? Math.max(0, 1499 - outline.length) : 1500;
+  const body = settings.precisePreview || settings.multiDiagnostics
+    ? preciseExcerpt(lines, settings.multiDiagnostics, headLimit) : stockExcerpt(lines, headLimit);
+  return outline ? outline + "\n" + body : body;
+}
+
 export function offload(engine, exec, result, controller, settings) {
   if (paused(controller.state)) return;
   const { name, callId, agent } = exec;
   const dispatches = name === "run_code" ? ptcDispatches(agent?.session, callId) : [];
-  const read = reads.has(name) || (dispatches.length > 0 && dispatches.every((event) => ptcReads.has(event.data.name)));
+  const read = reads.has(name) || (settings.extendedReads
+    ? result.isError === false && (opsReads.has(name) || completedReads(dispatches))
+    : dispatches.length > 0 && dispatches.every(event => ptcReads.has(event.data.name)));
   if (
     controller.sealed(exec) ||
     !settings.ingressOffload ||
@@ -276,8 +341,7 @@ export function offload(engine, exec, result, controller, settings) {
   const receipt = !result.isError && (!result.value?.kind || result.value.kind === "promoted")
     ? backgroundJobReceipt(text, name) : undefined;
   const marker = receipt ? "\n" + receipt.marker : shellExitMarker(name, result, text);
-  let body = (!result.isError && structured(text, lines)) ||
-    (settings.precisePreview ? preciseExcerpt(lines) : stockExcerpt(lines));
+  let body = previewBody(text, lines, result.isError, settings);
   // Keep the terminal status last, even when the tail was clipped or summarized.
   if (marker) {
     const trimmed = body.trimEnd();

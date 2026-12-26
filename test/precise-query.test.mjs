@@ -11,6 +11,24 @@ async function ingress(x, callId, text, name = "bash", extra = {}) {
   return await x.tools.ctx.waterfall("tools/post-execute", exec, result, async () => ({ kind: "accept" }));
 }
 
+test("query details preserve Unicode columns and count literal hits within budget", async t => {
+  const x = await setup(t, { queryDetails: true });
+  x.begin();
+  const text = "İ🙂".repeat(70000) + "A.b a.B " + "x".repeat(20000) + "A.B";
+  await ingress(x, "detail", text);
+  const args = {action:"read", target:"ingress:detail", query:"a.b"};
+  assert.equal((await x.context(args)).pageHits, 0);
+  const page = await x.context({...args, ignoreCase:true});
+  assert.equal(page.pageHits, 2);
+  assert.equal(page.nextMatchColumn, text.lastIndexOf("A.B"));
+  assert.equal(page.lines[0].column + page.lines[0].text.indexOf("A.b"), text.indexOf("A.b"));
+  assert.ok(x.controller().estimate(JSON.stringify(page)) <= 3900);
+  const next = await x.context({...args, ignoreCase:true, column:page.nextMatchColumn});
+  assert.equal(next.pageHits, 1);
+  assert.equal(next.nextMatchColumn, null);
+  assert.throws(() => readArchive(x.session, {...args, ignoreCase:true}, s => s.length), /queryDetails/);
+});
+
 test("precise query: a hit after 220k characters is visible on the first page without changing plain reads", async (t) => {
   const x = await setup(t, { preciseQuery: true });
   x.begin();

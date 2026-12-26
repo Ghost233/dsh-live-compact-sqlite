@@ -1,3 +1,29 @@
+## 本地候选 · 同步上游 1.3.1 至 c6a1797
+
+个人分区新增六个独立开关，默认关闭。编辑后手动保存，已挂载的预设请重载。清空覆盖值会恢复继承。
+
+- `sqliteZstd` 对 1 KiB 至 64 MiB 的新原文和归档尝试 zstd，只保存更小的结果。决策日志保持原样。容量和校验都按原文字节计算。关闭后仍解码已压缩记录，不自动重写历史。
+- `sqliteReclaim` 在新库创建时选择增量模式，删除事务提交后每次尝试回收最多 32 页。关闭后停止主动回收，保留库模式。空闲页可由 SQLite 复用，WAL 检查点前磁盘文件未必立即缩小。
+- `mixedPreview` 在普通摘录中标出带标签的单行 JSON、补丁文件和 hunk 的行号。最多解析 32 个候选、合计 1 Mi 个 UTF-16 代码单元，展示最多三条记录及四个补丁位置。
+- `extendedReads` 对成功的 OPS 文件读取，以及全部子调用均成功配对的 PTC 读取提供读取保护。扩展范围为 grep、glob、OpenViking read/find 与 OPS inspect_local_file、read_files、read_table、read_docx、read_pdf。其他命令不参与扩展。
+- `multiDiagnostics` 使用精准摘录规则，统计强诊断匹配行，最多显示三个不同片段。匹配行数不能用作真实失败用例数。
+- `queryDetails` 让带 query 的回读按列定位。`pageHits` 统计本页完整、不重叠的字面命中。`nextMatchColumn` 指向当前截断行下一处未完整展示的匹配，列号从零开始，单位为 UTF-16。连续读取仍用 `nextOffset` 和 `nextColumn`。可传 `ignoreCase: true`，默认区分大小写。
+
+### 存储兼容与离线维护
+
+启用前确认所有进程均使用支持 zstd 的本版插件和 Node 运行时。保存的 BLOB 短于原文字节数且带 zstd 帧标记时才尝试解码，旧版读取器不支持。降级前用本版离线导出到空目录并验证，再让旧版本使用导出结果。切勿让旧进程直接打开混合库。
+
+既有 `auto_vacuum=0` 的库需另行离线转换。先停止所有使用该根目录的进程，备份整个目录并核对可恢复性，预留重建空间。在确认目标为已有的 spine.sqlite 后，使用 SQLite 客户端在同一连接依次执行以下 SQL。运行时插件不会自行执行完整 VACUUM。
+
+```sql
+PRAGMA auto_vacuum = INCREMENTAL;
+VACUUM;
+PRAGMA auto_vacuum;  -- 预期 2
+PRAGMA quick_check;  -- 预期 ok
+```
+
+### 过往版本
+
 > **10.3.7 · 设置页原版与个人分支大分割**
 >
 > 重构插件设置页布局：上方完整保留上游 Live Compact v1.3.0 原版设置（「常用」+「高级设置」），下方通过醒目大分割线与独立卡片区「个人分支扩展 · Live Compact SQLite」将个人分支独有配置（共享归档容量状态与自定义上限、`precisePreview` 精准入站预览、`preciseQuery` 长行关键词按列回读）彻底隔开，并附带独立状态徽标。
