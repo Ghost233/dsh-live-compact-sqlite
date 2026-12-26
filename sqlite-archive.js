@@ -468,17 +468,27 @@ export function archivePut(filePath, body, options = {}) {
       return true;
     }, "archive-put");
   }
-  const hash = contentSha256(buffer);
-  const bytes = buffer.length;
-  const stored = encodeBody(buffer);
+  const rows = [[filePath, buffer], ...(options.companions ?? [])].map(([path, value]) => {
+    if (path !== filePath) {
+      cleanFile(path);
+      if (!exclusive || dirname(path) !== dirname(filePath) || !ARCHIVE_NAME_RE.test(basename(path)))
+        throw invalid("invalid companion archive");
+    }
+    const data = asBuffer(value);
+    if (!data) throw invalid("invalid archive body");
+    return {path, name: basename(path), stored: encodeBody(data), hash: contentSha256(data), bytes: data.length};
+  });
   return withSqliteTx(db, () => {
     sqliteEnsureArchiveSchemaInTx(db);
     if (exclusive) {
-      const result = db.prepare(`INSERT INTO archives(dir, name, body, sha256, bytes, mtime_ms)
-        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(dir, name) DO NOTHING`)
-        .run(loc.dir, loc.name, stored, hash, bytes, mtime);
-      if (!result.changes) throw Object.assign(new Error("EEXIST: archive already exists"), { code: "EEXIST", path: filePath });
+      const insert = db.prepare(`INSERT INTO archives(dir, name, body, sha256, bytes, mtime_ms)
+        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(dir, name) DO NOTHING`);
+      for (const {path, name, stored, hash, bytes} of rows) {
+        const result = insert.run(loc.dir, name, stored, hash, bytes, mtime);
+        if (!result.changes) throw Object.assign(new Error("EEXIST: archive already exists"), { code: "EEXIST", path });
+      }
     } else {
+      const [{stored, hash, bytes}] = rows;
       db.prepare(`INSERT INTO archives(dir, name, body, sha256, bytes, mtime_ms)
         VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(dir, name) DO UPDATE SET body = excluded.body, sha256 = excluded.sha256,

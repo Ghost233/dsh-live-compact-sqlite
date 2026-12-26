@@ -158,19 +158,29 @@ export function archiveBatch(engine, agent, items, verify) {
     }
     const created = [];
     try {
-      for (const [file, { body, bytes }] of writes) {
-        remaining -= bytes;
-        const result = saveShadowTransaction({
-          ...protection, shadow: root, sessionKey: sid, file, body, reserveBytes: remaining, required: true, cap,
+      if (archived) {
+        const [[file, body], ...companions] = Array.from(writes, ([path, entry]) => [path, entry.body]);
+        const saved = saveShadowTransaction({
+          ...protection, shadow: root, sessionKey: sid, file, body, companions, required: true, cap,
         });
-        if (!result.ok) denied();
+        if (!saved.ok) denied();
+        for (const path of writes.keys()) created.push({ file: path, archive: true });
+      }
+      for (const [file, { body, bytes }] of writes) {
+        if (!archived) {
+          remaining -= bytes;
+          const result = saveShadowTransaction({
+            ...protection, shadow: root, sessionKey: sid, file, body, reserveBytes: remaining, required: true, cap,
+          });
+          if (!result.ok) denied();
+        }
         if (archiveReady(root)) {
           // The transaction publishes through the archive database after
           // takeover; verify the committed row by its byte length. Physical
           // inode identity is meaningless for a virtual archive path.
           const info = archiveStat(file);
           if (!info || info.size !== Buffer.byteLength(body)) denied();
-          created.push({ file, archive: true });
+          if (!archived) created.push({ file, archive: true });
         } else {
           const identity = shadowFileIdentity(file);
           if (!identity) denied();

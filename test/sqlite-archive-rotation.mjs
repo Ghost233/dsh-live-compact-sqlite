@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendDecision, clearSessionCutPending, discardUnpublishedCut, listPluginShadows, listShadowEntries, rotateShadow, saveShadowTransaction } from "../shadow.js";
-import { markSqliteStoreReady, closeAllSqliteStores } from "../sqlite-store.js";
+import { archiveBatch } from "../penro-vault.js";
+import { markSqliteStoreReady, openSqliteStore, closeAllSqliteStores } from "../sqlite-store.js";
 import { activateArchives, archiveUsage, archiveRead, archiveStat, archivePut } from "../sqlite-archive.js";
 
 function setup(t) {
@@ -168,4 +169,26 @@ test("offline maintenance refuses an occupied rotation lock",async t=>{
   writeFileSync(join(root,".spine-rotation.lock"),"locked");
   assert.equal((await migrateLegacyArchivesToSqlite(root)).reason,"active-writer");
   assert.equal(exportSqliteToLegacyDir({root,outDir:join(root,"out")}).reason,"active-writer");
+});
+
+test("archive batch publishes body and metadata in one commit and rolls back on metadata failure", t => {
+  const { root } = setup(t);
+  const db = openSqliteStore(root);
+  const agent = {session:{id:"current"}};
+  const engine = {stateFor: () => ({}), shadowProtection: () => ({})};
+  const save = () => archiveBatch(engine, agent, [{target:"ingress:test-batch", text:"content", extra:{}}]);
+  const exec = db.exec.bind(db);
+  let commits = 0;
+  t.mock.method(db, "exec", sql => { if (sql === "COMMIT") commits++; return exec(sql); });
+  db.exec("CREATE TRIGGER reject_meta BEFORE INSERT ON archives WHEN NEW.name LIKE '%.json' BEGIN SELECT RAISE(ABORT, 'reject meta'); END");
+  assert.throws(save, /reject meta/);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM archives").get().n, 0);
+  assert.equal(commits, 0);
+  db.exec("DROP TRIGGER reject_meta");
+  const [{file, meta}] = save();
+  assert.equal(commits, 1);
+  assert.equal(archiveRead(file).toString(), "content");
+  assert.equal(JSON.parse(archiveRead(meta)).bytes, 7);
+  assert.throws(save, {code:"EEXIST"});
+  assert.equal(archiveRead(file).toString(), "content");
 });

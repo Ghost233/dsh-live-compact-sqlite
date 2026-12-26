@@ -4271,6 +4271,7 @@ export function saveShadowTransaction({
   shadow,
   file,
   body,
+  companions = [],
   reserveBytes = 0,
   required = false,
   protectPaths = [],
@@ -4297,8 +4298,8 @@ export function saveShadowTransaction({
     let pendingCreated = null;
     let pendingRegistered = false;
     let bodyWritten = false;
-    const assertDestinationAbsent = () => {
-      const destPath = scopedFile(file, rotationScope.root);
+    const assertDestinationAbsent = (path = file) => {
+      const destPath = scopedFile(path, rotationScope.root);
       if (!destPath) return;
       let exists = false;
       try {
@@ -4327,6 +4328,13 @@ export function saveShadowTransaction({
       // session owner or rotating so a contending loser never overwrites the
       // winner's session owner or reclaims older backups.
       if (managed && !isPendingBackup) assertDestinationAbsent();
+      let companionBytes = 0;
+      for (const [path, data] of companions) {
+        if (!managed || !HYBRID_NAME.test(basename(file)) || !HYBRID_NAME.test(basename(path)) ||
+            dirname(path) !== dirname(file) || typeof data !== "string") throw coordinationError(new Error("invalid archive batch"));
+        assertDestinationAbsent(path);
+        companionBytes += Buffer.byteLength(data);
+      }
       if (isPendingBackup) {
         assertDestinationAbsent();
         const pendingPath = scopedFile(`${file}.pending`, rotationScope.root);
@@ -4370,8 +4378,8 @@ export function saveShadowTransaction({
       } else {
         claimSharedSessionOwner(dir, access, shadow);
       }
-      const incoming = Buffer.byteLength(body) + reserveBytes;
-      if (!Number.isSafeInteger(reserveBytes) || reserveBytes < 0 || (reserveBytes && incoming > cap))
+      const incoming = Buffer.byteLength(body) + companionBytes + reserveBytes;
+      if (!Number.isSafeInteger(reserveBytes) || reserveBytes < 0 || ((reserveBytes || companions.length) && incoming > cap))
         throw new Error("spine: invalid shadow reservation");
       const rotation = rotateShadow({
         access,
@@ -4412,7 +4420,7 @@ export function saveShadowTransaction({
       }
       if (managed) {
         verifyRotationScope();
-        archivePut(file, body, rotation.oversize ? {} : { maxUsage: cap - reserveBytes });
+        archivePut(file, body, rotation.oversize ? {} : { maxUsage: cap - reserveBytes, companions });
       } else {
         writeShadowFile(file, body, access, {
           root: shadow,
