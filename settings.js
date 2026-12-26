@@ -9,6 +9,11 @@ export function bindShadowCapacity(config) {
   return () => { if (capacityConfig === binding) capacityConfig = undefined; };
 }
 
+export function sqliteOptions() {
+  const config = capacityConfig?.config;
+  return { sqliteZstd: plain(config?.sqliteZstd) === true, sqliteReclaim: plain(config?.sqliteReclaim) === true };
+}
+
 export function shadowCapacity(env = process.env) {
   const defaultBytes = 256 * MiB;
   const configured = plain(capacityConfig?.config?.shadowMaxMiB);
@@ -123,7 +128,7 @@ export function hybridSettings(config = {}, env = process.env) {
 }
 
 const PLUGIN_KEYS = new Set([
-  ...Object.keys(HYBRID_DEFAULTS), "shadowMaxMiB", "takeoverPresets", "forceCurrentModel", "engineMode",
+  ...Object.keys(HYBRID_DEFAULTS), "sqliteZstd", "sqliteReclaim", "shadowMaxMiB", "takeoverPresets", "forceCurrentModel", "engineMode",
   "appendOnlyReasoningGuard", "statelessResponsesRoutes", ...Object.keys(DEFAULTS),
 ]);
 
@@ -262,6 +267,8 @@ export function configSchema(z, stockSchema) {
       .description("活跃工作首次折叠的触发倍率。默认 2，paper-v1 固定为 2。").volatile(),
     foldConservatism: z.union([z.const("auto"), z.const("light"), z.const("standard"), z.number().min(Number.MIN_VALUE)])
       .description("折叠策略 auto、light、standard 或正数倍率。").volatile(),
+    sqliteZstd: z.boolean().description("压缩新写入的原文及归档，默认关闭。").volatile(),
+    sqliteReclaim: z.boolean().description("删除后限量回收 SQLite 空闲页，旧库需离线转换。").volatile(),
     shadowMaxMiB: count(1).max(Math.floor(Number.MAX_SAFE_INTEGER / MiB))
       .description("共享归档容量阈值（MiB），留空继承环境变量或默认 256 MiB。").volatile(),
     minTokens: count(1)

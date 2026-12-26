@@ -1,3 +1,4 @@
+import { sqliteOptions } from "./settings.js";
 /**
  * 边做边压 / Live Compact。替换宿主的压缩后端，不改前缀字节。
  * Replacement compaction backend. Do not rewrite the cached prefix.
@@ -875,7 +876,7 @@ function dispatchShadowTask(entry, payload, task) {
   task.timer = timer;
   entry.pending.set(id, task);
   try {
-    postShadowTaskMessage(entry, id, payload);
+    postShadowTaskMessage(entry, id, { ...payload, sqliteOptions: sqliteOptions() });
   } catch (error) {
     clearTimeout(timer);
     entry.pending.delete(id);

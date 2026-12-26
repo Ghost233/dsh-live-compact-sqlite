@@ -1,3 +1,4 @@
+import { decodeBody } from "./sqlite-codec.js";
 import { DatabaseSync } from "node:sqlite";
 import { archiveMaintenanceBusy } from "./shadow.js";
 import { createHash } from "node:crypto";
@@ -283,7 +284,7 @@ export function exportSqliteToLegacyDir({ root, outDir, force = false } = {}) {
       rawCount++;
       const targetDir = dirForRow(row.dir);
       mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-      const body = Buffer.isBuffer(row.body) ? row.body : Buffer.from(row.body);
+      const body = decodeBody(row);
       if (body.length !== Number(row.bytes) || sha256Hex(body) !== row.sha256) {
         throw new Error("database row failed hash verification: " + row.name);
       }
