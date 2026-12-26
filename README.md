@@ -15,6 +15,18 @@
 - `multiDiagnostics` 使用精准摘录规则，统计强诊断匹配行，最多显示三个不同片段。匹配行数不能用作真实失败用例数。
 - `queryDetails` 让带 query 的回读按列定位。`pageHits` 统计本页完整、不重叠的字面命中。`nextMatchColumn` 指向当前截断行下一处未完整展示的匹配，列号从零开始，单位为 UTF-16。连续读取仍用 `nextOffset` 和 `nextColumn`。可传 `ignoreCase: true`，默认区分大小写。
 
+### 离线压缩副本
+
+仅用于完成 SQLite v2 接管的归档根。先退出使用该库的所有进程，备份整个根目录，预留副本和 VACUUM 空间。使用支持 zstd 的 Node 24，在插件目录执行。`ROOT` 为原归档根，`NEW_DIR` 必须是根目录外尚不存在的目录。
+
+```sh
+node bin/optimize-sqlite.mjs --analyze ROOT
+node bin/optimize-sqlite.mjs --compress ROOT NEW_DIR
+node bin/optimize-sqlite.mjs --verify ROOT NEW_DIR
+```
+
+工具只生成数据库副本，保留原始绝对路径、逻辑用量、保护记录和游标，启用增量回收。它不会替换原库。副本不能直接当成另一个会话根，恢复时需保留原目录布局。运行期间有其他写入时丢弃该轮结果，停写后重新生成。不要手动删除原库的 WAL 或 SHM。回退时停写并恢复完整备份。
+
 ### 存储兼容与离线维护
 
 启用前确认所有进程均使用支持 zstd 的本版插件和 Node 运行时。保存的 BLOB 短于原文字节数且带 zstd 帧标记时才尝试解码，旧版读取器不支持。降级前用本版离线导出到空目录并验证，再让旧版本使用导出结果。切勿让旧进程直接打开混合库。

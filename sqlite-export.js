@@ -43,7 +43,7 @@ function exportArchives(root, staging, verifyList) {
   return counts;
 }
 
-function hasLiveWriters(root) {
+export function hasLiveWriters(root) {
   const checkPidText = (text) => {
     let pid = Number(String(text).trim());
     try { const parsed = JSON.parse(text); if (parsed?.pid) pid = Number(parsed.pid); } catch {}
@@ -69,7 +69,7 @@ function hasLiveWriters(root) {
   return false;
 }
 
-function hasPendingSidecars(root) {
+export function hasPendingSidecars(root) {
   const pending = /\.pending(?:-[0-9a-f]+\.tmp)?$/;
   let entries = [];
   try { entries = readdirSync(root, { withFileTypes: true }); } catch { return false; }
