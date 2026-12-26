@@ -473,10 +473,13 @@ export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, 
   const logicalPath = join(inputDir, fileName);
   const metaJson = JSON.stringify({ toolCallId: id, bytes: bytes.length, sha256: hash, turn: turn ?? null, name: name || "", label: pathLabel || "" });
   try {
+    const lookup = pruned
+      ? (entry.lookupPruned ??= db.prepare("SELECT sha256, bytes, meta_json, body FROM raws WHERE dir = ? AND name = ?"))
+      : (entry.lookupRaw ??= db.prepare("SELECT sha256, bytes, meta_json FROM raws WHERE dir = ? AND name = ?"));
+    // This probe is only a compression hint. Always decide identity under the write lock.
+    const stored = !pruned && bytes.length >= 1024 && sqliteOptions().sqliteZstd && !lookup.get(dir, fileName)
+      ? encodeBody(bytes) : bytes;
     const result = withSqliteTx(db, () => {
-      const lookup = pruned
-        ? (entry.lookupPruned ??= db.prepare("SELECT sha256, bytes, meta_json, body FROM raws WHERE dir = ? AND name = ?"))
-        : (entry.lookupRaw ??= db.prepare("SELECT sha256, bytes, meta_json FROM raws WHERE dir = ? AND name = ?"));
       const existing = lookup.get(dir, fileName);
       if (existing) {
         const record = { ok: true, existed: true, path: logicalPath, bytes: existing.bytes, sha256: existing.sha256, toolCallId: id };
@@ -503,7 +506,7 @@ export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, 
       }
       // A retained INSERT statement also retains the last bound body until rebound.
       db.prepare("INSERT INTO raws(dir, name, tool_call_id, body, sha256, bytes, meta_json, mtime_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(dir, fileName, id, encodeBody(bytes), hash, bytes.length, metaJson, Date.now());
+        .run(dir, fileName, id, stored, hash, bytes.length, metaJson, Date.now());
       bumpPinInTx(entry, dir, fileName);
       return { ok: true, existed: false, path: logicalPath, bytes: bytes.length, sha256: hash, toolCallId: id, label: pathLabel || "" };
     }, "capture");

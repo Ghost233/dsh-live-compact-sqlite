@@ -30,7 +30,7 @@ import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, load
 import { DEFAULTS, engineConfig, forceCurrentModel, hybridSettings, normalizeRetryConfig, readSettings, routeSettings, turnEndGainSetting } from "./settings.js";
 import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, hasPruneMarker, prunedTextContradictsOriginal, rawExcerptText, rawName, rawRecordExists, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
-import { bindCompactStorage, closeAllSqliteStores, isSqliteManagedDir, isSqliteUnavailableDir, sqliteReadCursor, sqliteWriteCursor } from "./sqlite-store.js";
+import { bindCompactStorage, SQLITE_BUSY, closeAllSqliteStores, isSqliteManagedDir, isSqliteUnavailableDir, sqliteReadCursor, sqliteWriteCursor } from "./sqlite-store.js";
 import { sqliteMigrationHold } from "./sqlite-migrate.js";
 import { startArchiveUpgrade } from "./sqlite-startup.js";
 import { archiveReady, archiveStat } from "./sqlite-archive.js";
@@ -2644,16 +2644,18 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           this.pendingCaptureKeys.add(key);
           let job;
           job = new Promise((resolve) => {
-            scheduleImmediate(() => {
+            scheduleImmediate(async () => {
               try {
-                if (paused(state) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
-                const current = this.cachedCaptureFor(session, event);
-                if (!current || current.retryable) {
-                  const record = this.captureOne(session, event);
+                for (let attempt = 0; ; attempt++) {
+                  if (paused(state) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
+                  const current = this.cachedCaptureFor(session, event);
+                  const record = current && !current.retryable
+                    ? this.pinCachedRaw(session, current) : this.captureOne(session, event);
                   this.noteCaptureResult(session, event, record);
-                } else {
-                  const pinned = this.pinCachedRaw(session, current);
-                  this.noteCaptureResult(session, event, pinned);
+                  if (!record?.retryable || (record.sqliteCode & 255) !== SQLITE_BUSY || attempt >= CAPTURE_RETRY_LIMIT) break;
+                  // Keep ownership of this pending key. Never block the host thread on SQLite.
+                  const delay = Math.min(250, 10 * 2 ** attempt);
+                  await new Promise(done => setTimeout(done, Math.ceil(delay * (0.5 + Math.random() / 2))));
                 }
               } catch (error) {
                 noteShadowWarning(ctx.logger, error);

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { fixture as sessionFixture, runtime } from "./helpers/runtime.mjs";
 import { BUSY_REASON, SQLITE_BUSY, sqliteRawName, contentSha256, isSqliteUnavailableDir, closeAllSqliteStores, markSqliteStoreReady, openSqliteStore, sqliteCaptureRaw,
   sqliteDbPath, sqliteDeleteRaw, sqliteReadCursor, sqliteReadPinSeq, sqliteReadRawByPath,
   sqliteRecordPin, sqliteStoreReady, sqliteWriteCursor, withSqliteTx } from "../sqlite-store.js";
@@ -223,4 +224,48 @@ test("deferred constraint causes real commit failure and rolls back cursor", t =
   }), /FOREIGN KEY/);
   assert.equal(db.isTransaction, false);
   assert.equal(sqliteReadCursor(root, "session"), null);
+});
+
+test("live capture retries busy writes asynchronously before releasing the pending job", async t => {
+  const h = runtime(t);
+  markSqliteStoreReady(h.root);
+  const { ctx, engine } = h.engine();
+  const f = h.use(sessionFixture());
+  const blocker = new DatabaseSync(sqliteDbPath(h.root));
+  t.after(() => blocker.close());
+  blocker.exec("BEGIN IMMEDIATE");
+  const event = f.session.eventAt(f.longRound[1]);
+  ctx.emit("session/event", f.session, event);
+  assert.equal(engine.pendingCaptures.size, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  const key = engine.rawKey(f.session, "long");
+  assert.equal(engine.rawSeen.get(key)?.sqliteCode, SQLITE_BUSY);
+  assert.equal(h.pruneCalls, 0);
+  blocker.exec("ROLLBACK");
+  await Promise.all(engine.pendingCaptures);
+  const record = engine.rawSeen.get(key);
+  assert.equal(record?.ok, true);
+  assert.equal(sqliteReadRawByPath(record.path, {includeText:true}).text, event.data.message.content[0].text);
+  assert.equal(engine.pendingCaptureKeys.size, 0);
+});
+
+test("busy live capture stops on disposal without a cut, pin or unpublished original", async t => {
+  const h = runtime(t);
+  markSqliteStoreReady(h.root);
+  const {ctx, engine} = h.engine();
+  const f = h.use(sessionFixture());
+  const blocker = new DatabaseSync(sqliteDbPath(h.root));
+  t.after(() => blocker.close());
+  blocker.exec("BEGIN IMMEDIATE");
+  const event = f.session.eventAt(f.longRound[1]);
+  ctx.emit("session/event", f.session, event);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(engine.rawSeen.get(engine.rawKey(f.session, "long"))?.retryable, true);
+  engine.disposed = true;
+  blocker.exec("ROLLBACK");
+  await Promise.all(engine.pendingCaptures);
+  assert.equal(engine.pendingCaptureKeys.size, 0);
+  assert.equal(blocker.prepare("SELECT count(*) AS n FROM raws").get().n, 0);
+  assert.equal(blocker.prepare("SELECT count(*) AS n FROM pins").get().n, 0);
+  assert.equal(h.pruneCalls, 0);
 });
