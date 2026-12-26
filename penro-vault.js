@@ -282,6 +282,26 @@ function lookup(session, target, resultSeq) {
   return { text: raw.text, source: "raw:" + event.seq };
 }
 
+// Plain reads still report the full line count, but only retain one page plus
+// the lookahead used to decide whether another page exists. Searches can skip
+// arbitrarily many lines and need random access for match details.
+function archiveLines(text, offset, limit, query) {
+  if (query) {
+    const lines = text.split("\n");
+    return { lines, totalLines: lines.length, base: 0 };
+  }
+  const lines = [];
+  let totalLines = 0, start = 0;
+  for (;;) {
+    const newline = text.indexOf("\n", start);
+    totalLines++;
+    if (totalLines >= offset && lines.length <= limit)
+      lines.push(text.slice(start, newline < 0 ? text.length : newline));
+    if (newline < 0) return { lines, totalLines, base: offset - 1 };
+    start = newline + 1;
+  }
+}
+
 export function readArchive(session, args, estimate, origin, onContent, options = {}) {
   if (onContent && typeof onContent === "object") {
     options = onContent;
@@ -307,10 +327,11 @@ export function readArchive(session, args, estimate, origin, onContent, options 
   if (!key || ![offset, limit, column].every(Number.isSafeInteger) || offset < 1 || limit < 1 || column < 0)
     denied();
   const { text, source } = lookup(session, key, resultSeq);
-  const lines = text.split("\n");
-  const end = Math.min(lines.length, Number(last ?? first ?? lines.length));
+  const limitRows = Math.min(500, limit);
+  const { lines, totalLines, base } = archiveLines(text, offset, limitRows, query);
+  const end = Math.min(totalLines, Number(last ?? first ?? totalLines));
   if (offset > end || (first && offset < Number(first))) denied();
-  const result = { target, totalLines: lines.length, offset, nextOffset: null, lines: [] };
+  const result = { target, totalLines, offset, nextOffset: null, lines: [] };
   // Match on the original UTF-16 text. Lowercasing the line can shift offsets.
   const pattern = args.ignoreCase ? new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu") : null;
   const find = text => pattern ? text.search(pattern) : text.indexOf(query);
@@ -318,19 +339,19 @@ export function readArchive(session, args, estimate, origin, onContent, options 
   const fits = () => estimate(JSON.stringify(details
     ? { ...result, pageHits: 16000, nextMatchColumn: text.length, nextColumn: text.length, nextOffset: end }
     : result)) <= 3900;
-  const limitRows = Math.min(500, limit);
   if (!options?.preciseQuery && !details) {
     for (let i = offset - 1; i < end; i++) {
-      if (query && !lines[i].includes(query)) continue;
+      const line = lines[i - base];
+      if (query && !line.includes(query)) continue;
       if (result.lines.length >= limitRows) {
         result.nextOffset = i + 1;
         break;
       }
       const start = i === offset - 1 ? column : 0;
-      const endColumn = snapEnd(lines[i], start, Math.min(lines[i].length, start + 16000));
-      const row = { line: i + 1, text: lines[i].slice(start, endColumn) };
+      const endColumn = snapEnd(line, start, Math.min(line.length, start + 16000));
+      const row = { line: i + 1, text: line.slice(start, endColumn) };
       result.lines.push(row);
-      if (start + row.text.length < lines[i].length || !fits()) {
+      if (start + row.text.length < line.length || !fits()) {
         result.nextOffset = i + 1;
         if (result.lines.length > 1) {
           result.lines.pop();
@@ -346,7 +367,7 @@ export function readArchive(session, args, estimate, origin, onContent, options 
     return finish();
   }
   for (let i = offset - 1; i < end; i++) {
-    const line = lines[i];
+    const line = lines[i - base];
     const hit = query ? find(line) : -1;
     if (query && hit < 0) continue;
     if (result.lines.length >= limitRows) {
