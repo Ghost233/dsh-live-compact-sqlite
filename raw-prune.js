@@ -1,10 +1,12 @@
-export const PRUNE_MARKER = "[... tool result middle pruned ...]";
+import { hasPruneMarker, pruneMarkerPositions, PRUNE_MARKER } from "./prune-marker.js";
+export { hasPruneMarker, pruneMarkerPositions, PRUNE_MARKER };
 
 export function prunedTextContradictsOriginal(prunedText, originalText) {
   if (typeof prunedText !== "string" || typeof originalText !== "string") return false;
-  const firstIdx = prunedText.indexOf(PRUNE_MARKER);
-  if (firstIdx < 0) return false;
-  const lastIdx = prunedText.lastIndexOf(PRUNE_MARKER);
+  const positions = pruneMarkerPositions(prunedText);
+  if (positions.length === 0) return false;
+  const firstIdx = positions[0];
+  const lastIdx = positions[positions.length - 1];
   const head = prunedText.slice(0, firstIdx).replace(/\r?\n+$/, "");
   const tail = prunedText.slice(lastIdx + PRUNE_MARKER.length).replace(/^\r?\n+/, "");
   if (originalText.length === 0) return true;

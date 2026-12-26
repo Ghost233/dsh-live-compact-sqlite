@@ -102,10 +102,15 @@ test("SQLite metadata-only reads verify bytes and reject pruned originals withou
   assert.equal(sqliteReadRawByPath(saved.path, { includeText: true }).text, text);
   const db = openSqliteStore(root);
   const update = db.prepare("UPDATE raws SET body = ?, bytes = ?, sha256 = ? WHERE tool_call_id = ?");
-  for (const [body, hash] of [["损坏", saved.sha256], [text + PRUNE_MARKER, contentSha256(text + PRUNE_MARKER)]]) {
+  const standalonePruned = `${text}\n${PRUNE_MARKER}\n`;
+  for (const [body, hash] of [["损坏", saved.sha256], [standalonePruned, contentSha256(standalonePruned)]]) {
     update.run(Buffer.from(body), Buffer.byteLength(body), hash, "large");
     assert.equal(sqliteReadRawByPath(saved.path).reason, "hash-mismatch");
   }
+  const quoted = `const doc = "${PRUNE_MARKER}";`;
+  const savedQuoted = captureToolResult({ dir, toolCallId: "quoted-prune", text: quoted });
+  assert.equal(savedQuoted.ok, true);
+  assert.equal(sqliteReadRawByPath(savedQuoted.path, { includeText: true }).text, quoted);
 });
 
 test("empty SQLite store still reclaims files from dead sessions only", (t) => {

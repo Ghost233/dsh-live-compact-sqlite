@@ -3,11 +3,14 @@
 import { createHash } from "node:crypto";
 import { resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
+import { paused } from "./penro-controls.js";
 import { archive } from "./penro-vault.js";
 import { validArchiveId } from "./penro-ids.js";
 import { shadowDirectory } from "./shadow.js";
 import { backgroundJobReceipt, exitCodeOf } from "./plan.js";
-import { POLICY_PRIORS, computeBashIngressThreshold, shouldOffloadMeasuredIngress } from "./penro-policy.js";
+import {
+  POLICY_PRIORS, computeBashIngressThreshold, measuredPreviewFloorBase, shouldOffloadMeasuredIngress,
+} from "./penro-policy.js";
 import { collectReadTargets, readTargets, ptcDispatches } from "./penro-read-targets.js";
 
 const excluded = new Set([
@@ -209,8 +212,28 @@ function shellExitMarker(name, result, text) {
   return `\n[exit code: ${code}]`;
 }
 
+const searches = new Set(["grep", "glob", "fs_search", "ls"]);
+
+// A pressure exception may only shorten a new, successful text result. For
+// PTC use the outer result and require evidence of completed searches only.
+function pressureCandidate(exec, result, text, dispatches) {
+  if (exec.parent || (exec.rootCallId && exec.rootCallId !== exec.callId) ||
+      result.isError !== false || result.content.length !== 1) return false;
+  if (exec.name !== "run_code") {
+    return searches.has(exec.name) || shellExitMarker(exec.name, result, text) === "\n[exit code: 0]";
+  }
+  if (!dispatches.length) return false;
+  const pending = new Set();
+  for (const { type, data } of dispatches) {
+    if (!searches.has(data.name) || !data.subCallId) return false;
+    if (type === "tool/ptc-dispatch-start") pending.add(data.subCallId);
+    else if (data.isError !== false || data.error || !pending.delete(data.subCallId)) return false;
+  }
+  return pending.size === 0;
+}
+
 export function offload(engine, exec, result, controller, settings) {
-  if (controller.state?.frozen) return;
+  if (paused(controller.state)) return;
   const { name, callId, agent } = exec;
   const dispatches = name === "run_code" ? ptcDispatches(agent?.session, callId) : [];
   const read = reads.has(name) || (dispatches.length > 0 && dispatches.every((event) => ptcReads.has(event.data.name)));
@@ -240,9 +263,15 @@ export function offload(engine, exec, result, controller, settings) {
   const dynamicThreshold = result.isError ? Math.max(POLICY_PRIORS.ERROR_INGRESS_FLOOR_TOKENS, base) : base;
   const threshold = settings.ingressMinTokens > 0 ? Math.max(dynamicThreshold, settings.ingressMinTokens) : dynamicThreshold;
   const large = text.length > 200000;
-  if (!large && Buffer.byteLength(text) * 2 < threshold) return;
+  const request = controller.state?.guardedRequest;
+  const candidate = request && !large && !read && policy.settings.preset === "latest" &&
+    pressureCandidate(exec, result, text, dispatches);
+  const floor = candidate
+    ? Math.min(threshold, Math.max(settings.ingressMinTokens || 0, 2 * POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS))
+    : threshold;
+  if (!large && Buffer.byteLength(text) * 2 < floor) return;
   const total = controller.estimate(text);
-  if (!large && total <= threshold) return;
+  if (!large && total <= floor) return;
   const lines = text.split("\n");
   const receipt = !result.isError && (!result.value?.kind || result.value.kind === "promoted")
     ? backgroundJobReceipt(text, name) : undefined;
@@ -261,21 +290,11 @@ export function offload(engine, exec, result, controller, settings) {
   const cost = controller.estimate(preview);
   const bodyTokens = controller.estimate(body + marker);
   if (cost >= total) return;
-  if (
-    !large && !read &&
-    !shouldOffloadMeasuredIngress(
-      controller.rates,
-      cw,
-      controller.latest,
-      policy.getCarrySteps(),
-      total,
-      cost,
-      policy.getOffloadPrior(),
-      readCap,
-      bodyTokens,
-    )
-  )
-    return;
+  const priced = large || read || (total > threshold && shouldOffloadMeasuredIngress(
+    controller.rates, cw, controller.latest, policy.getCarrySteps(), total, cost, policy.getOffloadPrior(), readCap, bodyTokens,
+  ));
+  if (!priced && (!candidate || total < 2 * measuredPreviewFloorBase(cost, bodyTokens) ||
+      !engine.avoidsGuardedPressure(agent, request, total, cost))) return;
   try {
     archive(engine, agent, target, text, {
       lengths: blocks.map((b) => b.text.length),
@@ -292,7 +311,9 @@ export function offload(engine, exec, result, controller, settings) {
   if (policy.settings.preset === "experimental")
     while (controller.pending.size > MAX_TRACKED_OFFLOADS)
       controller.pending.delete(controller.pending.keys().next().value);
-  controller.log("ingress-offload", { target, ingressSavedTokens: total - cost });
+  controller.log("ingress-offload", {
+    target, ingressSavedTokens: total - cost, ...(!priced ? { reason: "append-only-pressure" } : {}),
+  });
   return {
     kind: "accept",
     content: [{ type: "text", text: preview }, ...result.content.filter((b) => b.type !== "text")],

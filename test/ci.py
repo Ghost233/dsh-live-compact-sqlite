@@ -94,6 +94,7 @@ def check(root, version):
     run(package, "node", "--test", "test/public-exports.test.mjs")
     run(package, NPM, "run", "test:penro")
     run(package, NPM, "run", "test:release124")
+    run(package, NPM, "run", "test:release131")
     if version.startswith(("0.3.", "0.4.")):
         if version in ("0.3.0-rc.5", "0.4.0-alpha.1"):
             run(package, "node", "test/ci-dock.mjs", version)

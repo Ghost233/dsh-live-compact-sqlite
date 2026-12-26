@@ -9,6 +9,7 @@ import { fidelityContract, resolvePreset } from "./penro-presets.js";
 import { collectReadTargets, failedCalls, ptcDispatches, readTargets } from "./penro-read-targets.js";
 import { readable } from "./penro-structure-view.js";
 import { isCheckpointKind } from "./plan.js";
+import { paused } from "./penro-controls.js";
 import { hybridSettings } from "./settings.js";
 import {
   PolicyController,
@@ -176,16 +177,38 @@ function ptcOnly(engine, agent, schemas) {
   }
 }
 
+// Reverse MCP dispatch happens before the host has a call to replace. Remember
+// only the incompatible route on this live session, including across engine eviction.
+const bridgeRoutes = new WeakMap();
+const bridgeError = "Fold is unavailable on out-of-band MCP bridge turns (no matching trailing tool call)";
+function markBridge(controller, session) {
+  let routes = bridgeRoutes.get(session);
+  if (!routes) bridgeRoutes.set(session, routes = new Set());
+  routes.add(controller.routeKey);
+  controller.invalidateGrant();
+}
+
+// A parallel sibling may already have returned. Its result belongs to the
+// same trailing group and must not make a native call look like reverse MCP.
+function trailingCall(session, group, id) {
+  return id && group && session.surface.nodes.at(-1) === group.end &&
+    session.eventAt(group.start)?.type === "assistant/message" &&
+    calls(group.messages[0]).some(call => call.id === id);
+}
+
 function soloCall(controller, groups, exec) {
   const session = exec.agent.session;
   const outerId = exec.rootCallId || exec.callId;
   const nested = !!exec.parent || outerId !== exec.callId;
   const active = groups.at(-1);
   const outerCalls = calls(active?.messages[0]);
+  const matched = trailingCall(session, active, outerId);
+  if (!matched && (!nested || /^agy-mcp-/.test(exec.callId))) {
+    markBridge(controller, session);
+    throw Error(bridgeError);
+  }
   if (
-    !outerId || !active || session.eventAt(active.start).type !== "assistant/message" ||
-    outerCalls.length !== 1 || outerCalls[0].id !== outerId || active.messages.length !== 1 ||
-    session.surface.nodes.at(-1) !== active.start ||
+    !matched || outerCalls.length !== 1 || active.messages.length !== 1 ||
     groups.some((g) => !g.complete && g.tool && calls(g.messages[0]).length > 1 &&
       g.messages.length <= calls(g.messages[0]).length)
   ) throw Error("Fold must be called alone");
@@ -219,6 +242,7 @@ function inheritedCopy(session, target) {
 
 export class PenroSessionController {
   pending = new Map();
+  recalledThisTurn = new Set();
   sealedOuterIds = new Set();
   steps = 0;
   lastRead = new Map();
@@ -261,7 +285,9 @@ export class PenroSessionController {
     const cw = options.cacheWriteMultiplier ??
       (options.cost?.cacheWrite && options.cost.input > 0 ? options.cost.cacheWrite / options.cost.input : 1);
     this.cacheWriteMultiplier = Number.isFinite(cw) && cw > 0 ? cw : 1;
-    if (this.model !== model) this.invalidateGrant();
+    const routeKey = JSON.stringify([options.provider ?? route.provider, model]);
+    if (this.routeKey !== routeKey) this.invalidateGrant();
+    this.routeKey = routeKey;
     this.model = model;
     this.tier = { ...tier, fidelityContract: preset !== "paper-v1" && tier.fidelityContract };
     const config = {
@@ -277,6 +303,7 @@ export class PenroSessionController {
       this.cancelCorrection();
       this.invalidateGrant();
       this.pending.clear();
+      this.recalledThisTurn.clear();
       this.lastRead.clear();
       this.readSteps.clear();
       this.lastOutputTokens = undefined;
@@ -295,7 +322,7 @@ export class PenroSessionController {
   flushCorrection(session, event) {
     const pending = this.pendingCorrection;
     if (!pending) return;
-    const inactive = this.state.frozen || this.engine.disposed || this.engine.standDown() ||
+    const inactive = paused(this.state) || this.engine.disposed || this.engine.standDown() ||
       this.state.opPin || this.state.maintenanceJob || this.engine.appendOnlyGuard(pending.agent) ||
       resolvePreset(this.state.preset ?? hybridSettings(this.engine.liveConfig).penroPreset ?? "latest") !== "experimental";
     if (inactive || pending.signal?.aborted || session !== pending.session ||
@@ -349,7 +376,13 @@ export class PenroSessionController {
     if (this.policy.settings.preset === "experimental") this.policy.registerReread(registeredAt);
     else this.policy.onOffloadOutcome(true);
   }
-  recordArchiveMiss() {
+  recordArchiveMiss(source) {
+    if (source && this.policy.settings.preset === "latest") {
+      // Do not amplify feedback when a long archive needs multiple pages.
+      // Saturate instead of evicting: an evicted page could count twice.
+      if (this.recalledThisTurn.has(source) || this.recalledThisTurn.size >= 256) return;
+      this.recalledThisTurn.add(source);
+    }
     if (this.policy.onReuseObserved(this.policy.getReuseTau(), true) !== false)
       this.state.archiveMissCount = (this.state.archiveMissCount ?? 0) + 1;
   }
@@ -438,7 +471,8 @@ export class PenroSessionController {
     }
   }
   observe(event, session) {
-    if (this.state.frozen) {
+    if (event.type === "turn/start") this.recalledThisTurn.clear();
+    if (paused(this.state)) {
       this.cancelCorrection();
       this.invalidateGrant();
       return;
@@ -539,7 +573,7 @@ export class PenroSessionController {
   notice(agent, options) {
     const session = agent.session;
     this.configure(agent, options);
-    if (this.state.frozen) {
+    if (paused(this.state) || bridgeRoutes.get(session)?.has(this.routeKey)) {
       this.invalidateGrant();
       return;
     }
@@ -616,7 +650,7 @@ export class PenroSessionController {
         ptcOnly(this.engine, agent, options?.tools)
           ? "Call run_code alone with only await tools.live_compact_context({action:'fold',changes:[{start_id,end_id,text}]}). Use tools.live_compact_context({action:'find',queries:[...]}) to inspect groups."
           : "Call live_compact_context alone with action='fold', changes=[{start_id,end_id?,text}]. Use find to inspect groups.",
-        "r=work; x=summary. Each listed entry (id or a..b) is a separate surface block. Never span start_id..end_id across entries or user/protected turns. Select multiple entries in listed order without skipping an intervening listed entry of the same kind. Use text:null to delete an obsolete entry. To reconcile non-adjacent summaries, delete the earlier entry and put the reconciled text in the later entry in the same call.",
+        "r=work; x=summary. Each listed entry is a separate surface block. For A..B pass {\"start_id\":\"A\",\"end_id\":\"B\"}. For a single ID omit end_id. Never span across entries or user/protected turns. Select multiple entries in listed order without skipping an intervening listed entry of the same kind. Use text:null to delete an obsolete entry. To reconcile non-adjacent summaries, delete the earlier entry and put the reconciled text in the later entry in the same call.",
         this.policy.settings.preset === "experimental" &&
           "For one summary only: correction:true appends a factual correction at the tail and preserves the original; override:true explicitly permits a non-shrinking in-place rewrite. Use only one mode per change.",
         this.tier.fidelityContract ? fidelityContract : "Preserve constraints, decisions, evidence, failures and next actions.",
@@ -661,16 +695,17 @@ export class PenroSessionController {
     const session = exec.agent.session;
     exec.signal?.throwIfAborted();
     if (this.sealed(exec)) throw Error("Fold must be called alone");
+    if (/^agy-mcp-/.test(exec.callId) && ["read", "find"].includes(args.action)) markBridge(this, session);
     if (args.action === "read") {
       const base = archiveTarget(args.target)?.key ?? "";
       const { preciseQuery } = hybridSettings(this.engine.liveConfig);
       const readOptions = preciseQuery ? { preciseQuery: true } : undefined;
-      if (base === "fold:index") return readArchive(session, args, this.estimate, undefined, readOptions);
-      let origin, page;
+      if (base === "fold:index") return readArchive(session, args, this.estimate, undefined, undefined, readOptions);
+      let origin, page, source;
       try {
         if (session.inheritedEventCount > 0)
           origin = await inheritedSource(this.engine, session, args.target, exec.signal);
-        page = readArchive(session, args, this.estimate, origin, readOptions);
+        page = readArchive(session, args, this.estimate, origin, key => { source = key; }, readOptions);
       } catch (error) {
         exec.signal?.throwIfAborted();
         if (error.code === "ENOENT") {
@@ -680,9 +715,14 @@ export class PenroSessionController {
         if (!origin) throw error;
         throw Error("Inherited archive unavailable: missing or unverifiable original, or invalid read range");
       }
-      const ingressKey = base.startsWith("ingress:") ? base : "ingress:" + base;
-      if (base.startsWith("ingress:") || this.pending.has(ingressKey)) this.recordReread(ingressKey);
-      else this.recordArchiveMiss();
+      if (this.policy.settings.preset === "latest") {
+        if (source?.startsWith("ingress:")) this.recordReread(source);
+        else if (source) this.recordArchiveMiss(source);
+      } else {
+        const ingressKey = base.startsWith("ingress:") ? base : "ingress:" + base;
+        if (base.startsWith("ingress:") || this.pending.has(ingressKey)) this.recordReread(ingressKey);
+        else this.recordArchiveMiss();
+      }
       this.log("recall", { target: args.target });
       return page;
     }
@@ -724,6 +764,7 @@ export class PenroSessionController {
     }
     if (!["fold", "replace"].includes(args.action) || !hybridSettings(this.engine.liveConfig).stageFold)
       throw Error("Unsupported action");
+    if (this.state.enabled === false) throw Error("Live Compact is disabled for this session");
     if (this.state.frozen) throw Error("Live Compact is frozen for this session");
     if (this.engine.appendOnlyGuard(exec.agent)) throw Error("Append-only reasoning guard");
     if (this.foldPaused()) {
@@ -752,12 +793,17 @@ export class PenroSessionController {
       }
     } catch (error) {
       if (!exec.signal?.aborted) {
+        if (error?.message === bridgeError) {
+          // An unsupported transport cannot be repaired by retrying the prompt.
+          try {
+            this.engine.recordDecision(this.state, { phase: "stage-fold", result: "rejected", reason: bridgeError });
+          } catch { /* Diagnostics must not mask the bridge error. */ }
+          throw error;
+        }
         // A bundled call consumes its own grant without earning a validation retry.
         const active = groups.at(-1);
         if (error?.message === "Fold must be called alone" && active && this.grant?.session.deref() === session &&
-            this.grant.user === activeUserSeq(groups) && active.start === session.surface.nodes.at(-1) &&
-            session.eventAt(active.start).type === "assistant/message" &&
-            calls(active.messages[0]).some((call) => call.id === (exec.rootCallId || exec.callId)))
+            this.grant.user === activeUserSeq(groups) && trailingCall(session, active, exec.rootCallId || exec.callId))
           this.invalidateGrant();
         this.recordFoldRejection(error?.message);
       }
@@ -876,7 +922,7 @@ function stageCorrection(controller, groups, changes, exec, outer) {
   const generation = session.surface.contentGeneration;
   archiveBatch(engine, agent, [{ target, text: dir.transcript, extra: dir.metadata }], () => {
     exec.signal?.throwIfAborted();
-    if (controller.state.frozen || engine.appendOnlyGuard(agent) || engine.standDown() || engine.disposed ||
+    if (paused(controller.state) || engine.appendOnlyGuard(agent) || engine.standDown() || engine.disposed ||
         controller.state.opPin || controller.state.maintenanceJob ||
         controller.policy.settings.preset !== "experimental" || generation !== session.surface.contentGeneration)
       throw Error("Inactive engine");
@@ -918,16 +964,31 @@ async function commit(controller, groups, changes, exec, outer) {
       grant.retryStep = outer.seq;
       throw Error("Invalid fold change");
     }
-    const { start_id, end_id, text, correction, override } = change;
+    let { start_id, end_id } = change;
+    const { text, correction, override } = change;
+    // Normalize display shorthand only. All grant and surface checks below
+    // apply to the same endpoints as an explicit two-field request.
+    if (typeof start_id === "string" && (end_id == null || end_id === "")) {
+      const range = /^([rx]\d{6})\.\.([rx]\d{6})$/.exec(start_id);
+      if (range) [, start_id, end_id] = range;
+    }
     if ([correction, override].some((value) => value !== undefined && typeof value !== "boolean"))
       throw Error("Expected boolean correction or override");
-    const targetEndId = end_id ?? start_id;
+    const invalid = message => {
+      grant.retryStep = outer.seq;
+      throw Error(message);
+    };
+    const targetEndId = end_id === "" ? start_id : end_id ?? start_id;
+    if (![start_id, targetEndId].every(id => typeof id === "string" && /^[rx]\d{6,}$/.test(id)))
+      invalid('Invalid fold ID. Split notice A..B as {"start_id":"A","end_id":"B"} or omit end_id for one ID');
     const i = groups.findIndex((g) => g.id === start_id),
       j = groups.findIndex((g) => g.id === targetEndId);
-    if (i < 0 || j < i || text !== null &&
-        (typeof text !== "string" || !text.trim() || text.length > 32000 || /<\/?penro_directory\b/.test(text))) {
-      grant.retryStep = outer.seq;
-      throw Error("Invalid fold range or summary");
+    if (i < 0 || j < 0) invalid("Unknown fold " + (i < 0 ? "start_id" : "end_id") + ". Use IDs from the current notice");
+    if (j < i) invalid("Fold end_id precedes start_id. Use the listed order");
+    if (text !== null) {
+      if (typeof text !== "string" || !text.trim()) invalid("Fold summary must be non-empty text or null for deletion");
+      if (text.length > 32000) invalid("Fold summary exceeds 32000 characters");
+      if (/<\/?penro_directory\b/.test(text)) invalid("Omit penro_directory tags from the fold summary");
     }
     const span = groups.slice(i, j + 1);
     if ((correction || override) && (span.length !== 1 || span[0].kind !== "summary" || text === null || correction))
@@ -1042,7 +1103,7 @@ async function commit(controller, groups, changes, exec, outer) {
   const items = plans.map(({ target, dir }) => ({ target, text: dir.transcript, extra: dir.metadata }));
   archiveBatch(engine, agent, items, () => {
     exec.signal?.throwIfAborted();
-    if (controller.state.frozen || engine.appendOnlyGuard(agent) || engine.standDown() || engine.disposed ||
+    if (paused(controller.state) || engine.appendOnlyGuard(agent) || engine.standDown() || engine.disposed ||
         controller.state.opPin || controller.state.maintenanceJob || grant !== controller.grant) throw Error("Inactive engine");
     const currentOuter = soloCall(controller, groupsOf(engine, session, pairing), exec);
     if (currentOuter.seq !== outer.seq) throw Error("Fold must be called alone");

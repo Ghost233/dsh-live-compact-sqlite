@@ -931,7 +931,7 @@ for (const mode of ["hybrid", "pure"]) test(`${mode}: reject backwards and overl
   const outer = outerCall(x);
   const fold = (changes) => x.context({ action: "fold", changes }, outer.exec);
   const pendingSeq = x.session.seq;
-  await assert.rejects(fold([change(4, 1, "backwards")]), /Invalid fold range or summary/);
+  await assert.rejects(fold([change(4, 1, "backwards")]), /end_id precedes start_id/);
   await assert.rejects(fold([change(0, 5, "first"), change(5, 8, "overlap")]), /Protected or stale range/);
   assert.equal(x.session.seq, pendingSeq);
   outer.finish();
@@ -1035,7 +1035,7 @@ test("hybrid: fold guidance explains independent work and summary order (#116)",
   const ids = [...x.controller().grant.spans.keys()];
   assert.equal(ids.length, 3);
   assert.match(notice, /Each listed entry .* separate surface block/);
-  assert.match(notice, /Never span start_id\.\.end_id across entries/);
+  assert.match(notice, /Never span across entries/);
   assert.match(notice, /listed order without skipping/);
   assert.match(notice, /1–8 changes/);
   const outer = outerCall(x);
@@ -1740,7 +1740,7 @@ test("hybrid: one fresh fold notice after find or invalid arguments (#106)", asy
       const nested = ({ exec }) => ({ parent: {}, rootCallId: exec.callId, callId: exec.callId + ":ptc:1" });
       if (scenario === "invalid" || scenario === "limit") {
         const changes = scenario === "limit" ? Array(9).fill(valid) : [{ ...valid, text: " " }];
-        await assert.rejects(x.context({ action: "fold", changes }, nested(outer)), /Expected 1|Invalid fold/);
+        await assert.rejects(x.context({ action: "fold", changes }, nested(outer)), /Expected 1|Fold summary must be non-empty/);
       } else if (scenario !== "ignored") {
         const { matches } = await x.context({ action: "find", queries: ["information"] }, nested(outer));
         assert.equal(matches[0].id, id);

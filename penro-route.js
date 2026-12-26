@@ -2,8 +2,27 @@
 // reasoning text are not evidence of a signed or encrypted prefix.
 const present = value => typeof value === "string" && value.trim().length > 0;
 
+// DSH pi-ai keeps native replay flags in an index-aligned envelope,
+// separate from the model-visible reasoning text. Never decode or log it.
+const boundApis = new Set([
+  "anthropic-messages", "openai-responses", "azure-openai-responses", "openai-codex-responses",
+  "responses", "magpie-responses",
+]);
+
+function protectedReplay({ source, content }) {
+  const replay = source?.replayState, response = replay?.response;
+  if (source?.kind !== "model" || response?.kind !== "pi-ai" || response.version !== 2 ||
+      !boundApis.has(response.api) || !present(source.provider) || !present(source.model) ||
+      response.provider !== source.provider || response.model !== source.model ||
+      !Array.isArray(replay.blocks) || replay.blocks.length !== content.length ||
+      !replay.blocks.every((block, i) => block && block.type === content[i]?.type)) return false;
+  return replay.blocks.some(block => block.type === "reasoning" &&
+    (block.redacted === true || present(block.thinkingSignature)));
+}
+
 function protectedMessage(message) {
   if (message?.role !== "assistant" || !Array.isArray(message.content)) return false;
+  if (protectedReplay(message)) return true;
   return message.content.some(block => {
     if (block?.type === "redacted_thinking") return true;
     if (block?.type === "thinking") return present(block.signature);
@@ -45,12 +64,12 @@ function adapter(route) {
 }
 
 // Only these two synchronous decisions share a read. No state survives the call.
-export function guardedEngine(engine, agent) {
+export function guardedEngine(engine, agent, events) {
   let layers;
   const readLayers = engine.hostService?.("ghostPerformanceFix")?.enabled("compactRoutes")
     ? () => layers ??= engine.providerLayers() : undefined;
   if (engine.appendOnlyGuard(agent, undefined, readLayers)) return;
-  return engine.engineFor(agent, readLayers);
+  return engine.engineFor(agent, events, readLayers);
 }
 
 function configuredAdapter(engine, provider, model, readLayers) {
@@ -70,12 +89,61 @@ function configuredAdapter(engine, provider, model, readLayers) {
   return adapter(engine.listedProviders?.().find(p => (p.id ?? p.provider) === provider));
 }
 
-// A prepared agent-loop request may know its adapter before the durable
-// header does. Retain only the route and a boolean, never the prompt.
+// The declaration is a transport contract, not evidence that individual
+// messages can be replayed. Reject opaque adapter state without decoding it.
+const assistantFields = new Set(["id", "role", "source", "content"]);
+const sourceFields = new Set(["kind", "provider", "model"]);
+const textFields = new Set(["type", "text"]);
+const callFields = new Set(["type", "id", "name", "arguments"]);
+const only = (value, fields) => Object.keys(value).every(key => fields.has(key));
+function plainAssistant(message, matches) {
+  if (message?.role !== "assistant" || message.source?.kind !== "model" || !matches(message.source) ||
+      !only(message, assistantFields) || !only(message.source, sourceFields) || !Array.isArray(message.content)) return false;
+  return message.content.every(block => {
+    if (block?.type === "text") return typeof block.text === "string" && only(block, textFields);
+    return block?.type === "tool-call" && present(block.id) && present(block.name) &&
+      typeof block.arguments === "string" && only(block, callFields);
+  });
+}
+
+function continuation(route) {
+  return route?.previousResponseId != null || route?.previous_response_id != null ||
+    route?.conversation != null || route?.conversationId != null || route?.conversation_id != null || route?.store === true;
+}
+
+function plainReplay(agent, request, options, selected, matches) {
+  const { session } = agent;
+  if (selected === null || (selected && !matches(selected)) || continuation(selected) || continuation(agent.options)) return false;
+  const { nodes } = session.surface ?? {};
+  if (!Array.isArray(nodes) || !Number.isSafeInteger(request.generation) || typeof session.eventAt !== "function") return false;
+  const header = session.requestHeader?.()?.config, context = session.requestContext?.();
+  if (!matches(header) || !matches(context) || continuation(header) || continuation(context)) return false;
+  if (options) {
+    if (!matches(options) || !present(session.id) || options.sessionId !== session.id ||
+        continuation(options) || !Array.isArray(options.messages) ||
+        options.messages.length !== nodes.length || options.messages.some(m =>
+          m?.role === "assistant" ? !plainAssistant(m, matches) : !["user", "system", "tool"].includes(m?.role))) return false;
+    request.checked = 0;
+  }
+  // A tool call can introduce replay metadata *after* a fold notice. Inspect
+  // newly appended assistant events again before allowing the actual edit.
+  if (request.checked == null || request.checked > nodes.length) return false;
+  for (let i = request.checked; i < nodes.length; i++) {
+    const event = session.eventAt(nodes[i]);
+    if (!event || (event.type === "assistant/message" && !plainAssistant(event.data?.message, matches))) return false;
+  }
+  request.checked = nodes.length;
+  return true;
+}
+
+// Track only route identity, surface generation and validation flags, never messages.
 const requests = new WeakMap();
-export function appendOnlyReason(engine, agent, mode, options, selected, readLayers) {
-  if (mode === "on") return "forced";
-  if (mode === "off") return null;
+export function appendOnlyReason(engine, agent, mode, options, selected, routes = [], readLayers) {
+  if (mode === "on" || mode === "off") {
+    const previous = requests.get(agent.session);
+    if (previous) previous.checked = undefined;
+    return mode === "on" ? "forced" : null;
+  }
   const { session } = agent;
   let header;
   try { header = session.requestHeader?.()?.config ?? session.requestContext?.(); } catch {}
@@ -101,10 +169,19 @@ export function appendOnlyReason(engine, agent, mode, options, selected, readLay
   const model = current.model ?? header.model;
   const matches = route => route != null && route.model === model && route.provider === provider;
   if ((matches(request) && request.protected) || protectedSurface(session)) return "protected-replay";
+  if (!options && request?.checked != null && !matches(request)) return "responses";
   if (!reasoningModel(model)) return null;
   const api = adapter(current) ?? (matches(request) ? request.api : undefined) ??
     (matches(header) ? adapter(header) : undefined) ??
     (matches(agent.options) ? adapter(agent.options) : undefined) ??
     configuredAdapter(engine, provider, model, readLayers) ?? provider;
-  return /^(?:openai-|magpie-)?responses$/i.test(api) ? "responses" : null;
+  const declared = present(provider) && present(model) && routes.some(matches);
+  if (!/^(?:openai-|magpie-)?responses$/i.test(api)) return declared && api === provider ? "responses" : null;
+  if (declared && matches(request)) {
+    try {
+      if (plainReplay(agent, request, options, selected, matches)) return null;
+    } catch { /* Missing route or history is not permission to rewrite. */ }
+  }
+  if (request) request.checked = undefined;
+  return "responses";
 }

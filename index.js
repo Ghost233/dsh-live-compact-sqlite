@@ -14,7 +14,8 @@
  */
 import { appendOnlyReason, guardedEngine } from "./penro-route.js";
 import { installHybrid, installControls, owns } from "./penro-host.js";
-import { observePrompt, readControls } from "./penro-controls.js";
+import { bindControls as bindSessionControls, paused, readControls } from "./penro-controls.js";
+import { appendCutCheckpoint, bindStats, observePrompt, recordLocalCut } from "./penro-history.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -25,9 +26,9 @@ import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { observeBatch, observeUsage } from "./penro-economics.js";
 import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext } from "./adapter.js";
-import { DEFAULTS, engineConfig, forceCurrentModel, hybridSettings, normalizeRetryConfig, readSettings, routeSettings } from "./settings.js";
+import { DEFAULTS, engineConfig, forceCurrentModel, hybridSettings, normalizeRetryConfig, readSettings, routeSettings, turnEndGainSetting } from "./settings.js";
 import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
-import { captureOwnedToolResult, contentHash, PRUNE_MARKER, prunedTextContradictsOriginal, rawExcerptText, rawName, rawRecordExists, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
+import { captureOwnedToolResult, contentHash, hasPruneMarker, prunedTextContradictsOriginal, rawExcerptText, rawName, rawRecordExists, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
 import { closeAllSqliteStores, isSqliteManagedDir, isSqliteUnavailableDir, sqliteReadCursor, sqliteWriteCursor } from "./sqlite-store.js";
 import { sqliteMigrationHold } from "./sqlite-migrate.js";
 import { startArchiveUpgrade } from "./sqlite-startup.js";
@@ -455,8 +456,9 @@ function projectedDrain(total, chunk, saved, following) {
   };
 }
 
-function lowGainBatch(batch, floor) {
-  return batch.estimatedSaved < floor && batch.estimatedRewrite > batch.estimatedSaved;
+function lowGainBatch(batch, guard) {
+  if (guard.maxRewriteRatio) return batch.estimatedRewrite > guard.maxRewriteRatio * batch.estimatedSaved;
+  return batch.estimatedSaved < guard.minGain && batch.estimatedRewrite > batch.estimatedSaved;
 }
 
 const cacheObservations = new WeakMap();
@@ -476,9 +478,7 @@ function observedCache(session, events) {
   return false;
 }
 
-function turnEndGainFloor(agent, config, settings, total, growth) {
-  const floor = settings.turnEndMinGain;
-  if (!(floor > 0)) return 0;
+function routePressureLimit(agent, config, request) {
   const { session } = agent;
   let route, context;
   try {
@@ -492,14 +492,29 @@ function turnEndGainFloor(agent, config, settings, total, growth) {
   } catch { return 0; }
   const window = context.contextWindow;
   const reserve = route.maxTokens;
+  if (request && (!sameRoute(route, request) ||
+      (request.contextWindow != null && request.contextWindow !== window) ||
+      (request.maxTokens != null && request.maxTokens !== reserve))) return 0;
   if (!Number.isSafeInteger(window) || window <= 0 || !Number.isSafeInteger(reserve) || reserve < 0) return 0;
 
-  // Mirror the host pressure line for this exact route. Unknown capacity or
-  // output reservation must not make the plugin delay a potentially useful cut.
+  // Match the host pressure line only when the route and its budget are known.
   const policy = config.modelPolicies?.find((entry) => sameRoute(entry, route));
   const ratio = policy?.thresholdRatio ?? config.thresholdRatio;
   const headroom = policy?.headroomTokens ?? config.headroomTokens;
-  const limit = Math.floor(Math.min(window * ratio, window - reserve - headroom, settings.bigGate));
+  return Math.floor(Math.min(window * ratio, window - reserve - headroom));
+}
+
+// A large window can have ample slack even above the fixed emergency line.
+function roomToDefer(agent, config, settings, total, growth) {
+  const limit = Math.min(routePressureLimit(agent, config), settings.bigGate);
+  if (limit === 0) return total < URGENT_TOKENS;
+  return total + Math.max(growth, limit * 0.1) < limit;
+}
+
+function turnEndGainFloor(agent, config, settings, total, growth) {
+  const floor = settings.turnEndMinGain;
+  if (!(floor > 0)) return 0;
+  const limit = Math.min(routePressureLimit(agent, config), settings.bigGate);
   return total + Math.max(growth, floor) < limit ? floor : 0;
 }
 
@@ -1044,7 +1059,7 @@ function pruneReplacementProvenance(session, event, record) {
       return "contradicted";
     }
     const priorText = String(messageText(prior.data?.message) ?? "");
-    if (!priorText.includes(PRUNE_MARKER)) {
+    if (!hasPruneMarker(priorText)) {
       return Buffer.byteLength(priorText, "utf8") === record.bytes && contentHash(priorText) === record.sha256
         ? "matched"
         : "contradicted";
@@ -2119,7 +2134,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
         if (!useLong && ordinary && read && process.env.SPINE_CARD_USAGE !== "1" &&
             longEnd <= ordinaryEntry.endIndex && longChunk.prefix > ordinaryEntry.chunk.prefix &&
             total - Math.min(ordinary.estimatedSaved, read.estimatedSaved) <= settings.keepRoundTokens &&
-            !lowGainBatch(read, context.turnEnd.minGain) && read.estimatedRewrite < ordinary.estimatedRewrite) {
+            !lowGainBatch(read, context.turnEnd) && read.estimatedRewrite < ordinary.estimatedRewrite) {
           useLong = true;
         }
         context.turnEnd.following = (useLong ? read : ordinary)?.following;
@@ -2603,7 +2618,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           if (event.surfaceOp?.op === "replace" && !isCheckpointKind(event.data?.source?.kind))
             penro?.onSurfaceChanged?.();
           penro?.observe(event, session);
-          if (state?.frozen || !hybridSettings(this.liveConfig).localCut) return;
+          if (paused(state) || !hybridSettings(this.liveConfig).localCut) return;
           if (event?.type === "turn/end" && isCuttableTurnEnd(event)) {
             const state = this.sessionState.get(sessionKey({ session }));
             const liveAgent = liveAgentOf(state);
@@ -2629,7 +2644,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           job = new Promise((resolve) => {
             scheduleImmediate(() => {
               try {
-                if (state?.frozen || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
+                if (paused(state) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
                 const current = this.cachedCaptureFor(session, event);
                 if (!current || current.retryable) {
                   const record = this.captureOne(session, event);
@@ -2662,7 +2677,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (status !== "idle" || !hybridSettings(this.liveConfig).localCut) return;
         if (this.standDown?.()) return;
         const state = this.stateFor(agent);
-        if (state.frozen || state.turnEndScheduled) return;
+        if (paused(state) || state.turnEndScheduled) return;
         const events = agent.session.snapshotEvents();
         if (state.turnEndSeq <= state.lastMaintenanceTurnEndSeq && latestTurnCompleted(events)) {
           const completed = latestCompletedTurnEnd(events);
@@ -2675,6 +2690,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       });
       ctx.on("agent/pre-step", async (event, next) => {
         const { agent, signal } = event;
+        if (this.stateFor(agent).enabled === false) return next?.();
         await this.waitForMaintenance(agent, signal);
         if (typeof next !== "function") return;
         const settings = hybridSettings(this.liveConfig);
@@ -2686,7 +2702,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (!settings.localCut || process.env.SPINE_MID_TURN === "0" || !this.config.auto || !signal || signal.aborted ||
             agent.status !== "running" || this.standDown()) return admit();
         const state = this.stateFor(agent);
-        if (state.frozen || state.warming || state.stepCheck) return admit();
+        if (paused(state) || state.warming || state.stepCheck) return admit();
         const check = { signal, revision: agent.session.seq, cleared: false };
         state.stepCheck = check;
         try {
@@ -2863,6 +2879,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const key = sessionKey(agent);
     let state = this.sessionState.get(key);
     if (state) {
+      if (state.statsPrefix?.session.deref() !== agent.session) bindSessionControls(state, agent.session);
+      bindStats(state, agent.session);
       state.liveAgent = toLiveRef(agent);
       this.sessionState.delete(key);
       this.sessionState.set(key, state);
@@ -2897,6 +2915,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       cardRawPaths: [],
       cardRawPathsStructured: false,
     };
+    bindStats(state, agent.session);
+    bindSessionControls(state, agent.session);
     this.sessionState.set(key, state);
     this.enforceSessionLimits(key);
     return state;
@@ -2906,7 +2926,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!hybridSettings(this.liveConfig).localCut) return false;
     if (this.standDown?.()) return;
     const state = this.stateFor(agent);
-    if (state.frozen) return false;
+    if (paused(state)) return false;
     const boundaryCompleted = Number.isInteger(state.turnEndSeq) && state.turnEndSeq >= 0;
     if (!latestTurnCompleted(events) && !boundaryCompleted) return;
     if (state.warming) {
@@ -2964,7 +2984,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!hybridSettings(this.liveConfig).localCut) return false;
     const { session } = agent;
     const state = this.stateFor(agent);
-    if (state.frozen) return false;
+    if (paused(state)) return false;
     if (signal.aborted || this.disposed || this.standDown() || agent.status !== "running" ||
         agent.inbox?.nextStep?.length || agent.inbox?.nextTurn?.length ||
         state.warming || state.maintenanceJob || state.retryScheduled || state.pendingMaintenance ||
@@ -3018,7 +3038,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const midTurn = stepEndSeq !== undefined;
     if (this.standDown?.() || signal?.aborted) return;
     const state = this.stateFor(agent);
-    if (state.frozen) return false;
+    if (paused(state)) return false;
     if (state.warming) {
       state.turnEndPending = true;
       return;
@@ -3040,7 +3060,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       let observation, reservation;
       let outcome = false;
       try {
-        if (state.frozen || !hybridSettings(this.liveConfig).localCut) return false;
+        if (paused(state) || !hybridSettings(this.liveConfig).localCut) return false;
         const settings = readSettings(this.liveConfig);
         const events = agent.session.snapshotEvents();
         const start = latestTurnStart(events);
@@ -3188,7 +3208,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!hybridSettings(this.liveConfig).localCut) return false;
     if (this.standDown?.()) return;
     const state = this.stateFor(agent);
-    if (state.frozen) return false;
+    if (paused(state)) return false;
     if (Number.isInteger(seq)) {
       if (seq >= state.turnEndSeq && boundaryEvent) state.turnEndEvent = boundaryEvent;
       state.turnEndSeq = Math.max(state.turnEndSeq, seq);
@@ -3197,7 +3217,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     state.turnEndScheduled = true;
     scheduleImmediate(async () => {
       state.turnEndScheduled = false;
-      if (state.frozen || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
+      if (paused(state) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
       // `turn/end` is the host's persisted turn boundary.  Some CLI agents
       // expose `whenIdle()` but never resolve it after disposal, and DSH does
       // not emit a matching `agent/status=idle`.  Waiting here would hold the
@@ -3289,7 +3309,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   scheduleCaptureCatchup(agent, events, settings, options = {}) {
-    if (this.sessionState?.get(sessionKey(agent))?.frozen || !hybridSettings(this.liveConfig).localCut) return { finished: true, progressed: false, retryRequested: false };
+    if (paused(this.sessionState?.get(sessionKey(agent))) || !hybridSettings(this.liveConfig).localCut) return { finished: true, progressed: false, retryRequested: false };
     this.pendingCatchups ||= new Map();
     this.pendingCatchupJobs ||= new Set();
     this.pendingCuts ||= new Set();
@@ -3353,7 +3373,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     scheduleImmediate(() => {
       task.scheduled = false;
       try {
-        if (this.sessionState?.get(sessionKey(task.agent))?.frozen || task.finished || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
+        if (paused(this.sessionState?.get(sessionKey(task.agent))) || task.finished || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
           this.finishCaptureCatchup(task);
           return;
         }
@@ -3471,7 +3491,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       return;
     }
     const state = this.stateFor(task.agent);
-    if (state.frozen) {
+    if (paused(state)) {
       state.turnEndPending = false;
       if (!state.maintenanceOwner) state.pendingMaintenance = state.warming = false;
       return;
@@ -3511,7 +3531,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   scheduleMaintenanceRetry(agent) {
-    if (this.sessionState?.get(sessionKey(agent))?.frozen || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
+    if (paused(this.sessionState?.get(sessionKey(agent))) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
     const state = this.stateFor(agent);
     if (state.maintenanceOwner) {
       state.turnEndPending = true;
@@ -3523,7 +3543,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     state.retryScheduled = true;
     scheduleImmediate(() => {
       state.retryScheduled = false;
-      if (this.sessionState?.get(sessionKey(agent))?.frozen || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
+      if (paused(this.sessionState?.get(sessionKey(agent))) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
         state.pendingMaintenance = false;
         state.retryRequestedDuringJob = null;
         state.warming = false;
@@ -3587,7 +3607,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
     const settings = readSettings(this.liveConfig);
     const state = this.stateFor(agent);
-    if (state.frozen) return false;
+    if (paused(state)) return false;
     if (this.appendOnlyGuard(agent)) {
       setObservationReason(options.observation, "append-only");
       return false;
@@ -3678,7 +3698,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const runMaintenance = options.stoppingTurn !== undefined ? (job) => job() : agent.runMaintenance.bind(agent);
         await runMaintenance(async (agentSignal) => {
           enteredMaintenance = true;
-          if (state.frozen || !hybridSettings(this.liveConfig).localCut) return;
+          if (paused(state) || !hybridSettings(this.liveConfig).localCut) return;
           if (this.standDown?.()) {
             stoodDown = true;
             setObservationReason(observation, "stand-down");
@@ -3737,7 +3757,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           // discoverable. Do not classify the first request as local merely
           // because catalogProviders() was called before the import settled.
           if (this.catalogPromise) await this.catalogPromise;
-          const resolved = guardedEngine(this, agent);
+          const resolved = guardedEngine(this, agent, ev);
           if (!resolved) return;
           if (state.engine !== resolved.engine || state.engineSource !== resolved.source) {
             this.ctx.logger?.info?.(`spine engine=${resolved.engine} source=${resolved.source}`);
@@ -3761,14 +3781,16 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           const configuredTurnEndMinGain = settings.turnEndMinGain;
           const effectiveTurnEndMinGain = midTurn ? 0 :
             turnEndGainFloor(agent, this.config, settings, last, state.maxTurnGrowth);
-          const gainGuardReason = !configuredTurnEndMinGain ? "disabled" : midTurn ? "mid-turn" :
+          const maxRewriteRatio = !midTurn && cacheEconomicsActive && turnEndGainSetting(this.liveConfig) == null &&
+            roomToDefer(agent, this.config, settings, last, state.maxTurnGrowth) ? 8 : 0;
+          const gainGuardReason = maxRewriteRatio ? "cache-rewrite" : !configuredTurnEndMinGain ? "disabled" : midTurn ? "mid-turn" :
             !effectiveTurnEndMinGain ? "pressure-or-unverified-route" :
             proxy ? "proxy-cache" : local ? "explicit-local" : "cloud";
           this.recordDecision(state, {
             phase: "engine", trigger: midTurn ? "mid-turn" : "turn-end",
             stepEndSeq: options.stepEndSeq ?? reservation?.seq,
             cacheEconomicsActive, appendOnlyGuard: false,
-            configuredTurnEndMinGain, effectiveTurnEndMinGain, gainGuardReason,
+            configuredTurnEndMinGain, effectiveTurnEndMinGain, gainGuardReason, maxRewriteRatio,
             engine: resolved.engine,
             source: resolved.source,
             provider: agent?.session?.requestHeader?.()?.config?.provider || "",
@@ -3788,8 +3810,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               break;
             }
             let historicalRetryable = false;
-            const turnEndMinGain = pass === 0 ? effectiveTurnEndMinGain : 0;
-            const turnEnd = turnEndMinGain > 0 ? { minGain: turnEndMinGain, id: CompactionId(randomUUID()) } : null;
+            const turnEnd = !pass && (effectiveTurnEndMinGain || maxRewriteRatio)
+              ? { minGain: effectiveTurnEndMinGain, maxRewriteRatio, id: CompactionId(randomUUID()) } : null;
             const diagnostics = {};
             const chunk = selectNewestChunk(agent.session, measured, state.key, {
               performanceFix: this.hostService?.("ghostPerformanceFix"),
@@ -3894,8 +3916,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               state.approvedCard = chunk.card;
               const committed = await this.commitSelectedSpan(agent, chunk, op, {
                 drain, turn: options.stoppingTurn, totalTokens: before, stepEndSeq: options.stepEndSeq,
-                midTurnBudget: budget, reservation,
-                turnEnd,
+                midTurnBudget: budget, reservation, turnEnd,
+                afterCommittedCut: drainNotes.length > 0,
               });
               if (committed === CUT_SKIPPED || !hybridSettings(this.liveConfig).localCut) break;
               if (committed === false) {
@@ -3961,7 +3983,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               this.ctx.logger?.warn?.(`spine cut did not reduce ${before}; leaving the prefix for the gate`);
               break;
             }
-            if (midTurn || !drain) break;
+            // A stateless replay check covers one surface generation, not the next drain pass.
+            if (midTurn || !drain || this.appendOnlyGuard(agent)) break;
           }
           if (observation) observation.cuts = drainNotes.filter((note) => note.kind === "cut" && note.saved > 0).length;
           if (drainNotes.length) {
@@ -4068,9 +4091,12 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         stepEndSeq: options.stepEndSeq ?? options.reservation?.seq,
         reason, drain: options.drain === true,
       });
-      return false;
+      // A guard that activates during a later drain pass stops the batch.
+      // The earlier commit stands; other rejected commits still report failure.
+      return reason === "append-only" && options.afterCommittedCut ? CUT_SKIPPED : false;
     };
     const blocked = () => {
+      if (state?.enabled === false) return "session-disabled";
       if (state?.frozen) return "frozen";
       if (!hybridSettings(this.liveConfig).localCut) return "local-cut-disabled";
       if (this.standDown?.()) return "stand-down";
@@ -4197,7 +4223,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const checked = raw?.ok ? verifiedRaw(raw) : { ok: false };
         if (id && checked.ok) {
           const eventStr = String(eventBody ?? "");
-          const hasMarker = eventStr.includes(PRUNE_MARKER);
+          const hasMarker = hasPruneMarker(eventStr);
           if (!hasMarker) {
             const eventBytes = Buffer.byteLength(eventStr, "utf8");
             if (eventBytes !== checked.bytes || contentHash(eventStr) !== checked.sha256) {
@@ -4220,24 +4246,30 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           }
         }
         if (!id || !checked.ok) {
-          if (id && checked.retryable === true) {
-            raw = {
-              ...raw,
-              ok: false,
-              reason: checked.reason || "unreadable-file",
-              aclVerified: false,
-              retryable: true,
-            };
-            this.rawSeen.set(this.rawKey(session, id), raw);
-            this.noteCaptureResult(session, event, raw);
+          // A host-pruned result was already stripped before capture. Its raw
+          // text cannot be recovered, so the card records 无完整备份 and the
+          // cut may proceed without a raw path instead of failing forever.
+          if (!(id && raw?.unrecoverable === true)) {
+            if (id && checked.retryable === true) {
+              raw = {
+                ...raw,
+                ok: false,
+                reason: checked.reason || "unreadable-file",
+                aclVerified: false,
+                retryable: true,
+              };
+              this.rawSeen.set(this.rawKey(session, id), raw);
+              this.noteCaptureResult(session, event, raw);
+            }
+            const missing = new Error(`spine: raw backup missing before cut: ${id || "unknown"}`);
+            missing.retryable = raw == null || raw.retryable === true || checked.retryable === true;
+            throw missing;
           }
-          const missing = new Error(`spine: raw backup missing before cut: ${id || "unknown"}`);
-          missing.retryable = raw == null || raw.retryable === true || checked.retryable === true;
-          throw missing;
+        } else {
+          if (raw?.path) spanRawPaths.push(raw.path);
+          selectedRawChecks.set(id, raw);
+          backups?.set(id, raw);
         }
-        if (raw?.path) spanRawPaths.push(raw.path);
-        selectedRawChecks.set(id, raw);
-        backups?.set(id, raw);
       }
       messages.push({
         role: eventRole(session, seq),
@@ -4271,7 +4303,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       const framed = this.ctx.tokenMeter.estimateMessage?.(makeSpineCheckpoint(blocks, source));
       const saved = chunk.tokens - framed;
       const batch = projectedDrain(options.totalTokens, chunk, saved, options.turnEnd.following);
-      if (Number.isSafeInteger(framed) && framed > 0 && saved > 0 && lowGainBatch(batch, options.turnEnd.minGain)) {
+      if (Number.isSafeInteger(framed) && framed > 0 && saved > 0 && lowGainBatch(batch, options.turnEnd)) {
         state.approvedCard = null;
         this.recordDecision(state, {
           phase: "cut-skip", trigger: "turn-end", reason: "turn-end-low-gain",
@@ -4488,18 +4520,20 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           provider: summarized.provider,
           model: summarized.model,
         });
-        session.append("user/message", checkpointMessage, {
+        const replacement = {
           surfaceOp: { op: "replace", startSeq: chunk.start, endSeq: chunk.end },
           sourceEventSeqs: localPrune ? [priceEvent.seq, ...shadowedSeqs] : [startEvent.seq, priceEvent.seq, ...shadowedSeqs],
-        });
+        };
+        if (deterministic) appendCutCheckpoint(session, checkpointMessage, replacement);
+        else session.append("user/message", checkpointMessage, replacement);
         replaced = true;
         if (options.reservation) options.reservation.committed = true;
         try {
           if (deterministic) {
-            if (state) {
-              state.localCutCount = (state.localCutCount ?? 0) + 1;
-              state.cutSavedTokens = (state.cutSavedTokens ?? 0) + Math.max(0, chunk.tokens - (framedTokens ?? 0));
-              if (Number.isFinite(beforeSurfaceTokens)) state.peakTokens = Math.max(state.peakTokens ?? 0, beforeSurfaceTokens);
+            // Display the same estimate as a log replay, including after a usage anchor.
+            recordLocalCut(state, session, Math.max(0, shadowedTokenCount - (framedTokens ?? 0)));
+            if (state && Number.isFinite(beforeSurfaceTokens)) {
+              state.peakTokens = Math.max(state.peakTokens ?? 0, beforeSurfaceTokens);
             }
             state?.penro?.onLocalPrune?.({
               beforeTokens: beforeSurfaceTokens, afterTokens: this.ctx.tokenMeter.measure(session).totalTokens,
@@ -4872,14 +4906,30 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     return { provider, model, baseURL };
   }
 
+  // The tool result has not entered the session yet. Count the current surface
+  // once, including any usage anchor, and compare both possible appends.
+  avoidsGuardedPressure(agent, request, original, preview) {
+    if (!this.config.auto || !request) return false;
+    const limit = routePressureLimit(agent, this.config, request);
+    if (!(limit > 0) || !this.appendOnlyGuard(agent)) return false;
+    const used = this.ctx.tokenMeter.measure(agent.session).totalTokens;
+    return Number.isSafeInteger(used) && used >= 0 && used + original >= limit && used + preview < limit;
+  }
+
   appendOnlyGuard(agent, options, readLayers) {
-    const { appendOnlyReasoningGuard: mode } = routeSettings(this.liveConfig);
+    const { appendOnlyReasoningGuard: mode, statelessResponsesRoutes } = routeSettings(this.liveConfig);
     let selected;
-    if (!options && mode === "auto") {
-      try { selected = agent.model?.current?.() ?? pendingModel(agent.session); } catch {}
+    if (mode === "auto" && (!options || statelessResponsesRoutes.length)) {
+      try { selected = agent.model?.current?.() ?? pendingModel(agent.session); }
+      catch { selected = null; }
     }
-    const reason = appendOnlyReason(this, agent, mode, options, selected, readLayers);
+    const reason = appendOnlyReason(this, agent, mode, options, selected, statelessResponsesRoutes, readLayers);
     const state = this.sessionState?.get(agent.session.id);
+    // Retain only the prepared route and budget, never messages or tool schemas.
+    if (state && options) {
+      const { provider, model, contextWindow, maxTokens } = options;
+      state.guardedRequest = reason ? { provider, model, contextWindow, maxTokens } : undefined;
+    }
     if (reason) state?.penro?.invalidateGrant();
     if (state && (state.appendOnlyReason ?? null) !== reason) {
       try {
@@ -4894,10 +4944,15 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     return !!reason;
   }
 
-  engineFor(agent, readLayers) {
+  engineFor(agent, events, readLayers) {
+    if (typeof events === "function") { readLayers = events; events = undefined; }
     const { engineMode } = routeSettings(this.liveConfig);
     if ((engineMode === "local" || engineMode === "cloud") && this.hostService?.("ghostPerformanceFix")?.enabled("compactRoutes")) return resolveEngine({ engineMode });
-    return resolveEngine({ ...this.providerRoute(agent, undefined, readLayers), engineMode });
+    const route = this.providerRoute(agent, undefined, readLayers);
+    const resolved = resolveEngine({ ...route, engineMode });
+    if (resolved.source !== "unknown") return resolved;
+    const cacheObserved = events ? observedCache(agent.session, events) : cacheObservations.get(agent.session) === true;
+    return cacheObserved ? resolveEngine({ ...route, engineMode, cacheObserved }) : resolved;
   }
 
   listedProviders() {
@@ -5043,7 +5098,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     for (const entry of entries) {
       const text = typeof entry === "string" ? entry : entry.text;
       const event = typeof entry === "object" ? entry.event : null;
-      if (text.includes(PRUNE_MARKER)) {
+          if (hasPruneMarker(text)) {
         const prov = pruneReplacementProvenance(session, event, record);
         if (prov === "contradicted") return "contradicted";
         const legitReplace = !duplicateVisible && prov === "matched";
@@ -5123,7 +5178,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   trustedIdentityMismatch(session, id, text) {
     const trusted = this.trustedRawIdentities?.get(this.rawKey(session, id));
     if (!trusted) return false;
-    if (String(text ?? "").includes(PRUNE_MARKER)) return false;
+    if (hasPruneMarker(String(text ?? ""))) return false;
     const bytes = Buffer.byteLength(String(text ?? ""), "utf8");
     const sha256 = contentHash(String(text ?? ""));
     return trusted.bytes !== bytes || trusted.sha256 !== sha256;
@@ -5175,7 +5230,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
     if (!cached || cached.retryable === true) return cached || null;
     if (cached.unrecoverable) {
-      if (String(text).includes(PRUNE_MARKER)) return cached;
+      if (hasPruneMarker(String(text))) return cached;
       const refused = { ok: false, reason: "duplicate-tool-call-id", toolCallId: id, retryable: false };
       this.notePermanentRawRefusal(session, id, refused);
       this.rawSeen.set(key, refused);
@@ -5194,7 +5249,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!Number.isInteger(cached.bytes) || typeof cached.sha256 !== "string") return cached;
     this.noteTrustedRawIdentity(session, id, cached);
     const textStr = String(text ?? "");
-    if (textStr.includes(PRUNE_MARKER)) {
+    if (hasPruneMarker(textStr)) {
       const prov = pruneReplacementProvenance(session, event, cached);
       if (prov === "contradicted") {
         const refused = { ok: false, reason: "duplicate-tool-call-id", toolCallId: id, retryable: false };
@@ -5266,7 +5321,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   captureOne(session, event, access = {}) {
-    if (!hybridSettings(this.liveConfig).localCut || this.standDown?.()) return null;
+    if (this.sessionState?.get(session?.id)?.enabled === false || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return null;
     const id = event?.data?.message?.toolCallId;
     if (!id) return null;
     const key = session?.id || DEFAULT_KEY;
@@ -5421,7 +5476,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   captureNewBatch(session, events, settings = readSettings(this.liveConfig), limits = {}) {
-    if (!hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
+    if (this.sessionState?.get(session?.id)?.enabled === false || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
       return {
         seen: new Set(),
         progressed: false,
@@ -5460,7 +5515,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const id = event.data?.message?.toolCallId;
         if (id) {
           const text = String(messageText(event.data?.message) ?? "");
-          const isPruned = text.includes(PRUNE_MARKER);
+          const isPruned = hasPruneMarker(text);
           if (!seen.has(id)) {
             seen.add(id);
             if (!isPruned) seenBodies.set(id, { bytes: Buffer.byteLength(text, "utf8"), sha256: contentHash(text), text });
@@ -5548,7 +5603,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   captureNew(session, events, settings = readSettings(this.liveConfig)) {
-    if (!hybridSettings(this.liveConfig).localCut || this.standDown?.()) return new Set();
+    if (this.sessionState?.get(session?.id)?.enabled === false || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return new Set();
     if (!Array.isArray(events)) events = [];
     const key = session?.id || DEFAULT_KEY;
     const cursor = this.captureCursorStart(session, events, settings);
@@ -5565,7 +5620,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const id = event.data?.message?.toolCallId;
         if (id) {
           const text = String(messageText(event.data?.message) ?? "");
-          const isPruned = text.includes(PRUNE_MARKER);
+          const isPruned = hasPruneMarker(text);
           if (!seen.has(id)) {
             seen.add(id);
             if (!isPruned) seenBodies.set(id, { bytes: Buffer.byteLength(text, "utf8"), sha256: contentHash(text), text });
@@ -6100,7 +6155,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   captureSession(session) {
-    if (!hybridSettings(this.liveConfig).localCut || this.standDown?.()) return new Set();
+    if (this.sessionState?.get(session?.id)?.enabled === false || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return new Set();
     const key = session?.id || DEFAULT_KEY;
     const events = session?.snapshotEvents?.() || [];
     const fingerprint = this.captureRecoveryFingerprint(session, events);
@@ -6202,7 +6257,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           throw new Error("spine: shadow save in progress; prune deferred");
         }
         // Without local checkpoints the host owns pruning. Penro uses its own vault.
-        if (!hybridSettings(engine.liveConfig).localCut) return original(session);
+        if (engine.sessionState?.get(key)?.enabled === false || !hybridSettings(engine.liveConfig).localCut) return original(session);
         engine.captureSession(session);
         const visibleIds = engine.surfaceToolIds(session);
         const shadow = shadowDirectory();
@@ -6306,7 +6361,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       const raw = id ? this.rawSeen.get(`${key}\0${id}`) : null;
       const verified = id && raw && this.matchesTrustedRawIdentity(key, id, raw) ? raw : null;
       const restored = id ? restoreToolText(message, verified) : message;
-      if (messageText(restored).includes(PRUNE_MARKER)) claimOk = false;
+      if (hasPruneMarker(messageText(restored))) claimOk = false;
       chunks.push(shadowSections(restored));
     }
     return { body: chunks.join("\n\n"), claimOk };

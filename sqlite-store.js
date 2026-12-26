@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { PRUNE_MARKER, prunedTextContradictsOriginal } from "./raw-prune.js";
+import { hasPruneMarker, PRUNE_MARKER, prunedTextContradictsOriginal } from "./raw-prune.js";
 
 const SQLITE_FILE = "spine.sqlite";
 const RAW_NAME_RE = /^raw-[0-9a-f]{16}\.txt$/;
@@ -432,7 +432,7 @@ export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, 
   try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch {}
   const hash = contentSha256(bytes);
   const fileName = sqliteRawName(id);
-  const pruned = bodyText.includes(PRUNE_MARKER);
+  const pruned = hasPruneMarker(bodyText);
   const logicalPath = join(inputDir, fileName);
   const metaJson = JSON.stringify({ toolCallId: id, bytes: bytes.length, sha256: hash, turn: turn ?? null, name: name || "", label: pathLabel || "" });
   try {
@@ -446,7 +446,7 @@ export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, 
         if (pruned) {
           const stored = storedBodyView(existing.body);
           const original = stored.toString("utf8");
-          if (stored.length !== existing.bytes || contentSha256(stored) !== existing.sha256 || original.includes(PRUNE_MARKER)) {
+          if (stored.length !== existing.bytes || contentSha256(stored) !== existing.sha256 || hasPruneMarker(original)) {
             return { ok: false, reason: "hash-mismatch", toolCallId: id, retryable: false };
           }
           const provenance = typeof allowPruned === "function" ? allowPruned(record) : "unknown";
@@ -489,7 +489,7 @@ export function sqliteReadRawByPath(filePath, { includeText = false } = {}) {
     const stored = storedBodyView(row.body);
     let meta;
     try { meta = JSON.parse(row.meta_json); } catch { return { ok: false, reason: "bad-meta", toolCallId: row.tool_call_id }; }
-    if (stored.length !== Number(row.bytes) || contentSha256(stored) !== row.sha256 || stored.includes(PRUNE_MARKER, "utf8")) {
+    if (stored.length !== Number(row.bytes) || contentSha256(stored) !== row.sha256 || (stored.includes(PRUNE_MARKER, 0, "utf8") && hasPruneMarker(stored.toString("utf8")))) {
       return { ok: false, reason: "hash-mismatch", toolCallId: row.tool_call_id };
     }
     return {
