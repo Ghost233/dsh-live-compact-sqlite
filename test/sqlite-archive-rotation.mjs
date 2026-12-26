@@ -192,3 +192,29 @@ test("archive batch publishes body and metadata in one commit and rolls back on 
   assert.throws(save, {code:"EEXIST"});
   assert.equal(archiveRead(file).toString(), "content");
 });
+
+test("a failed post-write verification retracts both SQLite rows atomically", t => {
+  const {root} = setup(t);
+  const db = openSqliteStore(root);
+  const exec = db.exec.bind(db);
+  let commits = 0;
+  t.mock.method(db, "exec", sql => { if (sql === "COMMIT") commits++; return exec(sql); });
+  const engine = {stateFor: () => ({}), shadowProtection: () => ({})};
+  assert.throws(() => archiveBatch(engine, {session:{id:"current"}},
+    [{target:"ingress:verify", text:"content", extra:{}}], () => { throw Error("stale surface"); }), /stale surface/);
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM archives").get().n, 0);
+  assert.equal(archiveUsage(root), 0);
+  assert.equal(commits, 2, "one publish and one atomic retraction");
+});
+
+test("a rejected SQLite retraction cannot leave a single orphan or mask the verification error", t => {
+  const {root} = setup(t);
+  const db = openSqliteStore(root);
+  db.exec("CREATE TRIGGER refuse_second BEFORE DELETE ON archives WHEN (SELECT COUNT(*) FROM archives) = 1 BEGIN SELECT RAISE(ABORT, 'busy cleanup'); END");
+  const engine = {stateFor: () => ({}), shadowProtection: () => ({})};
+  assert.throws(() => archiveBatch(engine, {session:{id:"current"}},
+    [{target:"ingress:rollback", text:"kept", extra:{}}], () => { throw Error("original failure"); }), /original failure/);
+  const {n, bytes} = db.prepare("SELECT COUNT(*) n, SUM(bytes) bytes FROM archives").get();
+  assert.equal(n, 2);
+  assert.equal(archiveUsage(root), bytes);
+});

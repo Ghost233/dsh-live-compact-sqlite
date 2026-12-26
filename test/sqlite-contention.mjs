@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { fixture as sessionFixture, runtime } from "./helpers/runtime.mjs";
+
 import { BUSY_REASON, SQLITE_BUSY, sqliteRawName, contentSha256, isSqliteUnavailableDir, closeAllSqliteStores, markSqliteStoreReady, openSqliteStore, sqliteCaptureRaw,
   sqliteDbPath, sqliteDeleteRaw, sqliteReadCursor, sqliteReadPinSeq, sqliteReadRawByPath,
   sqliteRecordPin, sqliteStoreReady, sqliteWriteCursor, withSqliteTx } from "../sqlite-store.js";
@@ -226,21 +226,36 @@ test("deferred constraint causes real commit failure and rolls back cursor", t =
   assert.equal(sqliteReadCursor(root, "session"), null);
 });
 
+async function liveFixture(t) {
+  const sessions = await import("@deepseek-ai/dsh-session");
+  if (sessions.Session) {
+    const {runtime, fixture} = await import("./helpers/runtime.mjs");
+    const h = runtime(t);
+    markSqliteStoreReady(h.root);
+    const {ctx, engine} = h.engine();
+    const f = h.use(fixture());
+    return {ctx, engine, root:h.root, session:f.session, event:f.session.eventAt(f.longRound[1]), prunes:() => h.pruneCalls};
+  }
+  const {setup} = await import("./helpers/hybrid.mjs");
+  const {ctx, engine, session, begin, round} = await setup(t);
+  const root = process.env.SPINE_SHADOW_DIR;
+  markSqliteStoreReady(root);
+  const prune = t.mock.method(ctx.get("toolResultPruner"), "pruneSession");
+  begin();
+  return {ctx, engine, root, session, event:round("long"), prunes:() => prune.mock.callCount()};
+}
+
 test("live capture retries busy writes asynchronously before releasing the pending job", async t => {
-  const h = runtime(t);
-  markSqliteStoreReady(h.root);
-  const { ctx, engine } = h.engine();
-  const f = h.use(sessionFixture());
-  const blocker = new DatabaseSync(sqliteDbPath(h.root));
+  const {ctx, engine, session, event, root, prunes} = await liveFixture(t);
+  const blocker = new DatabaseSync(sqliteDbPath(root));
   t.after(() => blocker.close());
   blocker.exec("BEGIN IMMEDIATE");
-  const event = f.session.eventAt(f.longRound[1]);
-  ctx.emit("session/event", f.session, event);
+  ctx.emit("session/event", session, event);
   assert.equal(engine.pendingCaptures.size, 1);
   await new Promise(resolve => setImmediate(resolve));
-  const key = engine.rawKey(f.session, "long");
+  const key = engine.rawKey(session, "long");
   assert.equal(engine.rawSeen.get(key)?.sqliteCode, SQLITE_BUSY);
-  assert.equal(h.pruneCalls, 0);
+  assert.equal(prunes(), 0);
   blocker.exec("ROLLBACK");
   await Promise.all(engine.pendingCaptures);
   const record = engine.rawSeen.get(key);
@@ -250,31 +265,24 @@ test("live capture retries busy writes asynchronously before releasing the pendi
 });
 
 test("busy live capture stops on disposal without a cut, pin or unpublished original", async t => {
-  const h = runtime(t);
-  markSqliteStoreReady(h.root);
-  const {ctx, engine} = h.engine();
-  const f = h.use(sessionFixture());
-  const blocker = new DatabaseSync(sqliteDbPath(h.root));
+  const {ctx, engine, session, event, root, prunes} = await liveFixture(t);
+  const blocker = new DatabaseSync(sqliteDbPath(root));
   t.after(() => blocker.close());
   blocker.exec("BEGIN IMMEDIATE");
-  const event = f.session.eventAt(f.longRound[1]);
-  ctx.emit("session/event", f.session, event);
+  ctx.emit("session/event", session, event);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(engine.rawSeen.get(engine.rawKey(f.session, "long"))?.retryable, true);
+  assert.equal(engine.rawSeen.get(engine.rawKey(session, "long"))?.retryable, true);
   engine.disposed = true;
   blocker.exec("ROLLBACK");
   await Promise.all(engine.pendingCaptures);
   assert.equal(engine.pendingCaptureKeys.size, 0);
   assert.equal(blocker.prepare("SELECT count(*) AS n FROM raws").get().n, 0);
   assert.equal(blocker.prepare("SELECT count(*) AS n FROM pins").get().n, 0);
-  assert.equal(h.pruneCalls, 0);
+  assert.equal(prunes(), 0);
 });
 
 test("first capture waits for a foreign rotation guard and does not publish early", async t => {
-  const h = runtime(t);
-  markSqliteStoreReady(h.root);
-  const {ctx, engine} = h.engine();
-  const f = h.use(sessionFixture());
+  const {ctx, engine, session, event, root} = await liveFixture(t);
   const child = spawn(process.execPath, ["--input-type=module", "-e", [
     'import { withShadowRoot } from "./shadow.js";',
     'import { readSync } from "node:fs";',
@@ -286,12 +294,11 @@ test("first capture waits for a foreign rotation guard and does not publish earl
   const exited = once(child, "exit");
   const [locked] = await Promise.race([once(child.stdout,"data"), exited]);
   assert.equal(String(locked),"locked");
-  const event = f.session.eventAt(f.longRound[1]);
-  ctx.emit("session/event", f.session, event);
+  ctx.emit("session/event", session, event);
   await new Promise(resolve => setImmediate(resolve));
-  const key = engine.rawKey(f.session,"long");
+  const key = engine.rawKey(session,"long");
   assert.equal(engine.rawSeen.get(key)?.coordinationBusy,true);
-  assert.equal(openSqliteStore(h.root).prepare("SELECT count(*) n FROM raws").get().n,0);
+  assert.equal(openSqliteStore(root).prepare("SELECT count(*) n FROM raws").get().n,0);
   child.stdin.end("1");
   assert.equal((await exited)[0],0);
   await Promise.all(engine.pendingCaptures);

@@ -16,7 +16,7 @@ import {
 } from "./shadow.js";
 import { readRawToolResult } from "./raw.js";
 import { archiveTarget, validArchiveId, validId } from "./penro-ids.js";
-import { archiveDelete, archiveRead, archiveReady, archiveStat } from "./sqlite-archive.js";
+import { archiveDeleteMany, archiveRead, archiveReady, archiveStat } from "./sqlite-archive.js";
 
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 export { validId };
@@ -190,10 +190,15 @@ export function archiveBatch(engine, agent, items, verify) {
       verify?.();
       return destinations.map(({ file, meta }) => ({ file, meta }));
     } catch (error) {
+      const rows = created.filter(entry => entry.archive).map(entry => entry.file);
+      // Keep immutable pairs together even if cleanup itself fails.
+      if (rows.length) {
+        try { archiveDeleteMany(rows); } catch { /* Preserve the original verification error. */ }
+      }
       for (const owned of created.reverse()) {
+        if (owned.archive) continue;
         try {
-          if (owned.archive) archiveDelete(owned.file);
-          else if (shadowFileIdentity(owned.file) === owned.identity) fs.unlinkSync(owned.file);
+          if (shadowFileIdentity(owned.file) === owned.identity) fs.unlinkSync(owned.file);
         } catch { /* Continue cleaning up the other owned files. */ }
       }
       throw error;
