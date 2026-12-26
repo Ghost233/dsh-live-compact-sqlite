@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
     // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
     // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
     // Included by the client bundle builder; no additional loader or runtime dependency.
-    function registerLiveCompactPill(ctx, require) {
+    function registerLiveCompactPill(ctx, require, scope) {
       let slots;
       try { slots = ctx && ctx.slots; } catch { return; }
       if (typeof slots?.inject !== "function" || typeof slots?.register !== "function") return;
@@ -25,11 +25,127 @@ window.__ModuleLoader__.load({
       const ratio = (value) => finite(value) && value <= 1 ? Math.round(value * 100) + "%" : "—";
       const policy = (value) => finite(value) ? String(Number(value.toFixed(3))) : "—";
       const sameStatus = (status, id) => status && typeof status === "object" && status.sessionId === id;
-      const buttonStyle = {
-        border: "1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.3))",
-        borderRadius: "6px", padding: "4px 8px", background: "transparent", color: "inherit",
-        font: "inherit", cursor: "pointer",
+      const zh = {
+        title: "会话压缩", close: "关闭压缩面板", open: "查看压缩统计与设置",
+        current: "当前用量", peak: "峰值", saved: "预计节省", window: "上下文窗口", hit: "缓存命中率", shortHit: "命中",
+        cache: "缓存读取 / 统计输入", since: "本次接管以来", layer: "处理层", times: "次数",
+        sessionTotals: "本会话累计",
+        breakdown: "处理次数", offloads: "入站归档", cuts: "本地小切", folds: "阶段折叠", native: "原生压缩",
+        preset: "压缩策略", latest: "自动调节", "paper-v1": "论文基准", experimental: "实验功能",
+        following: "跟随设置", pinned: "仅本会话", inherit: "恢复跟随设置", choose: "指定本会话策略",
+        latestHint: "根据剩余空间、压缩成本和回读情况决定何时折叠。",
+        "paper-v1Hint": "固定关键参数，供复现论文结果。",
+        experimentalHint: "允许纠正和覆盖折叠结果，供测试。",
+        parameters: "高级设置", reuse: "复用间隔（步）", reread: "预计回读概率",
+        scope: "缓存统计只包含上报缓存读取量的请求。节省量按层估算，原生压缩只统计次数。",
+        enable: "启用本会话", disable: "禁用本会话", disabled: "已禁用",
+        freeze: "暂停压缩", unfreeze: "恢复压缩", frozen: "已暂停", cancel: "取消", confirm: "确认暂停",
+        prompt: "暂停本会话的入站归档、本地小切和阶段折叠？仍可回读原文和使用原生压缩。",
+        paused: "归档、小切和折叠已暂停，仍可回读原文和使用原生压缩。",
+        retry: "更新失败，请重试。", unavailable: "会话已不可用。", denied: "仅会话所有者可更改设置。",
       };
+      const en = {
+        title: "Live Compact", close: "Close Live Compact controls", open: "View compression statistics and controls",
+        current: "Current usage", peak: "Peak", saved: "Estimated savings", window: "Context window", hit: "KV cache hit", shortHit: "KV",
+        cache: "Cache reads / measured input", since: "Since takeover", layer: "Layer", times: "Count",
+        sessionTotals: "Session total",
+        breakdown: "Operations", offloads: "Offloads", cuts: "Local cuts", folds: "Stage folds", native: "Native compactions",
+        preset: "Policy", latest: "Automatic", "paper-v1": "Paper baseline", experimental: "Experimental",
+        following: "Using defaults", pinned: "This session", inherit: "Use defaults", choose: "Set a policy for this session",
+        latestHint: "Balances space, compression cost and rereads when deciding when to fold.",
+        "paper-v1Hint": "Fixes key parameters to reproduce the paper’s results.",
+        experimentalHint: "Enables corrections and overrides for testing.",
+        parameters: "Advanced settings", reuse: "Reuse interval (steps)", reread: "Est. reread probability",
+        scope: "Only requests with reported cache reads count toward cache metrics. Savings are estimates. Native compactions are counted only.",
+        enable: "Enable for session", disable: "Disable for session", disabled: "disabled",
+        freeze: "Freeze", unfreeze: "Unfreeze", frozen: "frozen", cancel: "Cancel", confirm: "Confirm freeze",
+        prompt: "Pause offloads, local cuts and stage folds for this session? Recall and native compaction will remain available.",
+        paused: "Offloads, cuts and folds are paused. Recall and native compaction remain available.",
+        retry: "Update failed. Try again.", unavailable: "This session is unavailable.", denied: "Only the session owner can change these settings.",
+      };
+      const locale = "liveCompactDock";
+      if (ctx.locale?.register) ctx.effect(() => ctx.locale.register(locale, { zh, en }), "live-compact: dock dictionary");
+
+      const layers = "M12 2.5 22 8l-10 5.5L2 8z M2 12l10 5.5L22 12 M2 16l10 5.5L22 16";
+      function icon(path, size = 14) {
+        return h("svg", { width: size, height: size, viewBox: "0 0 24 24", "aria-hidden": true, focusable: false,
+          style: { display: "block", flex: "none" }, fill: "none", stroke: "currentColor", strokeWidth: 2,
+          strokeLinecap: "round", strokeLinejoin: "round" }, h("path", { d: path }));
+      }
+
+      const styles = `
+        .lc-dock-trigger, .lc-dock-panel button {
+          appearance: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+          font: inherit; color: inherit; border: none; background: transparent; box-sizing: border-box;
+          cursor: pointer; border-radius: var(--dsw-radius-sm, 8px);
+        }
+        .lc-dock-trigger { min-width: 0; max-width: 100%; padding: 1px 8px; white-space: nowrap;
+          color: var(--dsw-alias-label-tertiary); font-variant-numeric: tabular-nums; }
+        .lc-dock-trigger > span { min-width: 0; overflow: hidden; text-overflow: ellipsis }
+        .lc-dock-trigger[aria-expanded=true] {
+          background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary);
+        }
+        @media (hover: hover) and (pointer: fine) {
+          .lc-dock-trigger:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-secondary) }
+          .lc-dock-panel button:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary) }
+          .lc-dock-panel summary:hover { color: var(--dsw-alias-label-primary) }
+        }
+        .lc-dock-trigger[data-frozen=true] { color: var(--dsw-alias-state-warn-primary) }
+        .lc-dock-panel {
+          --lc-muted: var(--dsw-alias-label-secondary);
+          --lc-fg: var(--dsw-alias-label-primary); --lc-line: var(--dsw-alias-border-l2);
+          --lc-accent: var(--dsw-alias-link, var(--dsw-alias-brand-primary));
+          --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+          position: fixed; z-index: 1100; margin: 0; overflow: auto; overscroll-behavior: contain;
+          box-sizing: border-box; padding: 16px; border-radius: var(--dsw-radius-lg, 16px);
+          background-color: var(--dsw-alias-bg-layer-2, Canvas); box-shadow: var(--dsw-elevation-prominent);
+          color: var(--dsw-alias-label-secondary); font: 12px/18px var(--dsw-font-family, sans-serif);
+          font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+        }
+        .lc-dock-panel .lc-row { display: flex; align-items: center; justify-content: space-between; gap: 8px }
+        .lc-dock-panel .lc-heading { display: inline-flex; align-items: center; gap: 6px; font-weight: 500; color: var(--lc-fg) }
+        .lc-dock-panel button { min-height: 28px; padding: 4px 8px }
+        .lc-dock-panel button:disabled { cursor: wait; opacity: .65 }
+        .lc-dock-panel button[aria-label] { padding: 4px; width: 28px; margin: -4px -5px -4px 0 }
+        .lc-dock-panel .lc-section { margin-top: 12px; border-top: .5px solid var(--lc-line); padding-top: 12px }
+        .lc-dock-panel .lc-value { font-weight: 500; color: var(--lc-fg); text-align: right }
+        .lc-dock-panel .lc-muted { color: var(--lc-muted) }
+        .lc-dock-panel .lc-track { display: flex; overflow: hidden; border-radius: 4px; height: 6px;
+          margin-top: 7px; background: var(--lc-line) }
+        .lc-dock-panel .lc-track > span { min-width: 0; border-radius: inherit }
+        .lc-dock-panel .lc-parts > span { border-radius: 0 }
+        .lc-dock-panel .lc-parts > span + span { box-shadow: inset 1px 0 var(--dsw-alias-bg-layer-2) }
+        .lc-dock-panel .lc-counts { width: 100%; margin-top: 8px; border-spacing: 0; font: inherit; color: inherit }
+        .lc-dock-panel .lc-counts th, .lc-dock-panel .lc-counts td { padding: 3px 0; text-align: right; font-weight: 400 }
+        .lc-dock-panel .lc-counts th:first-child { text-align: left }
+        .lc-dock-panel .lc-counts td { color: var(--lc-fg); padding-left: 6px }
+        .lc-dock-panel .lc-dot { display: inline-block; vertical-align: 1px; margin-right: 6px; width: 7px; height: 7px; border-radius: 50% }
+        .lc-dock-panel .lc-confirm { padding: 10px; border-radius: 8px; background: var(--dsw-alias-interactive-bg-hover) }
+        .lc-dock-panel .lc-confirm .lc-row { margin-top: 8px }
+        .lc-dock-panel .lc-confirm button:first-child { color: var(--dsw-alias-state-warn-primary, var(--lc-fg)) }
+        .lc-dock-panel .lc-actions { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 4px }
+        .lc-dock-panel .lc-policy-hint { margin-top: 4px }
+        .lc-dock-panel .lc-presets { display: grid; gap: 6px; margin: 8px 0; padding-top: 8px; border-top: .5px solid var(--lc-line) }
+        .lc-dock-panel .lc-choice { display: grid; grid-template-columns: minmax(0, 35%) 1fr; align-items: center; gap: 8px }
+        .lc-dock-panel .lc-presets button { padding-inline: 5px; white-space: normal; color: var(--lc-accent);
+          background: var(--dsw-alias-interactive-bg-hover); border-radius: 6px }
+        .lc-dock-panel .lc-presets button[aria-pressed=true] { color: var(--lc-fg); box-shadow: inset 0 0 0 1px var(--lc-line) }
+        .lc-dock-panel summary { display: flex; align-items: center; gap: 4px; color: var(--lc-muted); cursor: pointer;
+          min-height: 28px; margin-left: -4px; padding: 4px; border-radius: 4px; list-style: none;
+          background: transparent; -webkit-tap-highlight-color: transparent }
+        .lc-dock-panel summary::-webkit-details-marker { display: none }
+        .lc-dock-panel details[open] summary { margin-bottom: 6px }
+        .lc-dock-panel details[open] summary svg { transform: rotate(90deg) }
+        .lc-dock-panel [role=alert] { color: var(--dsw-alias-state-error-primary); margin-top: 8px }
+        .lc-dock-panel :focus-visible, .lc-dock-trigger:focus-visible { outline: 2px solid var(--dsw-alias-link); outline-offset: 1px }
+        @media (pointer: coarse) { .lc-dock-panel button, .lc-dock-panel summary { min-height: 34px } }
+      `;
+
+      function bar(value, color) {
+        if (!finite(value)) return null;
+        return h("div", { className: "lc-track", "aria-hidden": true },
+          h("span", { style: { width: Math.min(value, 1) * 100 + "%", backgroundColor: color } }));
+      }
 
       function LiveCompactPill(props) {
         const id = typeof props?.sessionId === "string" ? props.sessionId : "";
@@ -39,11 +155,14 @@ window.__ModuleLoader__.load({
         const usageKey = [usage?.uncachedInputTokens ?? usage?.inputTokens, usage?.outputTokens,
           usage?.cacheReadTokens, usage?.cacheWriteTokens, pressure?.projectedTokens].join(":");
         const [data, setData] = useState(null);
+        const hidden = !!sameStatus(data, id) && data.showStatusPill === false;
         const [open, setOpen] = useState(false);
         const [busy, setBusy] = useState(false);
         const [error, setError] = useState("");
         const [position, setPosition] = useState(null);
-        const trigger = useRef(null), panel = useRef(null);
+        const [confirming, setConfirming] = useState(false);
+        const trigger = useRef(null), panel = useRef(null), freezeButton = useRef(null), cancelButton = useRef(null);
+        const returnToFreeze = useRef(false);
         const currentId = useRef(id), generation = useRef(0), poll = useRef(null), action = useRef(null);
         currentId.current = id;
 
@@ -56,6 +175,7 @@ window.__ModuleLoader__.load({
         useEffect(() => {
           setData(null);
           setOpen(false);
+          setConfirming(false);
           setBusy(false);
           setError("");
           setPosition(null);
@@ -67,7 +187,7 @@ window.__ModuleLoader__.load({
         }, [id, cancelPoll]);
 
         const load = useCallback(async () => {
-          if (!id || poll.current || action.current || (typeof document !== "undefined" && document.hidden)) return;
+          if (!id || hidden || poll.current || action.current || (typeof document !== "undefined" && document.hidden)) return;
           const request = { id, generation: ++generation.current,
             controller: typeof AbortController === "function" ? new AbortController() : null };
           poll.current = request;
@@ -86,11 +206,11 @@ window.__ModuleLoader__.load({
             }
           } catch { /* Polls recover on the next projection, timer, or visibility update. */ }
           finally { if (poll.current === request) poll.current = null; }
-        }, [id]);
+        }, [id, hidden]);
 
         useEffect(() => { load(); }, [load, running, usageKey]);
         useEffect(() => {
-          if (!id) return;
+          if (!id || hidden) return;
           const timer = setInterval(load, running ? 2000 : 8000);
           const visible = () => { if (!document.hidden) load(); };
           if (typeof document !== "undefined") document.addEventListener("visibilitychange", visible);
@@ -114,13 +234,31 @@ window.__ModuleLoader__.load({
         }, []);
 
         useEffect(() => {
+          if (!open || !data) {
+            returnToFreeze.current = false;
+            setConfirming(false);
+          } else if (confirming && data.frozen) {
+            setConfirming(false);
+          } else if (confirming) {
+            returnToFreeze.current = true;
+            cancelButton.current?.focus();
+          } else if (returnToFreeze.current && !busy) {
+            returnToFreeze.current = false;
+            freezeButton.current?.focus({ preventScroll: true });
+          }
+        }, [open, confirming, data?.frozen, busy]);
+
+        useEffect(() => {
           if (!open || typeof document === "undefined" || typeof window === "undefined") return;
           updatePosition();
           const outside = (event) => {
             if (!trigger.current?.contains(event.target) && !panel.current?.contains(event.target)) setOpen(false);
           };
           const escape = (event) => {
-            if (event.key === "Escape") { setOpen(false); trigger.current?.focus(); }
+            if (event.key !== "Escape") return;
+            if (confirming) return setConfirming(false);
+            setOpen(false);
+            trigger.current?.focus();
           };
           document.addEventListener("pointerdown", outside, true);
           document.addEventListener("keydown", escape);
@@ -132,13 +270,21 @@ window.__ModuleLoader__.load({
             window.removeEventListener("resize", updatePosition);
             window.removeEventListener("scroll", updatePosition, true);
           };
-        }, [open, updatePosition]);
+        }, [open, updatePosition, confirming]);
+
+        const shown = open && !!position;
+        useEffect(() => {
+          if (shown && typeof document !== "undefined" && document.activeElement === trigger.current) {
+            panel.current?.focus({ preventScroll: true });
+          }
+        }, [shown]);
 
         const sendAction = useCallback(async (payload) => {
           if (!id || action.current) return;
           cancelPoll();
           const request = { id, controller: typeof AbortController === "function" ? new AbortController() : null };
           action.current = request;
+          setConfirming(false);
           setBusy(true);
           setError("");
           try {
@@ -151,64 +297,125 @@ window.__ModuleLoader__.load({
             const status = await response.json();
             if (action.current !== request || currentId.current !== id) return;
             if (response.ok && sameStatus(status, id)) setData(status);
-            else setError(typeof status?.error === "string" ? status.error : "Unable to update Live Compact");
+            else setError(response.status === 401 || response.status === 403 ? "denied" :
+              response.status === 404 ? "unavailable" : "retry");
           } catch {
             if (action.current === request && currentId.current === id && !request.controller?.signal.aborted) {
-              setError("Unable to update Live Compact. Try again.");
+              setError("retry");
             }
           } finally {
             if (action.current === request) { action.current = null; setBusy(false); }
           }
         }, [id, cancelPoll]);
 
-        if (!id || !sameStatus(data, id)) return null;
+        if (!id || hidden || !sameStatus(data, id)) return null;
+        const disabled = data.enabled === false;
+        const t = props.t ?? ((key) => en[key]);
         const preset = PRESETS.includes(data.preset) ? data.preset : "latest";
+        const source = data.presetOverride === true ? t("pinned") : data.presetOverride === false ? t("following") : "";
         const pillText = tokens(data.activeTokens) + " / " + tokens(data.peakTokens) + " · −" + tokens(data.savedTokens) +
-          " · KV " + ratio(data.cacheHitRate) + (data.frozen ? " · frozen" : "");
-        const metrics = [
-          ["Active / peak tokens", tokens(data.activeTokens) + " / " + tokens(data.peakTokens)],
-          ["Saved tokens", tokens(data.savedTokens)],
-          ["KV cache hit", ratio(data.cacheHitRate)],
-          ["L1 offloads", count(data.offloads)], ["L2 cuts", count(data.cuts)], ["L3 folds", count(data.folds)],
-          ["Native compactions", count(data.nativeCompactions)],
-          ["τ / offload_q", policy(data.tau) + " / " + policy(data.offload_q)],
-          ["Context window", tokens(data.window)],
+          " · " + t("shortHit") + " " + ratio(data.cacheHitRate) + (disabled ? " · " + t("disabled") : data.frozen ? " · " + t("frozen") : "");
+        const windowTokens = finite(data.window) && data.window > 0 ? data.window : null;
+        const usageRatio = finite(data.activeTokens) && windowTokens ? data.activeTokens / windowTokens : null;
+        const description = [t("current") + " " + tokens(data.activeTokens), t("peak") + " " + tokens(data.peakTokens),
+          t("window") + " " + tokens(windowTokens), t("saved") + " " + tokens(data.savedTokens),
+          t("hit") + " " + ratio(data.cacheHitRate), t(preset), disabled ? t("disabled") : data.frozen ? t("frozen") : null].filter(Boolean).join(" · ");
+        const hasCacheSample = finite(data.cacheReadTokens) && finite(data.measuredPromptTokens) &&
+          data.measuredPromptTokens > 0 && data.cacheReadTokens <= data.measuredPromptTokens;
+        const layersByCount = [
+          ["offloads", data.offloads, "var(--lc-accent)"],
+          ["cuts", data.cuts, "var(--dsw-alias-state-success-primary)"],
+          ["folds", data.folds, "var(--dsw-alias-state-done-primary, var(--dsw-alias-label-secondary))"],
+          ["native", data.nativeCompactions, "var(--dsw-alias-state-warn-primary)"],
         ];
+        const total = layersByCount.every(([, n]) => Number.isSafeInteger(n) && n >= 0)
+          ? layersByCount.reduce((sum, [, n]) => sum + n, 0) : null;
         const panelId = "dsh-live-compact-popover-" + encodeURIComponent(id);
+        const dismiss = () => { setOpen(false); trigger.current?.focus(); };
+        const row = (label, value) => h("div", { className: "lc-row" },
+          h("span", null, label), h("span", { className: "lc-value" }, value));
+        const tokenValue = (value) => h("span", { title: count(value) }, tokens(value));
         const panelNode = open && position ? h("div", {
-          ref: panel, id: panelId, role: "dialog", "aria-label": "Live Compact controls",
-          "data-live-compact-popover": "true",
-          style: { position: "fixed", zIndex: 1100, ...position, overflowY: "auto", boxSizing: "border-box",
-            padding: "14px 16px", borderRadius: "var(--dsw-radius-lg, 12px)",
-            background: "var(--dsw-specific-menu, #1e1e22)",
-            color: "var(--dsw-alias-label-secondary, #d4d4d8)",
-            border: buttonStyle.border, boxShadow: "var(--dsw-elevation-prominent, 0 8px 28px rgba(0,0,0,0.38))",
-            fontFamily: "inherit", fontSize: "12px", lineHeight: "18px", fontVariantNumeric: "tabular-nums" },
+          ref: panel, id: panelId, role: "dialog", tabIndex: -1, "aria-label": t("title"), className: "lc-dock-panel",
+          "data-live-compact-popover": "true", style: position,
         },
-        h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", marginBottom: "10px" } },
-          h("strong", null, "Live Compact"),
-          h("button", { type: "button", "aria-label": "Close Live Compact controls", style: buttonStyle, onClick: () => setOpen(false) }, "×")),
-        h("dl", { style: { display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", gap: "4px 12px", margin: "0 0 12px" } },
-          ...metrics.flatMap(([label, value]) => [h("dt", { key: label + "-label", style: { minWidth: 0 } }, label),
-            h("dd", { key: label + "-value", style: { margin: 0, textAlign: "right" } }, value)])),
-        error ? h("div", { role: "alert", style: { color: "var(--dsw-alias-state-danger-primary, #f87171)", marginBottom: "8px" } }, error) : null,
-        h("div", { role: "group", "aria-label": "Live Compact preset", style: { display: "flex", flexWrap: "wrap", gap: "5px" } },
-          ...PRESETS.map((value) => h("button", { key: value, type: "button", disabled: busy,
-            "aria-pressed": preset === value, onClick: () => sendAction({ action: "preset", preset: value }),
-            style: { ...buttonStyle, cursor: busy ? "wait" : "pointer",
-              background: preset === value ? "var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.18))" : "transparent" } }, value))),
-        h("button", { type: "button", disabled: busy, onClick: () => sendAction({ action: data.frozen ? "unfreeze" : "freeze" }),
-          style: { ...buttonStyle, marginTop: "8px", cursor: busy ? "wait" : "pointer" } }, data.frozen ? "Unfreeze" : "Freeze")) : null;
+        h("div", { className: "lc-row" },
+          h("span", { className: "lc-heading" }, icon(layers), t("title")),
+          h("button", { type: "button", "aria-label": t("close"), onClick: dismiss }, icon("M6 6l12 12M18 6 6 18", 16))),
+        data.frozen ? h("div", { role: "status", style: { marginTop: 8 } }, t("paused")) : null,
+        error ? h("div", { role: "alert" }, t(error)) : null,
+        h("div", { className: "lc-section" },
+          row(t("window"), h("span", null, tokenValue(data.activeTokens),
+            h("span", { className: "lc-muted" }, " / ", tokenValue(windowTokens)))),
+          bar(usageRatio, "var(--lc-accent)"),
+          h("div", { className: "lc-row lc-muted", style: { marginTop: 5, flexWrap: "wrap" } },
+            h("span", null, t("peak"), " ", tokenValue(data.peakTokens)),
+            h("span", null, t("saved"), " ", tokenValue(data.savedTokens))),
+          h("div", { style: { marginTop: 8 } }, row(t("cache"), hasCacheSample
+            ? h("span", null, tokenValue(data.cacheReadTokens), " / ", tokenValue(data.measuredPromptTokens)) : "—"))),
+        h("div", { className: "lc-section" },
+          h("div", { className: "lc-row" },
+            h("span", { className: "lc-heading" }, t("breakdown"), h("span", { className: "lc-value" }, count(total))),
+            t(data.sessionTotals ? "sessionTotals" : "since")),
+          total > 0 ? h("div", { className: "lc-track lc-parts", "aria-hidden": true },
+            layersByCount.map(([key, n, color]) => n > 0 ? h("span", { key, style: { flex: n, backgroundColor: color } }) : null)) : null,
+          h("table", { className: "lc-counts" },
+            h("thead", null, h("tr", null, ["layer", "times", "saved"].map((key) =>
+              h("th", { key, scope: "col" }, t(key))))),
+            h("tbody", null, layersByCount.map(([key, n, color], index) =>
+              h("tr", { key },
+                h("th", { scope: "row" }, h("span", { className: "lc-dot", style: { backgroundColor: color } }),
+                  key === "native" ? null : "L" + (index + 1) + " ", t(key)),
+                h("td", null, count(n)), h("td", null, key === "native" ? "—" : tokenValue(data.savedByLayer?.[key]))))))),
+        h("div", { className: "lc-section" },
+          confirming && !data.frozen ? h("div", { className: "lc-confirm", role: "group", "aria-label": t("prompt") },
+            t("prompt"),
+            h("div", { className: "lc-row" },
+              h("button", { type: "button", disabled: busy, onClick: () => sendAction({ action: "freeze" }) }, t("confirm")),
+              h("button", { ref: cancelButton, type: "button", onClick: () => setConfirming(false) }, t("cancel")))) :
+          h("div", null,
+            h("div", { className: "lc-row", "aria-live": "polite" },
+              h("span", { className: "lc-heading" }, t("preset")),
+              h("span", { className: "lc-value" }, t(preset), source ? " · " + source : null)),
+            h("div", { className: "lc-policy-hint" }, t(preset + "Hint")),
+            h("div", { style: { marginTop: 8 } },
+              h("div", { className: "lc-actions" },
+                h("button", { type: "button", disabled: busy,
+                  onClick: () => sendAction({ action: disabled ? "enable" : "disable" }) },
+                t(disabled ? "enable" : "disable")),
+                h("button", { ref: freezeButton, type: "button", disabled: busy,
+                  onClick: () => data.frozen ? sendAction({ action: "unfreeze" }) : setConfirming(true) },
+                icon(data.frozen ? "M6 4l13 8-13 8z" : "M8 5v14M16 5v14", 13), t(data.frozen ? "unfreeze" : "freeze"))),
+              h("details", null,
+                h("summary", null, icon("M9 6l6 6-6 6", 12), t("parameters")),
+                row(t("reuse"), policy(data.tau)),
+                row(t("reread"), finite(data.offload_q) && data.offload_q <= 1 ? policy(data.offload_q * 100) + "%" : "—"),
+                h("div", { className: "lc-presets", role: "group", "aria-label": t("choose"), "aria-busy": busy },
+                  h("span", { className: "lc-heading" }, t("choose")),
+                  PRESETS.map((value) => {
+                    const selected = preset === value && data.presetOverride !== false;
+                    const hintId = panelId + "-" + value;
+                    return h("div", { key: value, className: "lc-choice" },
+                      h("button", { type: "button", disabled: busy, "aria-pressed": selected, "aria-describedby": hintId,
+                        onClick: () => { if (!selected) sendAction({ action: "preset", preset: value }); } },
+                      selected ? icon("M5 12l4 4L19 6", 13) : null, t(value)),
+                      h("span", { id: hintId }, t(value + "Hint")));
+                  }),
+                  data.presetOverride === true && PRESETS.includes(data.defaultPreset) ?
+                    h("button", { type: "button", disabled: busy, onClick: () => sendAction({ action: "preset", preset: "inherit" }) },
+                      t("inherit") + " · " + t(data.defaultPreset)) : null),
+                h("div", { className: "lc-muted", style: { marginTop: 6 } }, t("scope"))))))) : null;
 
         return h("span", { "data-composer-stat": "dsh-live-compact", "data-live-compact-status": "true",
-          style: { display: "inline-flex", minWidth: 0, maxWidth: "100%", fontSize: "12px", lineHeight: "20px" } },
-        h("button", { ref: trigger, type: "button", "aria-haspopup": "dialog", "aria-controls": panelId,
-          "aria-expanded": open, "aria-label": "Live Compact: " + pillText,
-          title: "Live Compact (" + preset + ") — details and controls", onClick: () => setOpen((value) => !value),
-          style: { ...buttonStyle, minWidth: 0, maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis",
-            whiteSpace: "nowrap", border: "none", padding: "1px 8px", fontVariantNumeric: "tabular-nums",
-            color: data.frozen ? "var(--dsw-alias-state-warning-primary, #d97706)" : "var(--dsw-alias-label-tertiary, inherit)" } },
-          "◌ ", pillText),
+          style: { display: "inline-flex", minWidth: 0, maxWidth: "100%",
+            fontSize: "calc(var(--dsh-content-font-size-secondary, 13px) - 1px)",
+            lineHeight: "calc(20px + var(--dsh-content-font-delta-secondary, 0px))" } },
+        h("style", null, styles),
+        h("button", { ref: trigger, type: "button", className: "lc-dock-trigger", "data-frozen": disabled || !!data.frozen,
+          "aria-haspopup": "dialog", "aria-controls": panelId, "aria-expanded": open,
+          "aria-label": t("title") + ": " + description, title: t("open") + " · " + description,
+          onClick: () => setOpen((value) => !value) },
+          icon(layers), h("span", null, pillText)),
         panelNode && typeof createPortal === "function" && typeof document !== "undefined" ? createPortal(panelNode, document.body) : panelNode);
       }
 
@@ -217,13 +424,30 @@ window.__ModuleLoader__.load({
       const install = () => {
         try {
           const dispose = slots.inject("conversation.composer.dock", () => {
-            const stop = slots.register({ name: "conversation.composer.dock", id: "dsh-live-compact-status", order: 2, label: "Live Compact" }, Component);
+            const stop = slots.register({ name: "conversation.composer.dock", id: "dsh-live-compact-status", order: 2,
+              locale, label: "Live Compact" }, Component);
             return typeof stop === "function" ? stop : noop;
           });
           return typeof dispose === "function" ? dispose : noop;
         } catch { return noop; }
       };
-      const dispose = typeof ctx.effect === "function" ? ctx.effect(install, "live-compact: status dock") : install();
+      // Subscribe to saved configuration, never unsaved form edits. Removing the
+      // slot unmounts React, which aborts pending requests and clears the timer.
+      const watch = () => {
+        let remove;
+        const update = () => {
+          const snapshot = scope?.getSnapshot?.();
+          const visible = snapshot?.value?.showStatusPill ?? snapshot?.user?.showStatusPill ?? snapshot?.base?.showStatusPill;
+          if (visible === false || snapshot?.status === "loading") {
+            remove?.();
+            remove = undefined;
+          } else remove ??= install();
+        };
+        const unsubscribe = scope?.subscribe?.(update);
+        update();
+        return () => { unsubscribe?.(); remove?.(); };
+      };
+      const dispose = typeof ctx.effect === "function" ? ctx.effect(watch, "live-compact: status dock") : watch();
       return typeof dispose === "function" ? dispose : noop;
     }
     // END GENERATED DOCK
@@ -235,11 +459,11 @@ window.__ModuleLoader__.load({
       { id: "limits", keys: ["chunkMin", "chunkMax", "turnEndMinGain", "keepRoundTokens", "bigGate", "cooldownMs"] },
       { id: "summary", keys: ["thresholdRatio", "headroomTokens", "retainTokens", "compactionRetries", "maxOverflowRetries", "forceCurrentModel"] },
     ];
-    const KEYS = ["engineMode", "localCut", ...CUT_THRESHOLDS, "appendOnlyReasoningGuard", "firstStepPrefix",
+    const KEYS = ["engineMode", "showStatusPill", "localCut", ...CUT_THRESHOLDS, "appendOnlyReasoningGuard", "firstStepPrefix",
       ...GROUPS.flatMap((group) => group.keys),
-      "shadowMaxMiB", "precisePreview", "preciseQuery"];
+      "shadowMaxMiB", "sqliteZstd", "sqliteReclaim", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails"];
     const BOOLEAN_DEFAULTS = {
-      localCut: true, firstStepPrefix: false, precisePreview: false, preciseQuery: false, ingressOffload: true, stageFold: true, forceCurrentModel: false,
+      showStatusPill: true, localCut: true, firstStepPrefix: false, precisePreview: false, preciseQuery: false, mixedPreview: false, extendedReads: false, multiDiagnostics: false, queryDetails: false, sqliteZstd: false, sqliteReclaim: false, ingressOffload: true, stageFold: true, forceCurrentModel: false,
     };
     const SELECT_DEFAULTS = { ...BOOLEAN_DEFAULTS, engineMode: "auto", appendOnlyReasoningGuard: "auto", penroPreset: "latest", foldConservatism: "auto" };
     const OPTIONS = {
@@ -312,9 +536,16 @@ window.__ModuleLoader__.load({
     }
 
     const COPY = {
+      showStatusPill: [["显示压缩状态", "在输入栏显示状态。关闭后停止轮询，不影响压缩或命令。"], ["Show status pill", "Show compression in the composer. Hiding it stops status polling and leaves compression and commands available."]],
       localCut: [["启用本地确定性小切", "在本地裁剪较早的工具结果，无需调用摘要模型。"], ["Enable deterministic local cuts", "Trim older tool results locally without a summary request."]],
       firstStepPrefix: [["首轮前缀优化", "默认关闭。重载预设后，仅调整新会话和独立子代理的首轮指令顺序。缓存命中取决于服务商。"], ["First-step prefix optimization", "Off by default. After preset reload, reorders first-step instructions for new sessions and independent subagents only. Cache hits depend on the provider."]],
       precisePreview: [["精准入站预览", "默认关闭（沿用上游原版预览规则）。开启后过滤源码、路径、零计数与异常捕获噪音，去 ANSI 并优先展示真实诊断；关闭后还原原版行为（已挂载预设需重载生效）。"], ["Precise ingress preview", "Off by default (keeps upstream preview rules). When enabled, filters source, path, zero-count and exception-handler noise, strips ANSI and prioritizes concrete diagnostics; turn off to restore upstream behavior (reload mounted presets to apply)."]],
+      sqliteZstd: [["SQLite 原文压缩","只压缩新写入的原文和归档。关闭后仍能读取，降级前请离线导出。配额按原文计算。"],["SQLite zstd compression","New raw and archive writes only. Reads still work when off. Export before downgrade. Quota counts original bytes."]],
+      sqliteReclaim: [["增量回收空闲页","新库启用增量模式，每次删除后最多回收 32 页。旧库需先离线转换。"],["Incremental reclamation","New databases use incremental mode. Release up to 32 pages per deletion transaction. Convert older databases offline first."]],
+      mixedPreview: [["混合 JSON 与补丁预览","列出日志中 JSON 的键、错误字段及补丁文件与区块位置。"],["Mixed JSON and patch preview","Show JSON keys, error fields, patch files and hunk locations."]],
+      extendedReads: [["扩展只读保护","保护成功完成的 PTC 搜索、OpenViking 查询和指定 OPS 读取。"],["Extended read protection","Protect completed PTC searches, OpenViking lookups and selected OPS reads."]],
+      multiDiagnostics: [["多条诊断","统计强诊断行，最多展示三条不同的诊断。"],["Multiple diagnostics","Count strong diagnostic lines and show up to three distinct examples."]],
+      queryDetails: [["回读命中详情","按列定位并统计本页命中，提示下一处位置。仅传入 ignoreCase 时忽略大小写。"],["Query details","Anchor matches, count page hits and locate the next match. Pass ignoreCase for case-insensitive reads."]],
       preciseQuery: [["长行关键词按列回读", "默认关闭（沿用上游从第 0 列分页）。开启后按关键词回读超长行时首屏直接定位命中列并返回 column 偏移；关闭后还原原版行为（已挂载预设需重载生效）。"], ["Anchored long-line query", "Off by default (keeps upstream column-0 pagination). When enabled, query reads jump directly to the first matching column on long lines and return column offsets; turn off to restore upstream behavior (reload mounted presets to apply)."]],
       ingressOffload: [["大结果入站归档", "独立控制大工具结果的入站归档。"], ["Archive large results on ingress", "Controls archival of large tool results independently."]],
       ingressMinTokens: [["工具结果归档附加下限", "默认 0，由 Penro 动态计算。"], ["Additional ingress token floor", "Default 0 lets Penro calculate the threshold dynamically."]],
@@ -330,7 +561,7 @@ window.__ModuleLoader__.load({
       keepRounds: [["保留原文轮数", "至少 1 轮，默认 3。"], ["Rounds kept verbatim", "At least 1 round; default 3."]],
       chunkMin: [["一刀最小 token", "默认 1000。"], ["Minimum tokens per cut", "Default 1000."]],
       chunkMax: [["一刀最大 token", "至少为 1，默认 32000。"], ["Maximum tokens per cut", "At least 1; default 32000."]],
-      turnEndMinGain: [["轮末批次净减下限", "默认 0 关闭；本地和云端均在窗口有余量且预计重写量大于净减量时推迟。"], ["Minimum turn-end token reduction", "Zero disables the floor. Local and cloud routes defer costly rewrites only with window headroom."]],
+      turnEndMinGain: [["轮末批次净减下限", "留空时，缓存路由在有余量时推迟重写量超过净减量 8 倍的批次。显式 0 关闭，正数指定净减下限。"], ["Minimum turn-end token reduction", "Blank defers cached rewrites above 8× savings when there is headroom. Zero disables deferral. Positive values set the gain floor."]],
       keepRoundTokens: [["收尾停止线", "默认 32000。"], ["Turn-end stop threshold", "Default 32000."]],
       bigGate: [["绝对停切线", "默认 650000。"], ["Absolute cut ceiling", "Default 650000."]],
       cooldownMs: [["官方压缩后冷却 ms", "默认 0，仅跳过一次。"], ["Cooldown after official compaction (ms)", "Default 0 skips once."]],
@@ -349,17 +580,17 @@ window.__ModuleLoader__.load({
     }
     const zh = dictionary("zh", {
       capTitle: "共享归档容量", capCurrent: "当前生效", capDefault: "内置默认", capEnv: "环境变量", capOverride: "已保存设置", notSet: "未设置", capRefresh: "刷新", capLoading: "正在读取…", capFailed: "无法读取生效值，请刷新重试。",
-      upstreamSectionTag: "原版 Live Compact 设置（上游 v1.3.0）",
+      upstreamSectionTag: "原版 Live Compact 设置（上游 v1.3.1）",
       forkDividerBadge: "▼ 以下为个人 SQLite 分支扩展（与上方原版完全隔离） ▼",
       forkTitle: "个人分支扩展 · Live Compact SQLite",
       forkTag: "个人分支独有 · 非上游原版",
-      forkSubtitle: "以下设置仅属于你的个人 SQLite 分支，与上方上游 Live Compact v1.3.0 原版设置彻底分离。两项增强优化开关默认关闭，随时关闭或恢复继承即可完整还原上游原版行为。",
+      forkSubtitle: "个人增强默认关闭。保存后请重载已挂载的预设。关闭压缩只影响新写入，旧数据仍可回读。",
       forkStorageTitle: "SQLite 共享归档存储",
       forkOptTitle: "可选增强优化（可随时关闭还原原版）",
       precisePreviewShort: "精准入站预览",
       preciseQueryShort: "长行按列回读",
       latest: "latest", "paper-v1": "paper-v1", experimental: "experimental",
-      loaded: "🟢 Live Compact v1.3.0 已加载",
+      loaded: "🟢 Live Compact v1.3.1 已加载",
       currentMode: "当前模式预览", modeHybrid: "三层融合模式（入站归档 + 本地小切 + 阶段折叠）", modePenro: "Pure Penro 模式（入站归档 + 阶段折叠）", modeIngress: "仅入站归档模式", modeCustom: "自定义模式",
       appendReady: "GPT-6.2+ append-only 已就绪", appendOn: "GPT-6.2+ append-only 已强制开启", appendOff: "GPT-6.2+ append-only 已关闭", preSlim: "官方大压缩路径：自动 pre-slim 已开启",
       previewHint: "保存后请重载预设，已有会话可能仍沿用原配置。", reviewHint: "查看压缩审查报告：",
@@ -382,17 +613,17 @@ window.__ModuleLoader__.load({
     });
     const en = dictionary("en", {
       capTitle: "Shared archive capacity", capCurrent: "Effective", capDefault: "Built-in default", capEnv: "Environment", capOverride: "Saved override", notSet: "Not set", capRefresh: "Refresh", capLoading: "Loading…", capFailed: "Unable to read capacity. Try refreshing.",
-      upstreamSectionTag: "Upstream Live Compact settings (v1.3.0)",
+      upstreamSectionTag: "Upstream Live Compact settings (v1.3.1)",
       forkDividerBadge: "▼ Personal SQLite Fork Extensions (Isolated From Upstream Above) ▼",
       forkTitle: "Personal Fork Extensions · Live Compact SQLite",
       forkTag: "Fork-only · Not upstream",
-      forkSubtitle: "These settings belong exclusively to your personal SQLite fork and are separated from the upstream Live Compact v1.3.0 settings above. Both optimization toggles default to off and restore exact upstream behavior when turned off or reset.",
+      forkSubtitle: "Personal enhancements default to off. Reload mounted presets after saving. Disabling compression affects new writes only.",
       forkStorageTitle: "SQLite shared archive storage",
       forkOptTitle: "Opt-in enhancements (reversible to upstream)",
       precisePreviewShort: "Precise preview",
       preciseQueryShort: "Anchored query",
       latest: "latest", "paper-v1": "paper-v1", experimental: "experimental",
-      loaded: "🟢 Live Compact v1.3.0 loaded",
+      loaded: "🟢 Live Compact v1.3.1 loaded",
       currentMode: "Current mode preview", modeHybrid: "3-layer fusion mode (ingress archival + local cuts + stage folding)", modePenro: "Pure Penro Loop mode (ingress archival + stage folding)", modeIngress: "Ingress-only mode", modeCustom: "Custom mode",
       appendReady: "GPT-6.2+ append-only ready", appendOn: "GPT-6.2+ append-only forced on", appendOff: "GPT-6.2+ append-only disabled", preSlim: "Official summary path: auto pre-slim enabled",
       previewHint: "Reload presets after saving. Existing sessions may still use their previous settings.", reviewHint: "Review compaction statistics:",
@@ -642,6 +873,7 @@ window.__ModuleLoader__.load({
         ...state.takeoverPresets,
         onEdit: (text) => props.edit("takeoverPresets", text), onReset: () => props.resetField("takeoverPresets"),
       }),
+      renderField("showStatusPill"),
       renderField("localCut"),
       h("p", { style: { margin: 0, fontSize: ".9em", opacity: .8 } }, t("localCutScenario")),
       h("div", { className: "lc-settings" },
@@ -665,19 +897,25 @@ window.__ModuleLoader__.load({
           h("h4", { className: "lc-fork-sub" }, t("forkStorageTitle")),
           h(CapacityStatus, { t, revision: state.capacityRevision }),
           renderField("shadowMaxMiB"),
+          renderField("sqliteZstd"),
+          renderField("sqliteReclaim"),
           h("hr", { className: "lc-fork-subsep" }),
           h("h4", { className: "lc-fork-sub" }, t("forkOptTitle")),
           renderField("precisePreview"),
-          renderField("preciseQuery"))));
+          renderField("preciseQuery"),
+          renderField("mixedPreview"),
+          renderField("extendedReads"),
+          renderField("multiDiagnostics"),
+          renderField("queryDetails"))));
     }
 
     return {
       inject: ["slots", "locale", "configForms"],
       apply(ctx) {
-        registerLiveCompactPill(ctx, require);
         const t = ctx.locale.bind("liveCompact");
         ctx.effect(() => ctx.locale.register("liveCompact", { zh, en }), "live-compact: settings dictionary");
         const scope = ctx.configForms.get(NS);
+        registerLiveCompactPill(ctx, require, scope);
         const names = KEYS;
         const specs = [PRESET_FIELD, ...names.map(name => Object.hasOwn(SELECT_DEFAULTS, name) ? selectionField(scope, name) : numberField(name))];
         const model = new SettingsFormModel(scope, specs);

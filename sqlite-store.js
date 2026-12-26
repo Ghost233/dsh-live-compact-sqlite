@@ -1,7 +1,9 @@
+import { encodeBody, decodeBody } from "./sqlite-codec.js";
+import { sqliteOptions } from "./settings.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { PRUNE_MARKER, prunedTextContradictsOriginal } from "./raw-prune.js";
+import { hasPruneMarker, PRUNE_MARKER, prunedTextContradictsOriginal } from "./raw-prune.js";
 
 const SQLITE_FILE = "spine.sqlite";
 const RAW_NAME_RE = /^raw-[0-9a-f]{16}\.txt$/;
@@ -246,6 +248,7 @@ function initializeStore(db) {
       throw new Error("incomplete sqlite schema: missing archive ledger");
     }
   }
+  if (!tables.size && sqliteOptions().sqliteReclaim) db.exec("PRAGMA auto_vacuum = INCREMENTAL");
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA synchronous = FULL");
   db.exec("PRAGMA cache_size = -16384");
@@ -408,6 +411,10 @@ export function withSqliteTx(db, fn, operation = "migration") {
     stage = "commit";
     since = performance.now();
     db.exec("COMMIT");
+    if (operation.includes("delete") && sqliteOptions().sqliteReclaim) {
+      // Maintenance failure cannot roll back a committed eviction. NONE mode is a no-op.
+      try { db.exec("PRAGMA incremental_vacuum(32)"); } catch {}
+    }
     const end = performance.now();
     if (end - start >= 50) {
       warnSqliteSlowOrFailed(operation, "begin", start, null, acquired);
@@ -434,12 +441,6 @@ export function withSqliteTx(db, fn, operation = "migration") {
   }
 }
 
-// Borrow the owned node:sqlite Uint8Array only during synchronous verification.
-function storedBodyView(body) {
-  return body instanceof Uint8Array
-    ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
-    : Buffer.from(body);
-}
 
 function bumpPinInTx(entry, dir, name) {
   const { db } = entry;
@@ -468,7 +469,7 @@ export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, 
   try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch {}
   const hash = contentSha256(bytes);
   const fileName = sqliteRawName(id);
-  const pruned = bodyText.includes(PRUNE_MARKER);
+  const pruned = hasPruneMarker(bodyText);
   const logicalPath = join(inputDir, fileName);
   const metaJson = JSON.stringify({ toolCallId: id, bytes: bytes.length, sha256: hash, turn: turn ?? null, name: name || "", label: pathLabel || "" });
   try {
@@ -480,9 +481,9 @@ export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, 
       if (existing) {
         const record = { ok: true, existed: true, path: logicalPath, bytes: existing.bytes, sha256: existing.sha256, toolCallId: id };
         if (pruned) {
-          const stored = storedBodyView(existing.body);
+          const stored = decodeBody(existing);
           const original = stored.toString("utf8");
-          if (stored.length !== existing.bytes || contentSha256(stored) !== existing.sha256 || original.includes(PRUNE_MARKER)) {
+          if (stored.length !== existing.bytes || contentSha256(stored) !== existing.sha256 || hasPruneMarker(original)) {
             return { ok: false, reason: "hash-mismatch", toolCallId: id, retryable: false };
           }
           const provenance = typeof allowPruned === "function" ? allowPruned(record) : "unknown";
@@ -502,7 +503,7 @@ export function sqliteCaptureRaw({ dir: inputDir, toolCallId, text, turn, name, 
       }
       // A retained INSERT statement also retains the last bound body until rebound.
       db.prepare("INSERT INTO raws(dir, name, tool_call_id, body, sha256, bytes, meta_json, mtime_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(dir, fileName, id, bytes, hash, bytes.length, metaJson, Date.now());
+        .run(dir, fileName, id, encodeBody(bytes), hash, bytes.length, metaJson, Date.now());
       bumpPinInTx(entry, dir, fileName);
       return { ok: true, existed: false, path: logicalPath, bytes: bytes.length, sha256: hash, toolCallId: id, label: pathLabel || "" };
     }, "capture");
@@ -522,10 +523,10 @@ export function sqliteReadRawByPath(filePath, { includeText = false } = {}) {
     entry.readRaw ??= entry.db.prepare("SELECT tool_call_id, body, sha256, bytes, meta_json FROM raws WHERE dir = ? AND name = ?");
     const row = entry.readRaw.get(dir, name);
     if (!row) return { ok: false, reason: "missing-file", toolCallId: "" };
-    const stored = storedBodyView(row.body);
+    const stored = decodeBody(row);
     let meta;
     try { meta = JSON.parse(row.meta_json); } catch { return { ok: false, reason: "bad-meta", toolCallId: row.tool_call_id }; }
-    if (stored.length !== Number(row.bytes) || contentSha256(stored) !== row.sha256 || stored.includes(PRUNE_MARKER, "utf8")) {
+    if (stored.length !== Number(row.bytes) || contentSha256(stored) !== row.sha256 || (stored.includes(PRUNE_MARKER, 0, "utf8") && hasPruneMarker(stored.toString("utf8")))) {
       return { ok: false, reason: "hash-mismatch", toolCallId: row.tool_call_id };
     }
     return {
@@ -550,9 +551,11 @@ export function sqliteReadBodyBuffer(filePath) {
   const dir = canonSessionDir(dirname(filePath));
   const db = dbForDir(dir);
   if (!db) return null;
-  const row = db.prepare("SELECT body FROM raws WHERE dir = ? AND name = ?").get(dir, basename(filePath));
+  const row = db.prepare("SELECT body, bytes, sha256 FROM raws WHERE dir = ? AND name = ?").get(dir, basename(filePath));
   if (!row) return null;
-  return Buffer.isBuffer(row.body) ? row.body : Buffer.from(row.body);
+  const body = decodeBody(row);
+  if (body.length !== row.bytes || contentSha256(body) !== row.sha256) throw new Error("Invalid raw body");
+  return body;
 }
 
 export function sqliteRecordPin(inputDir, name) {

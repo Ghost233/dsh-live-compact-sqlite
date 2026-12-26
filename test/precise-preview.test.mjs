@@ -20,6 +20,22 @@ function diagnosticLine(preview) {
   return /\[(first error|diagnostic) @ line (\d+)\]/.exec(preview);
 }
 
+test("mixed previews retain diff and JSON coordinates and deduplicate strong lines", async t => {
+  const x = await setup(t, {mixedPreview:true, multiDiagnostics:true});
+  x.begin();
+  const log = logWith([[101, `DATA: {"error":"bad record","rows":[1]}`],
+    [110, "diff --git a/a b/a"], [112, "@@ -5 +6 @@"], [190, "TypeError: first"],
+    [200, "TypeError: first"], [300, "Error: second"]]);
+  const preview = (await ingress(x,"outline",log)).content[0].text;
+  assert.match(preview, /L101 JSON keys: error, rows bad record/);
+  assert.match(preview, /L110 diff --git/);
+  assert.match(preview, /L112 @@/);
+  assert.match(preview, /strong diagnostic lines: 3/);
+  assert.equal(preview.split("TypeError: first").length, 2);
+  assert.match(preview, /Error: second/);
+  assert.equal((await x.context({action:"read",target:"ingress:outline",offset:101,limit:1})).lines[0].text, log.split("\n")[100]);
+});
+
 test("precise preview: filenames, source code, diffs and zero counts never steal the error slot", async (t) => {
   const x = await setup(t, { precisePreview: true });
   x.begin();

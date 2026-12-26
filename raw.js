@@ -44,7 +44,7 @@ import {
   sqliteReadRawByPath,
   sqliteRawExists,
 } from "./sqlite-store.js";
-import { PRUNE_MARKER, prunedTextContradictsOriginal } from "./raw-prune.js";
+import { hasPruneMarker, PRUNE_MARKER, prunedTextContradictsOriginal } from "./raw-prune.js";
 
 export function hasInjectedAccess(access = {}) {
   return Object.values(access || {}).some((value) => typeof value === "function");
@@ -55,7 +55,7 @@ export function rawRecordExists(filePath) {
   return existsSync(filePath) && existsSync(`${filePath}.meta.json`);
 }
 
-export { PRUNE_MARKER, prunedTextContradictsOriginal };
+export { hasPruneMarker, PRUNE_MARKER, prunedTextContradictsOriginal };
 
 function pathDefinitelyAbsent(path) {
   try {
@@ -161,7 +161,7 @@ function readExistingSafe(file, toolCallId, { includeText = false } = {}) {
     } catch (error) {
       return { ok: false, reason: "unreadable-file", toolCallId, retryable: transientCaptureError(error) };
     }
-    if (stored.length !== meta.bytes || contentHash(stored) !== meta.sha256 || stored.includes(PRUNE_MARKER)) {
+    if (stored.length !== meta.bytes || contentHash(stored) !== meta.sha256 || hasPruneMarker(stored.toString("utf8"))) {
       return { ok: false, reason: "hash-mismatch", toolCallId };
     }
     return {
@@ -488,7 +488,7 @@ export function verifyRawText(record, text) {
     return { ok: false, toolCallId: id };
   }
   const preBytes = Buffer.from(text, "utf8");
-  if (contentHash(preBytes) === record.sha256 && preBytes.length === record.bytes && !text.includes(PRUNE_MARKER)) {
+  if (contentHash(preBytes) === record.sha256 && preBytes.length === record.bytes && !hasPruneMarker(text)) {
     return {
       ok: true,
       text,
@@ -540,7 +540,7 @@ export function verifiedRaw(record, readFile = readFileSync) {
   }
   const bytes = typeof stored === "string" ? Buffer.from(stored, "utf8") : stored;
   const text = typeof stored === "string" ? stored : stored.toString("utf8");
-  if (contentHash(bytes) !== record.sha256 || bytes.length !== record.bytes || text.includes(PRUNE_MARKER)) {
+  if (contentHash(bytes) !== record.sha256 || bytes.length !== record.bytes || hasPruneMarker(text)) {
     return { ok: false, toolCallId: id };
   }
   return {
@@ -559,7 +559,7 @@ export function rawExcerptText(surface, record) {
   if (checked?.ok) return { text: checked.text, raw: checked };
   const surfaceText = String(surface ?? "");
   const id = record?.toolCallId || "";
-  if (record && surfaceText.includes(PRUNE_MARKER)) return { text: "", raw: id ? { ok: false, toolCallId: id } : undefined };
+  if (record && hasPruneMarker(surfaceText)) return { text: "", raw: id ? { ok: false, toolCallId: id } : undefined };
   if (record) return { text: surfaceText, raw: { ok: false, toolCallId: id } };
   return { text: surfaceText, raw: undefined };
 }
@@ -575,7 +575,7 @@ export function captureToolResult(options) {
     return sqliteCaptureRaw(options);
   }
   if (isSqliteUnavailableDir(dir)) return { ok: false, reason: "unwritable", toolCallId, retryable: true };
-  if (!existsSync(join(dir, rawName(toolCallId))) && String(options.text ?? "").includes(PRUNE_MARKER)) {
+  if (!existsSync(join(dir, rawName(toolCallId))) && hasPruneMarker(String(options.text ?? ""))) {
     return { ok: false, reason: "already-pruned", toolCallId, unrecoverable: true };
   }
   try {
@@ -617,7 +617,7 @@ function captureToolResultLocked({
   const bytes = Buffer.from(body, "utf8");
   const hash = contentHash(bytes);
 
-  if (!existsSync(file) && body.includes(PRUNE_MARKER)) {
+  if (!existsSync(file) && hasPruneMarker(body)) {
     return { ok: false, reason: "already-pruned", toolCallId, unrecoverable: true };
   }
 
@@ -636,7 +636,7 @@ function captureToolResultLocked({
   let recoveryClaim = null;
 
   const verifyExistingAgainstBody = (existing) => {
-    if (body.includes(PRUNE_MARKER)) {
+    if (hasPruneMarker(body)) {
       const rawProv = typeof allowPruned === "function" ? allowPruned(existing) : "unknown";
       const prov = rawProv === true ? "matched" : rawProv === false ? "unknown" : rawProv;
       if (prov === "contradicted") {
@@ -672,7 +672,7 @@ function captureToolResultLocked({
       // key released in finally.
       if (pathDefinitelyAbsent(metaPath)) {
         const owned = isShadowRootOwned();
-        if (!body.includes(PRUNE_MARKER) && !isLiveInProcessPendingBackup(file)) {
+        if (!hasPruneMarker(body) && !isLiveInProcessPendingBackup(file)) {
           let preId = "";
           try {
             const pre = lstatSync(file, { bigint: true });
@@ -905,7 +905,7 @@ function captureToolResultLocked({
       return existing;
     }
 
-    if (body.includes(PRUNE_MARKER)) {
+    if (hasPruneMarker(body)) {
       return { ok: false, reason: "already-pruned", toolCallId, unrecoverable: true };
     }
 

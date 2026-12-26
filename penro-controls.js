@@ -7,6 +7,8 @@ import { directoryIdentity, ensureShadowDirIdentity, sessionDir, shadowDirectory
   shadowFileIdentity, tightenCreatedShadow } from "./shadow.js";
 import { hybridSettings } from "./settings.js";
 import { resolvePreset } from "./penro-presets.js";
+import { restoreStats } from "./penro-history.js";
+export { observePrompt } from "./penro-history.js";
 
 function location(key) {
   const root = shadowDirectory();
@@ -26,14 +28,14 @@ export function readControls(key, logger) {
     const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
     try {
       if (!shadowFileIdentity(file, fd)) throw Error("Invalid control file");
-      const { frozen, preset } = JSON.parse(fs.readFileSync(fd, "utf8"));
-      if (typeof frozen !== "boolean") throw Error("Invalid control data");
-      return { frozen, preset: preset === undefined ? undefined : resolvePreset(preset) };
+      const { frozen, preset, enabled = true } = JSON.parse(fs.readFileSync(fd, "utf8"));
+      if (typeof frozen !== "boolean" || typeof enabled !== "boolean") throw Error("Invalid control data");
+      return { frozen, enabled, preset: preset === undefined ? undefined : resolvePreset(preset) };
     } finally { fs.closeSync(fd); }
   } catch (error) {
-    if (error.code === "ENOENT") return { frozen: false };
+    if (error.code === "ENOENT") return { frozen: false, enabled: true };
     logger?.warn?.("Live Compact session controls unreadable. Frozen until explicitly resumed.");
-    return { frozen: true };
+    return { frozen: true, enabled: true };
   }
 }
 
@@ -58,16 +60,41 @@ function saveControls(key, value) {
   }
 }
 
+export const paused = state => state?.enabled === false || !!state?.frozen;
+
+// A command may be routed through a different engine from the maintenance
+// writer. Share control changes only within this Session, without pinning it.
+const bindings = new WeakMap();
+export function bindControls(state, session) {
+  if (!session || typeof session !== "object") return;
+  let refs = bindings.get(session);
+  if (!refs) bindings.set(session, refs = new Set());
+  for (const ref of refs) if (!ref.deref()) refs.delete(ref);
+  refs.add(new WeakRef(state));
+}
+
 export function changeControls(state, agent, action, value) {
-  const next = { frozen: !!state.frozen, preset: state.preset };
-  if (action === "preset" && value) next.preset = resolvePreset(value);
-  else if (action === "freeze" || action === "unfreeze") next.frozen = action === "freeze";
+  const next = { frozen: !!state.frozen, enabled: state.enabled !== false, preset: state.preset };
+  if (action === "preset" && value) {
+    next.preset = value === "inherit" ? undefined : resolvePreset(value);
+    if (next.preset === state.preset) return;
+  } else if (action === "freeze" || action === "unfreeze") next.frozen = action === "freeze";
+  else if (action === "enable" || action === "disable") next.enabled = action === "enable";
   else throw Error("Unsupported Live Compact action");
   saveControls(state.key, next);
+  const targets = new Set([state]);
+  for (const ref of bindings.get(agent?.session) ?? []) {
+    const peer = ref.deref();
+    if (peer?.statsPrefix?.session.deref() === agent.session) targets.add(peer);
+  }
+  for (const target of targets) applyControls(target, agent, next, action);
+}
+
+function applyControls(state, agent, next, action) {
   Object.assign(state, next);
   state.penro?.invalidateGrant();
   state.penro?.cancelCorrection();
-  if (next.frozen) {
+  if (paused(next)) {
     state.turnEndPending = false;
     state.penro?.readSteps.clear();
     state.penro?.lastRead.clear();
@@ -77,28 +104,29 @@ export function changeControls(state, agent, action, value) {
   if (action === "preset") state.penro?.refreshPreset(agent);
 }
 
-export function observePrompt(state, event) {
-  if (!state || event.type !== "assistant/message" || event.data?.interrupted) return;
-  const u = event.data?.usage;
-  if (!u) return;
-  const prompt = (u.inputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
-  if (!Number.isSafeInteger(prompt) || prompt <= 0) return;
-  state.peakTokens = Math.max(state.peakTokens ?? 0, prompt);
-  if (Number.isSafeInteger(u.cacheReadTokens) && u.cacheReadTokens >= 0 && u.cacheReadTokens <= prompt) {
-    state.cacheReads = (state.cacheReads ?? 0) + u.cacheReadTokens;
-    state.promptTokens = (state.promptTokens ?? 0) + prompt;
-  }
-}
-
-export function controlStatus(engine, agent, controller) {
+export async function controlStatus(engine, agent, controller, { dock = false } = {}) {
   const state = controller.state;
+  const session = agent.session;
+  const sessionTotals = await restoreStats(state, session, engine.ctx.tokenMeter, engine.ctx.logger);
+  if (agent.session !== session || engine.sessionState.get(state.key) !== state ||
+      state.statsPrefix?.session.deref() !== session) return null;
+  const savedByLayer = {
+    offloads: state.ingressSavedTokens ?? 0, cuts: state.cutSavedTokens ?? 0, folds: state.foldSavedTokens ?? 0,
+  };
   const activeTokens = engine.ctx.tokenMeter.measure(agent.session).totalTokens;
   state.peakTokens = Math.max(state.peakTokens ?? 0, activeTokens);
+  const defaultPreset = hybridSettings(engine.liveConfig).penroPreset;
   return {
-    sessionId: state.key, preset: state.preset ?? hybridSettings(engine.liveConfig).penroPreset,
-    frozen: !!state.frozen, activeTokens, peakTokens: state.peakTokens,
-    savedTokens: (state.ingressSavedTokens ?? 0) + (state.cutSavedTokens ?? 0) + (state.foldSavedTokens ?? 0),
+    sessionId: state.key, preset: state.preset ?? defaultPreset,
+    frozen: !!state.frozen, enabled: state.enabled !== false, activeTokens, peakTokens: state.peakTokens,
+    savedTokens: savedByLayer.offloads + savedByLayer.cuts + savedByLayer.folds,
     cacheHitRate: state.promptTokens ? state.cacheReads / state.promptTokens : null,
+    ...(dock ? {
+      showStatusPill: hybridSettings(engine.liveConfig).showStatusPill,
+      sessionTotals, savedByLayer, defaultPreset, presetOverride: state.preset != null,
+      cacheReadTokens: state.promptTokens ? state.cacheReads : null,
+      measuredPromptTokens: state.promptTokens || null,
+    } : {}),
     offloads: state.ingressOffloadCount ?? 0, cuts: state.localCutCount ?? 0,
     folds: state.stageFoldCount ?? 0, nativeCompactions: state.nativeCompactions ?? 0,
     tau: controller.policy.getReuseTau(), offload_q: controller.policy.getOffloadPrior(),

@@ -23,13 +23,32 @@ const STOCK_CONFIG = { thresholdRatio: 0.6, retainRatio: 0.1, auto: true };
 const stockRow = () => ({ id: "compaction-basic", name: STOCK_ENGINE, config: { ...STOCK_CONFIG } });
 const liveRow = { id: "compaction-spine", name: LIVE, config: { auto: true } };
 
+// DSH 0.2 has synchronous stock construction. Exercise the asynchronous
+// takeover contract on Cordis 4.1 too, using the same controlled registration
+// promises as the native V4 initializer. Leave real host hooks untouched.
+function withProjectionInit(t) {
+  const stock = BasicCompactionEngine.prototype;
+  if (typeof stock[INIT] === "function") return;
+  Object.defineProperty(stock, INIT, {
+    configurable: true, writable: true,
+    async value() { await this.ctx.get("sessionProjections").register(); },
+  });
+  t.after(() => { delete stock[INIT]; });
+}
+
 async function host(t, { importLive, importStock, projections, throwOn, Command } = {}) {
   const ctx = new Context();
   const warnings = [];
   ctx.logger = { info() {}, debug() {}, warn: (line) => warnings.push(String(line)), error() {} };
   for (const service of ["llm", "tokenMeter", "sessions"]) ctx.provide(service, {});
   if (projections) ctx.provide("sessionProjections", projections);
-  else await ctx.plugin(SessionProjections).await();
+  else {
+    if (SessionProjections.inject?.includes("sessionData")) {
+      const { SessionDataService } = await import("@deepseek-ai/dsh-session-data");
+      new SessionDataService(ctx);
+    }
+    await ctx.plugin(SessionProjections).await();
+  }
   await ctx.plugin(Loader).await();
   if (throwOn) ctx.on("internal/plugin", (fiber) => {
     if (!fiber.uid || fiber.entry?.options?.name !== LIVE) return;
@@ -128,7 +147,7 @@ for (const slow of [STOCK_ENGINE, LIVE]) {
 
 for (const failure of ["module", "import", "construct", "after-super", "session/event", "internal/config", "projection"]) {
   test(`preserves the original stock and hooks after ${failure} failure`, async (t) => {
-    if (failure === "projection" && typeof BasicCompactionEngine.prototype[INIT] !== "function") return t.skip("alpha stock initialization");
+    if (failure === "projection") withProjectionInit(t);
     const previousEnvironment = process.env.SPINE_ENGINE_FAIL;
     t.after(() => {
       if (previousEnvironment === undefined) delete process.env.SPINE_ENGINE_FAIL;
@@ -224,7 +243,7 @@ test("a stock entry disabled during its import does not cause a late takeover", 
 });
 
 test("stock is the only automatic compactor while the new projection is pending", async (t) => {
-  if (typeof BasicCompactionEngine.prototype[INIT] !== "function") return t.skip("alpha stock initialization");
+  withProjectionInit(t);
   const incoming = Promise.withResolvers();
   const ready = Promise.withResolvers();
   let calls = 0;
@@ -249,7 +268,7 @@ test("stock is the only automatic compactor while the new projection is pending"
 
 for (const isolate of [true, "separate-stock"]) {
   test(`root activation does not wait for stock in another compaction realm: ${isolate}`, async (t) => {
-    if (typeof BasicCompactionEngine.prototype[INIT] !== "function") return t.skip("alpha stock initialization");
+    withProjectionInit(t);
     const pending = Promise.withResolvers();
     const reached = Promise.withResolvers();
     let calls = 0;
@@ -275,7 +294,7 @@ for (const isolate of [true, "separate-stock"]) {
 
 for (const cancel of [false, true]) {
   test(`rollback does not restore stock disabled during async activation: cancel=${cancel}`, async (t) => {
-    if (typeof BasicCompactionEngine.prototype[INIT] !== "function") return t.skip("alpha stock initialization");
+    withProjectionInit(t);
     const incoming = Promise.withResolvers();
     const ready = Promise.withResolvers();
     let calls = 0;

@@ -9,6 +9,7 @@
  */
 
 import { validArchiveId } from "./penro-ids.js";
+import { hasPruneMarker } from "./prune-marker.js";
 
 const MARK = "Spine extract.";
 const KEEP_BUDGET = 8000;
@@ -827,7 +828,7 @@ export function resolveProviderBaseURL(options = {}) {
   return catalogProviderURL(provider, options.catalog ?? [], model);
 }
 
-export function resolveEngine({ provider = "", baseURL = "", engineMode, env = process.env } = {}) {
+export function resolveEngine({ provider = "", baseURL = "", engineMode, cacheObserved = false, env = process.env } = {}) {
   if (engineMode === "cloud" || engineMode === "local") return { engine: engineMode, source: "config" };
   const override = engineMode === "auto" ? "" : String(env.SPINE_ENGINE || env.SPINE_ENGINE_MODE || "").trim().toLowerCase();
   if (override === "local" || override === "cloud") return { engine: override, source: "env" };
@@ -842,11 +843,16 @@ export function resolveEngine({ provider = "", baseURL = "", engineMode, env = p
       return { engine: "local", source: "invalid-address" };
     }
   }
-  const host = hostOf(baseURL);
+  // A bridge URI can point to a local transport even when inference is
+  // remote. Only HTTP endpoints and legacy bare hosts identify the server.
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(String(baseURL).trim())?.[1];
+  const host = scheme && !/^https?$/i.test(scheme) ? "" : hostOf(baseURL);
   if (!host) {
     if (provider === "deepseek-account") return baseURL
       ? { engine: "local", source: "invalid-address" }
       : { engine: "cloud", source: "provider" };
+    if (/^(?:antigravity|workbuddy)/i.test(provider)) return { engine: "cloud", source: "provider" };
+    if (cacheObserved) return { engine: "cloud", source: "observed-cache" };
     return { engine: "local", source: "unknown" };
   }
   if (isLocalHost(host)) return { engine: "local", source: "address" };
@@ -1248,7 +1254,7 @@ export function withoutFullBackupClaim(text, shadowFile) {
 }
 
 export function backupClaimOk(messages) {
-  return !(messages || []).some((message) => messageText(message).includes("[... tool result middle pruned ...]"));
+  return !(messages || []).some((message) => hasPruneMarker(messageText(message)));
 }
 
 function toolBlock(span) {

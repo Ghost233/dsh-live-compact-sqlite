@@ -6,7 +6,7 @@ import test from "node:test";
 import { BasicCompactionEngine } from "@deepseek-ai/dsh-compaction-basic";
 import { toolPairingBalancedAfter, toolPairingBalancedBefore } from "@deepseek-ai/dsh-compaction";
 import { Session } from "@deepseek-ai/dsh-session";
-import { contentHash, pointerFor } from "../raw.js";
+import { contentHash, pointerFor, PRUNE_MARKER, readRawToolResult } from "../raw.js";
 import { skipLiveOfficialCompaction } from "../cooldown.js";
 import { messageText } from "../plan.js";
 import { resetShadowAccessState, sessionDir } from "../shadow.js";
@@ -616,5 +616,31 @@ test("a throwing pruner is contained and host maintenance can subsequently succe
   ctx.toolResultPruner.pruneSession(f.session);
   assert.equal(h.pruneCalls, 1);
   await engine.finishTurn(f.agent());
+  assert.equal(f.summaries().length, 1);
+});
+
+test("a result quoting the prune marker still gets a raw backup", async (t) => {
+  const h = runtime(t);
+  const text = `const doc = "\\n\\n${PRUNE_MARKER}\\n\\n";`;
+  const f = h.use(fixture({ long: { name: "read", tokens: 33000, text } }));
+  const { engine } = h.engine();
+  h.capture(engine, f);
+  const raw = engine.rawSeen.get(engine.rawKey(f.session, "long"));
+  assert.equal(raw?.ok, true);
+  assert.equal(readRawToolResult({ dir: sessionDir(h.root, f.session.id), toolCallId: "long", includeText: true }).text, text);
+});
+
+test("a host-pruned result is cut with a 无完整备份 card instead of failing every pass", async (t) => {
+  const h = runtime(t);
+  const text = `head\n\n${PRUNE_MARKER}\n\ntail`;
+  const f = h.use(fixture({ long: { name: "read", tokens: 33000, text } }));
+  const { engine } = h.engine();
+  h.capture(engine, f);
+  const raw = engine.rawSeen.get(engine.rawKey(f.session, "long"));
+  assert.equal(raw?.unrecoverable, true);
+  await engine.commitSelectedSpan(f.agent(), {
+    start: f.longRound[0], end: f.longRound[1], tokens: 33000,
+    card: { ok: true, text: "fixture retained context" },
+  }, new AbortController().signal);
   assert.equal(f.summaries().length, 1);
 });

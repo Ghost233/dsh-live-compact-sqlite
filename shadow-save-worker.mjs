@@ -1,3 +1,4 @@
+import { bindShadowCapacity } from "./settings.js";
 import { parentPort, workerData } from "node:worker_threads";
 import { attachShadowAccessFuse, attachShadowRawPinBus, registerSelfWorkerOwner, saveShadowTransaction, unregisterSelfWorkerOwner } from "./shadow.js";
 
@@ -29,6 +30,7 @@ function normalizeShadowBody(payload) {
 let reclaimGate = null;
 
 async function handle(id, payload) {
+  const release = bindShadowCapacity(payload?.sqliteOptions);
   if (!managed) registerSelfWorkerOwner();
   try {
     const result = saveShadowTransaction(normalizeShadowBody(payload));
@@ -52,7 +54,7 @@ async function handle(id, payload) {
       code: error?.code,
       step: typeof step === "string" && step.length <= 64 ? step : undefined,
     } });
-  }
+  } finally { release(); }
 }
 
 let queue = Promise.resolve();

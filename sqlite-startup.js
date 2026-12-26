@@ -1,3 +1,4 @@
+import { sqliteOptions } from "./settings.js";
 // One-shot request shared by the local CLI and the Host. Never start on import.
 import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -50,7 +51,7 @@ export function startArchiveUpgrade(root, logger) {
   jobs.set(request.root, state);
   state.done = new Promise((resolve) => {
     const worker = new Worker(new URL("./sqlite-upgrade-worker.js", import.meta.url), {
-      workerData: request, execArgv: [],
+      workerData: { ...request, sqliteOptions: sqliteOptions() }, execArgv: [],
     });
     let result;
     worker.on("message", data => { result = data; });

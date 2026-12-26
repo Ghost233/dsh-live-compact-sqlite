@@ -8,8 +8,8 @@ import {
   normalizeReadPath,
   ptcDispatches,
 } from "../penro-read-targets.js";
-import { POLICY_PRIORS } from "../penro-policy.js";
-import { loadArchive } from "../penro-vault.js";
+import { PolicyController, POLICY_PRIORS } from "../penro-policy.js";
+import { archive, loadArchive } from "../penro-vault.js";
 import { shadowDirectory } from "../shadow.js";
 import { setup, outerCall } from "./helpers/hybrid.mjs";
 
@@ -226,6 +226,26 @@ test("v1.3 pure PTC reads preserve the exact 12000-token floor and archive only 
   }
 });
 
+test("extended reads require matching, successful, read-only dispatches", async t => {
+  const x = await setup(t, { extendedReads: true });
+  x.begin();
+  x.notice({ contextWindow: 200000, cost: [2, 0.5, 8] });
+  x.controller().latest = 90000;
+  const medium = exactTokens(x.controller(), 4000);
+  for (const [id, name, options, protect] of [
+    ["ops", "ops_inspect_local_file", {}, true], ["lookup", "mcp__openviking__find", {}, true],
+    ["search", "grep", {}, true], ["failed", "glob", { failed: true }, false],
+    ["pending", "ops_read_pdf", { settled: false }, false], ["mixed", "grep", {}, false],
+    ["unknown", "ops_read_unverified", {}, false],
+  ]) {
+    const outer = outerCall(x, { id, name: "run_code" });
+    dispatch(x, id, name, 1, undefined, options);
+    if (id === "mixed") dispatch(x, id, "write", 2);
+    assert.equal(Boolean((await ingress(x, id, medium)).content), !protect, id);
+    outer.finish();
+  }
+});
+
 test("v1.3 mixed, empty and unrelated PTC evidence keep normal ingress pricing", async (t) => {
   const x = await setup(t);
   x.begin();
@@ -276,6 +296,92 @@ test("v1.3 frozen controllers retain the full native and PTC result without crea
   assert.equal(c.pending.size, pending);
   assert.throws(() => loadArchive(x.session, "ingress:frozen-native"));
   assert.throws(() => loadArchive(x.session, "ingress:frozen-ptc"));
+});
+
+test("latest: pagination has the same economic decision as a single read", async t => {
+  const x = await setup(t, { penroPreset: "latest" });
+  x.begin();
+  x.notice();
+  const c = x.controller();
+  const target = "fold:ab43e782-d37c-4df6-a37a-e86db54479e9";
+  archive(x.engine, x.agent, target, "one\ntwo\nthree\nfour", { catalog: "index" });
+  const nodes = [{ id: "a", kind: "work", tokens: 5500, complete: true },
+    { id: "u", kind: "user", tokens: 100, complete: true }];
+  async function firstNotice(limit, preset = "latest", pressure = 30000) {
+    c.policy = new PolicyController({ usableWindow: 200000, rates: [1, 1, 1], lambda: 2, preset });
+    c.observe({ type: "turn/start" }, x.session);
+    if (limit) {
+      const lines = [];
+      for (let offset = 1; offset <= 4; offset += limit) {
+        const page = await x.context({ action: "read", target, offset, limit });
+        assert.equal("source" in page, false);
+        lines.push(...page.lines.map(row => row.text));
+      }
+      assert.deepEqual(lines, ["one", "two", "three", "four"]);
+    }
+    for (let step = 1; step <= 80; step++) {
+      if (c.policy.decide(nodes, pressure).shouldNotify) return step;
+    }
+    return Infinity;
+  }
+  const none = await firstNotice(0), once = await firstNotice(4);
+  assert.ok(none < once && Number.isFinite(once));
+  assert.equal(await firstNotice(1), once);
+  assert.equal(await firstNotice(1, "latest", 198000), 1, "urgent pressure still wins");
+  await firstNotice(1, "paper-v1");
+  assert.equal(c.policy.est.archiveMisses, 4, "paper baseline still counts reads independently");
+  await firstNotice(1, "experimental");
+  assert.equal(c.policy.est.archiveMisses, 1, "experimental still caps misses per turn");
+});
+
+test("latest: paging, directory navigation and empty searches do not inflate fold feedback", async t => {
+  const x = await setup(t, { penroPreset: "latest" });
+  x.begin();
+  x.notice();
+  const c = x.controller();
+  const a = "fold:0f293a4c-5a71-4e97-8326-8d21b85dd3ab", b = "fold:0f293a4c-5a71-4e97-8326-8d21b85dd3ac";
+  for (const key of [a, b]) archive(x.engine, x.agent, key, "one\ntwo\nthree\nfour", { catalog: "entry" });
+  const read = (target, extra) => x.context({ action: "read", target, ...extra });
+  const initialTau = c.policy.getReuseTau();
+  await read(a + ":catalog#L1");
+  assert.deepEqual((await read(a, { query: "absent" })).lines, []);
+  await assert.rejects(read(a, { offset: 99 }));
+  assert.equal(c.policy.getReuseTau(), initialTau);
+  assert.equal(c.policy.est.getDoneMissRate(), 0);
+  const first = await read(a, { limit: 1 });
+  const tau = c.policy.getReuseTau();
+  assert.ok(tau > initialTau);
+  await read(a, { offset: first.nextOffset, limit: 1 });
+  await read(a + "#L3-L4");
+  await read(a, { query: "four" });
+  assert.equal(c.policy.getReuseTau(), tau);
+  assert.equal(c.policy.est.getDoneMissRate(), 1);
+  assert.equal(c.state.recallCount, 6, "keep the actual number of successful reads");
+  await read(b);
+  assert.equal(c.state.archiveMissCount, 2);
+  c.observe({ type: "turn/start" }, x.session);
+  await read(a);
+  assert.equal(c.state.archiveMissCount, 3, "a new user turn can reuse the same source again");
+});
+
+test("latest: a bare ingress alias never becomes a fold miss after settlement", async t => {
+  const x = await setup(t, { penroPreset: "latest" });
+  x.begin();
+  x.notice();
+  const c = x.controller(), id = "call_source|fc_a";
+  const result = await ingress(x, id, "evidence\n".repeat(30000));
+  const event = x.round(id, result.content[0].text);
+  const read = (target, extra) => x.context({ action: "read", target, limit: 1, ...extra });
+  const prior = c.policy.getOffloadPrior();
+  await read(id, { query: "nonexistent" });
+  assert.ok(c.pending.has("ingress:" + id));
+  await read("ingress:" + id);
+  const updated = c.policy.getOffloadPrior();
+  assert.ok(updated > prior);
+  await read(id + "#S" + event.seq + "#L2");
+  await read(id + "#L3");
+  assert.equal(c.policy.getOffloadPrior(), updated);
+  assert.equal(c.policy.est.getDoneMissRate(), 0);
 });
 
 test("v1.3 experimental offload references evict oldest above 256 without changing recorded trials", async (t) => {

@@ -9,6 +9,11 @@ export function bindShadowCapacity(config) {
   return () => { if (capacityConfig === binding) capacityConfig = undefined; };
 }
 
+export function sqliteOptions() {
+  const config = capacityConfig?.config;
+  return { sqliteZstd: plain(config?.sqliteZstd) === true, sqliteReclaim: plain(config?.sqliteReclaim) === true };
+}
+
 export function shadowCapacity(env = process.env) {
   const defaultBytes = 256 * MiB;
   const configured = plain(capacityConfig?.config?.shadowMaxMiB);
@@ -30,7 +35,7 @@ export const DEFAULTS = Object.freeze({
   keepRoundTokens: 32000, // 云端收尾停止线
   pointerTokens: 0, // 0 = 跟随 chunkMax
   chunkMin: 1000, // 不够这一刀就不切
-  turnEndMinGain: 0, // 轮末批次的最低预计净减量；0 沿用原策略
+  turnEndMinGain: 0, // 轮末净减下限，未显式设置时另用缓存倍率保护
   chunkMax: 32000, // 一刀上限，等于卡片轨道
   bigGate: 650000, // 绝对停切线
   cooldownMs: 0, // 0 = 只用 seq 一次性跳过
@@ -75,8 +80,9 @@ const ENGINE_ENV = Object.freeze({
 });
 export const HYBRID_DEFAULTS = Object.freeze({
   penroPreset: "latest", activeWorkHysteresis: 2,
-  firstStepPrefix: false,
+  firstStepPrefix: false, showStatusPill: true,
   precisePreview: false, preciseQuery: false,
+  mixedPreview: false, extendedReads: false, multiDiagnostics: false, queryDetails: false,
   localCut: true, ingressOffload: true, ingressMinTokens: 0, stageFold: true, foldConservatism: "auto",
 });
 
@@ -93,10 +99,12 @@ function bool(cfgVal, envVal, fallback) {
 export function routeSettings(config = {}, env = process.env) {
   const mode = plain(config?.engineMode);
   const guard = plain(config?.appendOnlyReasoningGuard) ?? env.SPINE_APPEND_ONLY_GUARD?.trim().toLowerCase();
+  const routes = plain(config?.statelessResponsesRoutes);
   return {
     // Preserve absence so resolveEngine can still identify environment overrides.
     engineMode: ["auto", "local", "cloud"].includes(mode) ? mode : undefined,
     appendOnlyReasoningGuard: ["on", "off"].includes(guard) ? guard : "auto",
+    statelessResponsesRoutes: Array.isArray(routes) ? routes : [],
   };
 }
 
@@ -108,9 +116,14 @@ export function hybridSettings(config = {}, env = process.env) {
   return {
     penroPreset: ["paper-v1", "experimental"].includes(preset) ? preset : HYBRID_DEFAULTS.penroPreset,
     activeWorkHysteresis: hysteresis > 0 ? hysteresis : HYBRID_DEFAULTS.activeWorkHysteresis,
+    showStatusPill: bool(config.showStatusPill, undefined, HYBRID_DEFAULTS.showStatusPill),
     firstStepPrefix: bool(config.firstStepPrefix, env?.SPINE_FIRST_STEP_PREFIX, HYBRID_DEFAULTS.firstStepPrefix),
     precisePreview: bool(config.precisePreview, env?.SPINE_PRECISE_PREVIEW, HYBRID_DEFAULTS.precisePreview),
     preciseQuery: bool(config.preciseQuery, env?.SPINE_PRECISE_QUERY, HYBRID_DEFAULTS.preciseQuery),
+    mixedPreview: bool(config.mixedPreview, undefined, false),
+    extendedReads: bool(config.extendedReads, undefined, false),
+    multiDiagnostics: bool(config.multiDiagnostics, undefined, false),
+    queryDetails: bool(config.queryDetails, undefined, false),
     localCut: bool(config.localCut, env?.SPINE_LOCAL_CUT, true),
     ingressOffload: bool(config.ingressOffload, env?.SPINE_INGRESS_OFFLOAD, true),
     ingressMinTokens: Number.isSafeInteger(floor) && floor >= 0 ? floor : HYBRID_DEFAULTS.ingressMinTokens,
@@ -119,7 +132,10 @@ export function hybridSettings(config = {}, env = process.env) {
   };
 }
 
-const PLUGIN_KEYS = new Set([...Object.keys(HYBRID_DEFAULTS), "shadowMaxMiB", "takeoverPresets", "forceCurrentModel", "engineMode", "appendOnlyReasoningGuard", ...Object.keys(DEFAULTS)]);
+const PLUGIN_KEYS = new Set([
+  ...Object.keys(HYBRID_DEFAULTS), "sqliteZstd", "sqliteReclaim", "shadowMaxMiB", "takeoverPresets", "forceCurrentModel", "engineMode",
+  "appendOnlyReasoningGuard", "statelessResponsesRoutes", ...Object.keys(DEFAULTS),
+]);
 
 const RETRY_KEYS = ["compactionRetries", "maxOverflowRetries"];
 
@@ -181,13 +197,24 @@ export function forceCurrentModel(config) {
   return plain(config?.forceCurrentModel) === true;
 }
 
+// Explicit zero opts out of both turn-end guards. Preserve absence through volatile config.
+export function turnEndGainSetting(config = {}, env = process.env) {
+  for (const raw of [config?.turnEndMinGain, env?.[ENV.turnEndMinGain]]) {
+    const value = finite(raw);
+    if (Number.isSafeInteger(value) && value >= 0) return value;
+  }
+}
+
 export function readSettings(config = {}, env = process.env) {
   const next = {};
   for (const [key, fallback] of Object.entries(DEFAULTS)) {
     const envName = ENV[key];
+    if (key === "turnEndMinGain") {
+      next[key] = turnEndGainSetting(config, env) ?? fallback;
+      continue;
+    }
     const numeric = (value) => {
       const number = finite(value);
-      if (key === "turnEndMinGain" && (!Number.isSafeInteger(number) || number < 0)) return undefined;
       return key === "keepRounds" && (!Number.isInteger(number) || number < 1) ? undefined : number;
     };
     next[key] =
@@ -222,15 +249,23 @@ export function configSchema(z, stockSchema) {
       .description("引擎模式：auto 自动选择，cloud 使用云端策略，local 使用本地策略。").volatile(),
     appendOnlyReasoningGuard: z.union([z.const("auto"), z.const("on"), z.const("off")])
       .description("追加式推理保护：auto 自动判断，on 启用，off 关闭。").volatile(),
+    statelessResponsesRoutes: z.array(z.object({ provider: z.string().required(), model: z.string().required() }))
+      .description("仅 auto：声明可完全无状态重放的 Responses 路由（精确 provider 和 model）。仅纯文本与工具调用历史可用，默认不声明。")
+      .volatile(),
     takeoverPresets: z.union([z.boolean(), z.array(z.string())]).default(true)
       .description("接管官方预设中的压缩引擎；可填 false 或 preset ID 数组限制接管范围。修改后只影响新加载的预设，已有会话需重建。")
       .volatile(),
     forceCurrentModel: z.boolean().default(false)
       .description("强制官方大压缩跟随当前会话所选模型，覆盖专用摘要模型。开启后历史内容可能发送至新供应商。")
       .volatile(),
+    showStatusPill: z.boolean().description("显示输入栏压缩状态。关闭后停止轮询，不影响压缩和命令。").volatile(),
     firstStepPrefix: z.boolean().description("首轮前缀优化（默认关闭）。新会话和独立子代理优先写入工作区指令和技能目录，会改变首轮消息的保存顺序。").volatile(),
     precisePreview: z.boolean().description("精准入站预览（默认关闭）。开启后过滤源码、文件路径、零计数与异常捕获噪音，去 ANSI 并优先展示真实诊断；关闭即还原上游原版预览规则。").volatile(),
     preciseQuery: z.boolean().description("长行关键词按列回读（默认关闭）。开启后按关键词回读超长行时首屏直接定位命中列并返回 column 偏移，不影响无查询或显式列回读；关闭即还原上游原版从第 0 列分页。").volatile(),
+    mixedPreview: z.boolean().description("混合 JSON 与补丁预览。列出日志中 JSON 的键、错误字段及补丁文件与区块位置。").volatile(),
+    extendedReads: z.boolean().description("扩展只读保护。保护成功完成的 PTC 搜索、OpenViking 查询和指定 OPS 读取。").volatile(),
+    multiDiagnostics: z.boolean().description("多条诊断。统计强诊断行，最多展示三条不同的诊断。").volatile(),
+    queryDetails: z.boolean().description("回读命中详情。按列定位并统计本页命中，提示下一处位置。仅传入 ignoreCase 时忽略大小写。").volatile(),
     localCut: z.boolean().description("启用本地确定性小切。默认 true（三层融合）适合前端调试、高频命令和测试循环，默认从 20K token 起在本地修剪旧工具轮，无需模型摘要。跨多轮重构、排障或调研需要保留更多原文时，设为 false（原生 Penro Loop），停用轮中和轮末小切，保留动态归档和阶段折叠。").volatile(),
     ingressOffload: z.boolean().description("在工具结果进入上下文前归档大型文本。").volatile(),
     ingressMinTokens: count(0).description("工具结果动态归档的附加下限；0（默认）表示完全由 Penro 信息流缓存经济学动态计算。").volatile(),
@@ -241,6 +276,8 @@ export function configSchema(z, stockSchema) {
       .description("活跃工作首次折叠的触发倍率。默认 2，paper-v1 固定为 2。").volatile(),
     foldConservatism: z.union([z.const("auto"), z.const("light"), z.const("standard"), z.number().min(Number.MIN_VALUE)])
       .description("折叠策略 auto、light、standard 或正数倍率。").volatile(),
+    sqliteZstd: z.boolean().description("压缩新写入的原文及归档，默认关闭。").volatile(),
+    sqliteReclaim: z.boolean().description("删除后限量回收 SQLite 空闲页，旧库需离线转换。").volatile(),
     shadowMaxMiB: count(1).max(Math.floor(Number.MAX_SAFE_INTEGER / MiB))
       .description("共享归档容量阈值（MiB），留空继承环境变量或默认 256 MiB。").volatile(),
     minTokens: count(1)
@@ -259,7 +296,7 @@ export function configSchema(z, stockSchema) {
       .description("一刀的最小量，不够就不切，避免每轮一张碎卡片。")
       .volatile(),
     turnEndMinGain: count(0)
-      .description("本地和云端轮末有余量时，推迟预计净减低于此值且重写量更大的批次。0 关闭。")
+      .description("留空时，缓存路由有余量时推迟重写量超过净减量 8 倍的批次。显式 0 关闭，正整数指定净减下限。")
       .volatile(),
     chunkMax: count(1)
       .description("一刀的最大量，和卡片轨道同为 32000。")

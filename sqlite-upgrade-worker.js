@@ -1,3 +1,4 @@
+import { bindShadowCapacity } from "./settings.js";
 import { workerData, parentPort } from "node:worker_threads";
 import { DatabaseSync, backup } from "node:sqlite";
 import { mkdirSync, renameSync } from "node:fs";
@@ -6,6 +7,7 @@ import { readRequest, requestName } from "./sqlite-startup.js";
 import { migrateLegacyArchivesToSqlite } from "./sqlite-migrate.js";
 import { archivesComplete, closeAllSqliteStores, openSqliteStore } from "./sqlite-store.js";
 
+bindShadowCapacity(workerData.sqliteOptions);
 const root = workerData.root;
 async function upgrade() {
   // This independent SQLite lock is automatically released even on a crash.

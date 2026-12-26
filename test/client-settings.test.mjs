@@ -272,11 +272,11 @@ test("shared capacity is optional, editable, and resettable in either settings s
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 29);
+  assert.equal(ui.fields().length, 36);
   const floor = ui.fields().find(field => field.id === "live-compact-turnEndMinGain");
   assert.equal(floor.numeric, true);
   assert.equal(floor.text, "");
-  for (const name of ["firstStepPrefix", "precisePreview", "preciseQuery", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "maxOverflowRetries"]) {
+  for (const name of ["showStatusPill", "firstStepPrefix", "precisePreview", "preciseQuery", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "maxOverflowRetries"]) {
     assert.ok(ui.fields().some(field => field.id === "live-compact-" + name), name);
   }
   assert.equal(ui.fields().find(field => field.id === "live-compact-firstStepPrefix").label, "首轮前缀优化");
@@ -436,7 +436,7 @@ test("localCut scenario guidance follows its field in both locales", () => {
   ui.dispose();
 });
 
-for (const name of ["localCut", "firstStepPrefix", "precisePreview", "preciseQuery", "ingressOffload", "stageFold", "forceCurrentModel"]) {
+for (const name of ["localCut", "firstStepPrefix", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails", "sqliteZstd", "sqliteReclaim", "ingressOffload", "stageFold", "forceCurrentModel"]) {
   test(`${name} validates boolean edits, saves both values, and resets to an unset`, async () => {
     const ui = harness({ defaults: { forceCurrentModel: undefined } });
     const field = () => ui.fields().find(entry => entry.id === `live-compact-${name}`);
@@ -604,8 +604,8 @@ function textContent(node) {
 test("the leading status banner and every field are localized", () => {
   const ui = harness();
   for (const [locale, loaded, mode, ready, slim] of [
-    ["zh", /🟢 Live Compact v1\.3\.0 已加载/, /当前模式预览: 三层融合/, /GPT-6\.2\+ append-only 已就绪/, /自动 pre-slim 已开启/],
-    ["en", /🟢 Live Compact v1\.3\.0 loaded/, /Current mode preview: 3-layer fusion/, /GPT-6\.2\+ append-only ready/, /auto pre-slim enabled/],
+    ["zh", /🟢 Live Compact v1\.3\.1 已加载/, /当前模式预览: 三层融合/, /GPT-6\.2\+ append-only 已就绪/, /自动 pre-slim 已开启/],
+    ["en", /🟢 Live Compact v1\.3\.1 loaded/, /Current mode preview: 3-layer fusion/, /GPT-6\.2\+ append-only ready/, /auto pre-slim enabled/],
   ]) {
     const page = ui.render("page", locale);
     assert.equal(page.children[0].props.id, "live-compact-status");
@@ -652,7 +652,7 @@ test("native select edits update all mode previews before saving and discard res
 });
 
 test("each boolean has three native choices and can force its inherited value explicitly", async () => {
-  for (const [name, inherited] of Object.entries({ localCut: true, firstStepPrefix: false, precisePreview: false, preciseQuery: false, ingressOffload: true, stageFold: true, forceCurrentModel: false })) {
+  for (const [name, inherited] of Object.entries({ showStatusPill: true, localCut: true, firstStepPrefix: false, precisePreview: false, preciseQuery: false, ingressOffload: true, stageFold: true, forceCurrentModel: false })) {
     const ui = harness({ base: { [name]: inherited } });
     assert.deepEqual(Array.from(selectOf(ui, name).children, option => option.props.value), ["", "true", "false"], name);
     assert.equal(selectOf(ui, name).props.value, "", name);
@@ -884,8 +884,8 @@ test("bundle and component pages have one edit session and display the saved pre
   assert.equal(row.options.key, "dsh-live-compact#compaction-spine");
   assert.equal(row.component, ui.entries.get(ui.entry.name).component);
   assert.equal(row.options.inject().hooks.liveCompact, ui.face.hooks.liveCompact);
-  assert.equal(ui.fields().length, 29);
-  assert.equal(new Set(ui.fields().map(f => f.id)).size, 29);
+  assert.equal(ui.fields().length, 36);
+  assert.equal(new Set(ui.fields().map(f => f.id)).size, 36);
   assert.deepEqual(ui.writes, []);
   assert.equal(changeText(ui), "");
   const select = () => ui.nodes("select").find(n => n.props.id === "live-compact-firstStepPrefix");
@@ -912,7 +912,7 @@ test("bundle and component pages have one edit session and display the saved pre
 test("a legacy component entry survives a missing bundle slot, and both depend on the form", () => {
   const old = harness({ bundleSlot: false });
   assert.deepEqual([...old.entries.keys()], ["plugins.row.config"]);
-  assert.equal(old.fields().length, 29);
+  assert.equal(old.fields().length, 36);
   old.dispose();
   const absent = harness({ served: false });
   assert.equal(absent.entries.size, 0);
@@ -949,8 +949,8 @@ test("first-step control is visible without expansion and collapsed groups flag 
 test("settings preview distinguishes a pending draft, a failed save and the saved value", async () => {
   const ui = harness({ selectedSlot: "plugins.bundle.config", accept: false });
   const banner = () => textContent(ui.render().children[0]).replace(/\s+/g, " ");
-  assert.deepEqual(ui.fields().slice(0, 8).map(f => f.id.replace("live-compact-", "")),
-    ["engineMode", "takeoverPresets", "localCut", "minTokens", "keepRounds", "pointerTokens", "appendOnlyReasoningGuard", "firstStepPrefix"]);
+  assert.deepEqual(ui.fields().slice(0, 9).map(f => f.id.replace("live-compact-", "")),
+    ["engineMode", "takeoverPresets", "showStatusPill", "localCut", "minTokens", "keepRounds", "pointerTokens", "appendOnlyReasoningGuard", "firstStepPrefix"]);
   assert.doesNotMatch(banner(), /首轮前缀/);
   assert.match(banner(), /入站归档 · 开启/);
   assert.doesNotMatch(banner(), /有未保存的改动/);
@@ -1023,11 +1023,11 @@ test("giant divider and dedicated fork section cleanly separate upstream setting
     assert.equal(children[divIdx].props.role, "separator");
     const forkSection = findNode(children[forkWrapperIdx], c => c?.props?.id === "live-compact-fork-section");
     assert.ok(findNode(forkSection, c => c?.type?.name === "CapacityStatus"), `${locale}: CapacityStatus belongs in fork section`);
-    assert.deepEqual(collectFieldIds(forkSection), ["shadowMaxMiB", "precisePreview", "preciseQuery"]);
+    assert.deepEqual(collectFieldIds(forkSection), ["shadowMaxMiB", "sqliteZstd", "sqliteReclaim", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails"]);
     const allIds = ui.fields(locale).map(f => f.id.replace("live-compact-", ""));
-    assert.deepEqual(allIds.slice(-3), ["shadowMaxMiB", "precisePreview", "preciseQuery"]);
-    const upstreamIds = allIds.slice(0, -3);
-    for (const forkKey of ["shadowMaxMiB", "precisePreview", "preciseQuery"]) {
+    assert.deepEqual(allIds.slice(-9), ["shadowMaxMiB", "sqliteZstd", "sqliteReclaim", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails"]);
+    const upstreamIds = allIds.slice(0, -9);
+    for (const forkKey of ["shadowMaxMiB", "sqliteZstd", "sqliteReclaim", "precisePreview", "preciseQuery", "mixedPreview", "extendedReads", "multiDiagnostics", "queryDetails"]) {
       assert.equal(upstreamIds.includes(forkKey), false, `${locale}: ${forkKey} must not appear in upstream section`);
     }
   }

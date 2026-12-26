@@ -1,3 +1,4 @@
+import { encodeBody, decodeBody } from "./sqlite-codec.js";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { setImmediate as nextTick } from "node:timers";
@@ -241,7 +242,7 @@ async function runMigration(root) {
           if (existing.sha256 !== hash) throw Object.assign(new Error("sqlite raw conflict"), { reason: "conflict", file: item.abs });
         } else {
           db.prepare("INSERT INTO raws(dir, name, tool_call_id, body, sha256, bytes, meta_json, mtime_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-            .run(dbDir, item.name, meta.toolCallId, body, hash, body.length, metaJson, statSync(item.abs).mtimeMs);
+            .run(dbDir, item.name, meta.toolCallId, encodeBody(body), hash, body.length, metaJson, statSync(item.abs).mtimeMs);
         }
       }
     });
@@ -252,8 +253,10 @@ async function runMigration(root) {
   const read = db.prepare("SELECT tool_call_id, body, sha256, bytes, meta_json FROM raws WHERE dir = ? AND name = ?");
   for (const [index, item] of initial.raws.entries()) {
     const row = read.get(canonicalSessionDir(item.dir), item.name);
-    if (!row || row.sha256 !== currentHashes.get(item.abs) || row.body?.length !== row.bytes ||
-        contentSha256(row.body) !== row.sha256 || sqliteRawName(row.tool_call_id) !== item.name ||
+    let body;
+    try { if (row) body = decodeBody(row); } catch { return { ok: false, reason: "verify-failed" }; }
+    if (!row || row.sha256 !== currentHashes.get(item.abs) || body?.length !== row.bytes ||
+        contentSha256(body) !== row.sha256 || sqliteRawName(row.tool_call_id) !== item.name ||
         contentSha256(row.meta_json) !== currentHashes.get(item.abs + ".meta.json") ||
         JSON.parse(row.meta_json).toolCallId !== row.tool_call_id) {
       return { ok: false, reason: "verify-failed" };

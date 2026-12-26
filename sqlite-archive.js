@@ -1,3 +1,4 @@
+import { encodeBody, decodeBody } from "./sqlite-codec.js";
 import { existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import {
@@ -72,12 +73,6 @@ function asBuffer(body) {
   return null;
 }
 
-function storedBuffer(body) {
-  if (Buffer.isBuffer(body)) return body;
-  if (body instanceof Uint8Array) return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
-  if (typeof body === "string") return Buffer.from(body, "utf8");
-  return Buffer.from(body);
-}
 
 function normalizeMtime(mtimeMs) {
   if (mtimeMs === undefined) return Date.now();
@@ -153,7 +148,8 @@ function rowStat(size, mtimeMs) {
 }
 
 function verifyRowBody(row, label) {
-  const buffer = storedBuffer(row.body);
+  let buffer;
+  try { buffer = decodeBody(row); } catch { throw integrityError("invalid compressed body: " + label); }
   const bytes = Number(row.bytes);
   if (!Number.isSafeInteger(bytes) || bytes < 0 || buffer.length !== bytes || contentSha256(buffer) !== row.sha256) {
     throw integrityError("stored bytes failed verification: " + label);
@@ -474,19 +470,20 @@ export function archivePut(filePath, body, options = {}) {
   }
   const hash = contentSha256(buffer);
   const bytes = buffer.length;
+  const stored = encodeBody(buffer);
   return withSqliteTx(db, () => {
     sqliteEnsureArchiveSchemaInTx(db);
     if (exclusive) {
       const result = db.prepare(`INSERT INTO archives(dir, name, body, sha256, bytes, mtime_ms)
         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(dir, name) DO NOTHING`)
-        .run(loc.dir, loc.name, buffer, hash, bytes, mtime);
+        .run(loc.dir, loc.name, stored, hash, bytes, mtime);
       if (!result.changes) throw Object.assign(new Error("EEXIST: archive already exists"), { code: "EEXIST", path: filePath });
     } else {
       db.prepare(`INSERT INTO archives(dir, name, body, sha256, bytes, mtime_ms)
         VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(dir, name) DO UPDATE SET body = excluded.body, sha256 = excluded.sha256,
           bytes = excluded.bytes, mtime_ms = excluded.mtime_ms`)
-        .run(loc.dir, loc.name, buffer, hash, bytes, mtime);
+        .run(loc.dir, loc.name, stored, hash, bytes, mtime);
     }
     assertWithinMaxUsage(db, limit);
     return true;
