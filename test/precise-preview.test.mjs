@@ -335,3 +335,15 @@ test("adaptive preview responds once per recalled archive and respects cache pri
   x.controller().cacheWriteMultiplier = 4;
   assert.ok((await get("adapt-exp")).length < again.length);
 });
+
+test("adaptive diagnostic receipt points at the original failure instead of a broad first page", async t => {
+  const x = await setup(t, {adaptivePreview:true});
+  x.begin();
+  const text = logWith([[490,"Error: short read"]]);
+  const result = await ingress(x, "hint", text);
+  const preview = result.content[0].text;
+  assert.match(preview, /"action":"read","target":"ingress:hint","offset":489,"limit":3/);
+  assert.ok(!preview.includes('"limit":120'));
+  const page = await x.context({action:"read",target:"ingress:hint",offset:489,limit:3});
+  assert.equal(page.lines[1].text, "Error: short read");
+});

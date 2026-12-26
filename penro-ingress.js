@@ -185,7 +185,7 @@ function rawColumn(line, visible) {
   return column;
 }
 
-function preciseExcerpt(lines, multiple, headLimit, tailLimit) {
+function preciseExcerpt(lines, multiple, headLimit, tailLimit, hint) {
   const head = sliceSafe(lines.slice(0, 30).map(stripAnsi).join("\n"), 0, headLimit);
   const tailJoined = lines.slice(-35).map(stripAnsi).join("\n");
   const tail = tailJoined.length > tailLimit ? sliceSafe(tailJoined, tailJoined.length - tailLimit, tailJoined.length) : tailJoined;
@@ -222,6 +222,7 @@ function preciseExcerpt(lines, multiple, headLimit, tailLimit) {
       ? { ...firstWeak, first: true }
       : null;
   const parts = [head];
+  if (hint && hit) hint.line = hit.line + 1;
   if (multiple && strongLines > 1) {
     parts.push(`[strong diagnostic lines: ${strongLines}]`);
     for (const [snippet, number] of examples) parts.push(`[diagnostic @ line ${number}] ${snippet}`);
@@ -341,7 +342,7 @@ function pressureCandidate(exec, result, text, dispatches) {
   return pending.size === 0;
 }
 
-export function previewBody(text, lines, isError, settings, scale = 1) {
+export function previewBody(text, lines, isError, settings, scale = 1, hint) {
   const structuredBody = !isError && structured(text, lines, settings);
   if (structuredBody) return structuredBody;
   const outline = settings.mixedPreview && mixedOutline(lines);
@@ -349,7 +350,7 @@ export function previewBody(text, lines, isError, settings, scale = 1) {
   const head = Math.round(1500 * scale);
   const headLimit = outline ? Math.max(0, head - 1 - outline.length) : head;
   const body = settings.adaptivePreview || settings.precisePreview || settings.multiDiagnostics
-    ? preciseExcerpt(lines, settings.multiDiagnostics, headLimit, Math.round(1750 * scale)) : stockExcerpt(lines, headLimit);
+    ? preciseExcerpt(lines, settings.multiDiagnostics, headLimit, Math.round(1750 * scale), hint) : stockExcerpt(lines, headLimit);
   return outline ? outline + "\n" + body : body;
 }
 
@@ -404,15 +405,22 @@ export function offload(engine, exec, result, controller, settings) {
   const prior = settings.adaptivePreview ? policy.getOffloadPrior() : 0;
   const scale = settings.adaptivePreview
     ? 0.5 + 0.5 * Math.sqrt(prior / POLICY_PRIORS.OFFLOAD_Q_MAX / Math.max(1, cw)) : 1;
-  let body = previewBody(text, lines, result.isError, settings, scale);
+  const hint = {};
+  let body = previewBody(text, lines, result.isError, settings, scale, hint);
   // Keep the terminal status last, even when the tail was clipped or summarized.
   if (marker) {
     const trimmed = body.trimEnd();
     if (trimmed.endsWith(marker)) body = trimmed.slice(0, -marker.length).replace(/\r$/, "");
   }
   const target = "ingress:" + callId;
+  const range = settings.adaptivePreview && hint.line ? {offset: Math.max(1, hint.line - 1), limit: 3} : {offset: 1, limit: 120};
+  const example = JSON.stringify({action: "read", target, ...range});
+  const lookup = JSON.stringify({action: "read", target, query: "..."});
+  const guidance = settings.adaptivePreview
+    ? `If evidence is missing, use live_compact_context ${hint.line ? example + " near the diagnostic or " : ""}${lookup} for a literal search. Only read searches this archive.`
+    : `call live_compact_context ${example} or ${lookup} for omitted lines.`;
   const frame = (saved) =>
-    `${body}\n[shadow:${target}]\n[Live Compact ingress preview: ${lines.length} lines / ~${total} tokens (${saved} saved). Verbatim output archived as ${target} — call live_compact_context {"action":"read","target":"${target}","offset":1,"limit":120} or {"action":"read","target":"${target}","query":"..."} for omitted lines.]${marker}`;
+    `${body}\n[shadow:${target}]\n[Live Compact ingress preview: ${lines.length} lines / ~${total} tokens (${saved} saved). Verbatim output archived as ${target} — ${guidance}]${marker}`;
   const preview = frame(total - controller.estimate(frame(total)));
   const cost = controller.estimate(preview);
   const bodyTokens = controller.estimate(body + marker);
