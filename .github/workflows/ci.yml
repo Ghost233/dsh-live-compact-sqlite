@@ -33,6 +33,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: npm install --no-audit --no-fund --package-lock=false
+      - run: npm ci --no-audit --no-fund
       - run: npm run test:sqlite
       - run: python3 test/ci.py 0.3.0-rc.4

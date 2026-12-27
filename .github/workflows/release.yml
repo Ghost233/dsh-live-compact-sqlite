@@ -26,6 +26,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.tag || github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -37,9 +38,11 @@ jobs:
 
       - name: 校验版本与标签
         id: meta
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           VERSION=$(node -p "require('./package.json').version")
-          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          TAG="$RELEASE_TAG"
           if [ -z "$TAG" ]; then TAG="v$VERSION"; fi
           if [ "$TAG" != "v$VERSION" ]; then
             echo "::error::标签 $TAG 与 package.json 版本 $VERSION 不一致"
@@ -50,7 +53,7 @@ jobs:
 
       - name: 安装源码依赖并运行 SQLite 专项测试
         run: |
-          npm install --no-audit --no-fund --package-lock=false
+          npm ci --no-audit --no-fund
           npm run test:sqlite
 
       - name: 运行当前新版本 DSH 0.3.0-rc.4 兼容与持久化检查
