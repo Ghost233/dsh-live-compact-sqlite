@@ -1,5 +1,29 @@
 # 版本变更
 
+## v1.3.3 (2026-12-27)
+
+- 修复根引擎抢先压缩预设会话的问题。自动事件按绑定服务分派，摘要发出前和检查点替换前再次核对会话归属。保留预设和 Include 补丁的预算覆盖（#195，@RechildIce）。
+- 自定义引擎的模式或指令检查失败时保留原引擎。摘要钩子只能改写末尾指令，返回无效内容或抛错时保留原历史和宿主摘要。第三方引擎接管时隐藏 Web 胶囊，页面可见时每 8 秒检查一次会话归属，恢复接管后自动显示（#190、PR #191，@EricHui0012）。
+- 按 Session 共享官方压缩次数，仅在实际替换后计数。追加保护下，入口归档与普通压力检查共用调整后的阈值，默认摘要输出上限随余量调整，显式配置仍优先（#193、#194，@aonooes）。
+- 新增带版本、客户端和打包检查的 npm 发布工作流，跳过 GitHub 预发布，支持可信发布、令牌认证和手动预演（#192，@chenzemin）。
+- 工具可通过 `toolOperation` 逐次声明操作、是否修改数据及结果种类。仅无副作用的正文读取享受读保护，支持 PTC 子调用（#175、#176）。
+- L3 每次判断只计量一次（#198）。反向 MCP 桥接路由从首次请求起抑制折叠提示，保留入口归档、小切和原生路由提示（#211，@chenzemin）。
+- 共享归档目录复用容量遍历，仅对清理候选复查存活状态（#200）。Windows 恢复长路径标记时保留完整权限核验（#201、#202）。
+- 回读工具原文遇到短暂的上层目录变动时，按原事件重新核验（#203、#205）。Windows 上原文已清理时拒绝本次回读，其他归档仍可用（#204、#206）。
+- V4 分叉逐级核对摘要和替换检查点后，可回读原会话的官方备份（#207、#209）。索引优先采用当前检查点附带的指针，避免误用摘要引用的旧编号（#208、#210）。
+
+感谢 @ggfgfgf-on 贡献操作声明、计量优化、归档轮换、Windows 兼容和回读修复。
+
+## v1.3.2 (2026-12-26)
+
+- **Windows 火绒 AMSI 崩溃兜底（#188）**：Windows PowerShell 5.1 触发第三方 AMSI（如火绒 `hramsi.dll` `AmsiScanBuffer` / `AccessViolationException` / `0xC0000005`）崩溃时，不再永久熔断 `shadowAccessFused()`，自动切换至不经过 AMSI 的原生 `icacls.exe` 引擎并执行严格 SDDL 回读校验（同时支持设置 `SPINE_WINDOWS_ACL_ENGINE=icacls` 直接跳过 PowerShell）；常规权限或篡改失败仍保持 fail-closed 熔断。
+- **官方压缩备份回查与防编造护栏（#187）**：官方 `compaction/summary` 落盘 `official-*.txt` 备份后，自动在摘要末尾附加 `[shadow:official:<id>]` 指针与「禁止自行编造缺失码表/映射、应先回读归档或询问父代理」提示；`live_compact_context` 新增 `official:<id>` 只读回查（严格校验归属本会话的 `compaction/summary` 事件）并接入 `fold:index`，使独立子代理在 `read_own_chat`/`recall` 受限时仍能精准恢复初始任务码表。
+- **L3 跨 `dsh-llm` 副本识别修复（#181，PR #182）**：当 Web Profile 独立安装 `dsh-llm` 副本时，从宿主 Agent Loop 的实际包入口解析 `isAgentLoopRequest`/`markAgentLoopRequest`（并兼容 Windows 8.3 短路径与工作区符号链接），解决 L3 静默跳过主请求问题；`/live-compact status` 新增 `l3SinceAttach` 诊断计数。
+- **缓存重写门禁与按操作语义纯读保护（#170，PR #173、PR #185）**：`priceOpening` 因残余尾部返回 `null` 时继续保留 `maxRewriteRatio` 上界保护，避免高重写低收益批次绕过门禁；入站归档按工具单次操作语义（`presentCall` / `presentationMeta.liveCompact.ingress` 与 `dsh-ops` 专用读取工具）识别直接和 PTC 纯读保护。
+- **设置页重构与 Web 输入栏面板升级（#171、#183，PR #172、PR #184、PR #186、PR #189）**：重构 28 项设置页并支持可视化选择接管预设和编辑无状态 Responses 路由（`statelessResponsesRoutes`）；已保存历史会话显示只读「待恢复 / 正在恢复统计」入口并按页异步恢复长历史统计；复用宿主菜单毛玻璃材质并移除冗余关闭按钮；将「禁用本会话动态压缩」移入高级设置，底部保留简洁的暂停按钮。
+
+感谢 @Carvyo、@OrientCOMPASS、@chenzemin、@ggfgfgf-on 的代码贡献，以及 @albertc3h8-droid、@LKyaha、@NateScarlet 的详尽复现与反馈。
+
 ## v1.3.1 (2026-12-26)
 
 - 识别无 HTTP 地址的订阅桥接和实际缓存读写信号。补充 Gemini 系列估价，有余量时默认推迟重写量超过净节省 8 倍的轮末批次（#162）。

@@ -10,8 +10,8 @@ import test from "node:test";
 import Spine from "../index.js";
 import { contentHash, rawName, readRawToolResult } from "../raw.js";
 import {
-  ensureShadowDir, resetShadowAccessState, sessionDir, shadowAccessFused, shadowAccessPlan,
-  tightenShadow, win32Tool, writeShadowFile,
+  ensureShadowDir, isWindowsAmsiCrash, resetShadowAccessState, sessionDir, shadowAccessFused, shadowAccessPlan,
+  tightenShadow, verifyWindowsSddlDacl, win32Tool, writeShadowFile,
 } from "../shadow.js";
 import { windowsAclCall } from "./helpers/windows-acl.mjs";
 
@@ -336,4 +336,130 @@ test("failure before secret bytes removes the created empty file", (t) => {
   } }, { write() { written = true; } }), (error) => error.code === "ESHADOWACCESS");
   assert.equal(written, false);
   assert.equal(existsSync(file), false);
+});
+
+test("#188 Huorong AMSI AccessViolation on PowerShell switches to AMSI-free icacls with SDDL verification without fusing", (t) => {
+  const f = fixture(t);
+  const icaclsExe = win32Tool("icacls.exe", ENV);
+  const psExe = win32Tool("WindowsPowerShell\\v1.0\\powershell.exe", ENV);
+  let psCalls = 0;
+  let icaclsGrantCalls = 0;
+  let icaclsSaveCalls = 0;
+  f.access.execFile = (file, args) => {
+    if (file === win32Tool("whoami.exe", ENV)) return `"DOMAIN\\user","${SID}"\r\n`;
+    if (file === psExe) {
+      psCalls += 1;
+      const err = new Error("Command failed: powershell.exe");
+      err.stderr = "System.AccessViolationException: at System.Management.Automation.AmsiUtils.AmsiNativeMethods.AmsiScanBuffer";
+      err.status = 1;
+      throw err;
+    }
+    if (file === icaclsExe) {
+      if (args.includes("/save")) {
+        icaclsSaveCalls += 1;
+        const outFile = args[args.indexOf("/save") + 1];
+        const sddl = `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})`;
+        writeFileSync(outFile, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`dir\r\n${sddl}\r\n`, "utf16le")]));
+        return "";
+      }
+      if (args.includes("/grant:r")) {
+        icaclsGrantCalls += 1;
+        assert.ok(args.includes("/inheritance:r"));
+        assert.ok(args.includes(`*${SID}:(OI)(CI)F`));
+        return "";
+      }
+    }
+    throw new Error(`unexpected call: ${file}`);
+  };
+
+  for (let i = 0; i < 4; i += 1) {
+    const sub = join(f.base, `sub-${i}`);
+    mkdirSync(sub);
+    ensureShadowDir(sub, f.access);
+  }
+  assert.equal(shadowAccessFused(), false);
+  assert.equal(psCalls, 1, "subsequent directories should stay on native icacls after AMSI crash");
+  assert.equal(icaclsGrantCalls, 4);
+  assert.equal(icaclsSaveCalls, 4);
+  assert.equal(isWindowsAmsiCrash({ status: -1073741819 }), true);
+  assert.equal(isWindowsAmsiCrash({ status: 3221225477 }), true);
+  assert.equal(isWindowsAmsiCrash(new Error("readback failed")), false);
+});
+
+for (const match of ["present", "absent", "ambiguous", "empty control"]) {
+  test(`#201 icacls: LA needs the exact current SID on the target (${match})`, t => {
+    const env = { ...ENV, SPINE_WINDOWS_ACL_ENGINE: "icacls" };
+    const f = fixture(t, env);
+    const sid = "S-1-5-21-100-200-300-500";
+    const sddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)";
+    assert.equal(verifyWindowsSddlDacl(sddl, sid, "dir").ok, false, "a RID alone cannot identify a local trustee");
+    f.access.execFile = (file, args) => {
+      if (file === win32Tool("whoami.exe", env)) return `"HOST\\admin","${sid}"\r\n`;
+      assert.equal(file, win32Tool("icacls.exe", env));
+      if (args.includes("/save")) writeFileSync(args[2], sddl);
+      if (args.includes("/findsid")) {
+        assert.equal(args[0], f.dir);
+        if (match === "ambiguous") return "same response";
+        if (match === "empty control" && args[2] === "*S-1-1-0") return "";
+        if (args[2] === "*" + sid) return match === "absent" ? "absent" : "found";
+        return args[2] === "*S-1-5-18" ? "found" : "absent";
+      }
+      return "";
+    };
+    if (match === "present") ensureShadowDir(f.dir, f.access);
+    else assert.throws(() => ensureShadowDir(f.dir, f.access), { code: "ESHADOWACCESS" });
+    assert.equal(shadowAccessFused(), match !== "present");
+  });
+}
+
+test("#188 SPINE_WINDOWS_ACL_ENGINE=icacls skips PowerShell, strips legacy ACE via /restore, and fails closed on bad SDDL", (t) => {
+  const env = { ...ENV, SPINE_WINDOWS_ACL_ENGINE: "icacls" };
+  const f = fixture(t, env);
+  const icaclsExe = win32Tool("icacls.exe", env);
+  const psExe = win32Tool("WindowsPowerShell\\v1.0\\powershell.exe", env);
+  let restored = false;
+  f.access.execFile = (file, args) => {
+    assert.notEqual(file, psExe, "PowerShell must not be spawned when SPINE_WINDOWS_ACL_ENGINE=icacls");
+    if (file === win32Tool("whoami.exe", env)) return `"DOMAIN\\user","${SID}"\r\n`;
+    if (file === icaclsExe) {
+      if (args.includes("/restore")) {
+        restored = true;
+        return "";
+      }
+      if (args.includes("/save")) {
+        const outFile = args[args.indexOf("/save") + 1];
+        const sddl = restored
+          ? `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})`
+          : `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})(A;OICI;FA;;;WD)`;
+        writeFileSync(outFile, `${sddl}\r\n`);
+        return "";
+      }
+      if (args.includes("/grant:r")) return "";
+    }
+    throw new Error(`unexpected call: ${file}`);
+  };
+  ensureShadowDir(f.dir, f.access);
+  assert.equal(restored, true);
+  assert.equal(shadowAccessFused(), false);
+
+  // Strict SDDL verifier rejects unprotected, inherited, deny, or extra-trustee DACLs.
+  assert.equal(verifyWindowsSddlDacl(`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})`, SID, "dir").ok, true);
+  assert.equal(verifyWindowsSddlDacl(`D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;${SID})`, SID, "file").ok, true);
+  assert.equal(verifyWindowsSddlDacl(`D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})`, SID, "dir").ok, false);
+  assert.equal(verifyWindowsSddlDacl(`D:P(A;OICIID;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})`, SID, "dir").ok, false);
+  assert.equal(verifyWindowsSddlDacl(`D:P(D;OICI;FA;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})`, SID, "dir").ok, false);
+
+  // If even after /restore the readback SDDL is unsafe, fail closed and fuse.
+  const badDir = join(f.base, "bad");
+  mkdirSync(badDir);
+  f.access.execFile = (file, args) => {
+    if (file === icaclsExe && args.includes("/save")) {
+      const outFile = args[args.indexOf("/save") + 1];
+      writeFileSync(outFile, `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;${SID})(A;OICI;FA;;;WD)\r\n`);
+      return "";
+    }
+    return "";
+  };
+  assert.throws(() => ensureShadowDir(badDir, f.access), (err) => err.code === "ESHADOWACCESS");
+  assert.equal(shadowAccessFused(), true);
 });

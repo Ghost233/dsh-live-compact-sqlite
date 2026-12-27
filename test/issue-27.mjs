@@ -896,6 +896,34 @@ test("shared roots keep full scans regardless of clock validity or elapsed lifet
   assert.equal(f.calls.readdir.length, 4);
 });
 
+test("shared rotation counts fresh bytes without probing idle owners or relisting clean directories", t => {
+  const f = fixture(t);
+  configure(t, f, false);
+  const other = join(f.dir, "other");
+  const raw = plant(f, "other/raw-0123456789abcdef.txt", 600);
+  plant(f, "mine/cut-1-aaaaaaaa.txt", 200);
+  writeFileSync(join(other, "owner"), String(process.pid));
+  const visits = [], probes = [];
+  const rotate = () => rotateShadow({ dir: f.dir, sessionKey: "mine", incomingBytes: 100, cap: 1000,
+    alive(pid) { probes.push(pid); return true; } });
+  withFsMock(t, "readdirSync", read => (path, ...args) => {
+    visits.push(path);
+    return read(path, ...args);
+  }, () => {
+    assert.equal(rotate().used, 800);
+    assert.deepEqual(visits.sort(), [f.dir, join(f.dir, "mine"), other].sort());
+    assert.deepEqual(probes, []);
+  });
+  // Another writer can grow an existing body without changing directory mtime.
+  writeFileSync(raw, "r".repeat(950));
+  const result = rotate();
+  assert.equal(result.ok, false);
+  assert.equal(result.used, 1150);
+  assert.ok(probes.includes(process.pid));
+  assert.equal(statSync(raw).size, 950);
+  assert.ok(existsSync(join(f.dir, "mine", "cut-1-aaaaaaaa.txt")));
+});
+
 test("rotation listing does not reread session raw bodies", (t) => {
   const f = fixture(t);
   configure(t, f, false);

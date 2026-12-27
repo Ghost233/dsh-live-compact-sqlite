@@ -1,0 +1,55 @@
+name: Publish to npm
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check the package without publishing
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    if: github.repository == 'Tranquillitatis-Lab/dsh-live-compact' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'release' && !github.event.release.prerelease))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.2'
+          registry-url: 'https://registry.npmjs.org'
+      - name: Verify the release tag
+        env:
+          TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          RELEASE_PRERELEASE: ${{ github.event_name == 'release' && github.event.release.prerelease }}
+          BRANCH_PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && github.ref_type == 'branch' }}
+        run: |
+          node <<'NODE'
+          const version = require('./package.json').version
+          if (process.env.RELEASE_PRERELEASE === 'true') throw Error('Prereleases cannot publish to npm latest')
+          if (!/^\d+\.\d+\.\d+$/.test(version)) throw Error('Expected a stable package version')
+          if (process.env.BRANCH_PREVIEW !== 'true' &&
+              (process.env.GITHUB_REF_TYPE !== 'tag' || process.env.TAG !== 'v' + version)) {
+            throw Error('Select the release tag v' + version)
+          }
+          NODE
+      - run: npm ci
+      - name: Check the committed client bundle
+        run: npm run build:client && git diff --exit-code client.js
+      - run: npm pack --dry-run
+      - name: Upgrade npm for trusted publishing
+        run: npm install -g npm@latest
+      - name: Publish with provenance
+        if: github.event_name == 'release' || !inputs.dry_run
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public

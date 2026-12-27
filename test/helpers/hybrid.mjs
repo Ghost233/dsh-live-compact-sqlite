@@ -16,7 +16,7 @@ import assert from "node:assert/strict";
 import Engine from "../../index.js";
 import { validateV4 } from "../../repair-v4.js";
 
-export async function setup(t, config = {}, restored, shadow, toolConfig) {
+export async function setup(t, config = {}, restored, shadow, toolConfig, pluginPackages) {
   const root = fs.mkdtempSync(join(tmpdir(), "hybrid-"));
   const ctx = new Context();
   t.after(async () => {
@@ -31,7 +31,7 @@ export async function setup(t, config = {}, restored, shadow, toolConfig) {
     new sessions.SessionStore(ctx);
     const { SessionProjectionRegistry } = await import("@deepseek-ai/dsh-session-projection");
     new SessionProjectionRegistry(ctx);
-    session = sessions.Session.create(id);
+    session = sessions.Session.create(id, undefined, undefined, undefined, ctx.sessions.messageProjections);
   } else {
     const { Session, SessionStore } = await import("@deepseek-ai/dsh-session-store");
     const { SessionDataService, ArraySessionData } = await import("@deepseek-ai/dsh-session-data");
@@ -41,7 +41,7 @@ export async function setup(t, config = {}, restored, shadow, toolConfig) {
     new SessionProjectionRegistry(ctx);
     session = Session.fromData(
       new ArraySessionData(restored ?? { header: sessions.buildSessionHeader(id), events: [], inheritedEventCount: 0 }, data),
-      { mode: restored ? "restore" : "create" },
+      { mode: restored ? "restore" : "create", projections: ctx.sessions.messageProjections },
     );
   }
   ctx.sessions.flush = async () => {};
@@ -81,6 +81,7 @@ export async function setup(t, config = {}, restored, shadow, toolConfig) {
     },
   };
   ctx.provide("llm", llm);
+  if (pluginPackages) ctx.provide("pluginPackages", pluginPackages);
   ctx.provide("toolResultPruner", { pruneSession() {} });
   await new Promise((resolve) => setImmediate(resolve));
   const scope = ctx.isolate("compaction");

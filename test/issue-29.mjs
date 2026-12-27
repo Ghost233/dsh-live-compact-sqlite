@@ -1,3 +1,4 @@
+import { classA, classB, classC } from "./helpers/local-addresses.mjs";
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import test, { after, mock } from "node:test";
@@ -212,7 +213,7 @@ test("#29 both engine overrides win over explicit, missing and malformed account
 
 test("#29 explicit public, loopback, private IPv4 and IPv6 account addresses take priority over default cloud", (t) => {
   const h = routing(t);
-  for (const baseURL of [LOCAL, "http://localhost:8080", "http://10.1.2.3", "http://172.16.2.3", "http://192.168.2.3", "http://100.64.2.3", "http://[::1]", "http://[fd00::1]", "http://[fe80::1]", "http://[::ffff:192.168.1.1]"]) {
+  for (const baseURL of [LOCAL, "http://localhost:8080", ...[classA, classB, classC].map(ip => `http://${ip}`), "http://100.64.2.3", "http://[::1]", "http://[fd00::1]", "http://[fe80::1]", `http://[::ffff:${classC}]`]) {
     h.agent.session.requestHeader = () => ({ config: { provider: ACCOUNT, baseURL } });
     assert.deepEqual(h.engine.engineFor(h.agent), { engine: "local", source: "address" });
   }

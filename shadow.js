@@ -12,7 +12,7 @@ import { execFileSync } from "node:child_process";
 import { shadowCapacity } from "./settings.js";
 import { isSqliteManagedDir, isSqliteUnavailableDir, isSqliteRawPath, sqliteDeleteRaw, withSqliteSessionDeletes, RAW_NAME_RE, sqliteUsageVersion, sqliteListRaws, sqliteRawBytes, sqliteRotationRaws, sqliteReadPins, sqliteReadPinSeq, sqliteRecordPin } from "./sqlite-store.js";
 import { createHash, randomBytes } from "node:crypto";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { performance } from "node:perf_hooks";
 import { getEnvironmentData, isMainThread, setEnvironmentData, threadId, workerData } from "node:worker_threads";
 import {
@@ -43,6 +43,7 @@ const DRIVE_ROOT = /^[A-Za-z]:[\\/]/;
 const HYBRID_NAME = /^(?:ingress-[a-f0-9]{64}\.raw|fold-[a-f0-9-]{36}\.txt|(?:fold-[a-f0-9-]{36}|ingress-[a-f0-9]{64})\.json)$/;
 const PLUGIN_NAME = /^(?:(?:cut|official|shadow)-\d+-[0-9a-f]{8}|raw-[0-9a-f]{16}|\d+-[0-9a-f]{8}-[0-9a-f]{8}|\d+-[0-9a-f]{8,16})\.txt$/;
 let cachedSid = "";
+let windowsAclUseIcacls = false;
 const lockedDirs = new Map();
 const lockedFiles = new Map();
 // 锁表硬上界（P1-4）：两张表只是"该路径已完成 ACL 收紧"的记忆缓存，不是锁本身；
@@ -640,6 +641,7 @@ export function recoverTimedOutShadowWorker(root, owner) {
 
 export function resetShadowAccessState() {
   cachedSid = "";
+  windowsAclUseIcacls = false;
   lockedDirs.clear();
   lockedFiles.clear();
   // Test/restart helper only: callers must have no in-flight workers. Keep the
@@ -2727,17 +2729,15 @@ function sweepSessionPendingDirLocked(dirPath, alive, sharedOverlap, recoveredOw
   }
 }
 
-function sweepOrphanPendingSidecarsLocked(root, sessionPath, currentKey, alive, sharedOverlap, recoveredOwner, protect, pendingDirs) {
-  sweepSessionPendingDirLocked(sessionPath, alive, sharedOverlap, recoveredOwner, protect, false);
+function sweepOrphanPendingSidecarsLocked(pendingDirs, sessionPath, alive, sharedOverlap, recoveredOwner, protect) {
+  if (pendingDirs.has(sessionPath)) {
+    sweepSessionPendingDirLocked(sessionPath, alive, sharedOverlap, recoveredOwner, protect, false);
+  }
   // Under a non-exclusive shared/recovered lock, never sweep sibling session
   // directories where a sibling could concurrently revive.
-  if (sharedOverlap || pendingDirs?.size === 0) return;
-  let entries = [];
-  try { entries = readdirSync(root, { withFileTypes: true }); } catch { return; }
-  for (const entry of entries) {
-    if (!entry.isDirectory() || entry.name === currentKey) continue;
-    const siblingPath = join(root, entry.name);
-    if (pendingDirs && !pendingDirs.has(siblingPath)) continue;
+  if (sharedOverlap) return;
+  for (const siblingPath of pendingDirs) {
+    if (siblingPath === sessionPath) continue;
     const owner = ownerPid(siblingPath);
     if (!(owner > 0)) continue;
     let live = true;
@@ -3411,6 +3411,134 @@ function verifyPosixShadowMode(mode, expected, kind) {
   }
 }
 
+export function isWindowsAmsiCrash(error) {
+  if (!error || typeof error !== "object") return false;
+  const status = Number(error.status);
+  if (status === -1073741819 || status === 3221225477 || status === 0xc0000005) return true;
+  const detail = [error.message, error.stderr, error.stdout]
+    .map((value) => (Buffer.isBuffer(value) ? value.toString("utf8") : typeof value === "string" ? value : ""))
+    .join("\n");
+  return /AmsiScanBuffer|AmsiUtils|hramsi|AccessViolationException/i.test(detail);
+}
+
+function decodeWindowsSddl(buffer) {
+  if (!Buffer.isBuffer(buffer)) return String(buffer ?? "");
+  if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
+    return buffer.subarray(2).toString("utf16le");
+  }
+  if (buffer.includes(0)) return buffer.toString("utf16le");
+  return buffer.toString("utf8");
+}
+
+function normalizeSddlSid(trustee) {
+  if (trustee === "SY") return "S-1-5-18";
+  if (trustee === "BA") return "S-1-5-32-544";
+  return trustee;
+}
+
+export function verifyWindowsSddlDacl(sddlText, userSid, kind) {
+  const plan = shadowAccessPlan("win32", userSid, kind);
+  const lines = String(sddlText ?? "")
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const daclLine = lines.find((line) => /(?:^|[^A-Za-z])D:/.test(line));
+  if (!daclLine) return { ok: false, reason: "missing DACL" };
+  const start = daclLine.indexOf("D:");
+  const afterD = daclLine.slice(start + 2);
+  const saclIdx = afterD.indexOf("S:");
+  const daclSection = (saclIdx >= 0 ? afterD.slice(0, saclIdx) : afterD).trim();
+  const firstParen = daclSection.indexOf("(");
+  if (firstParen < 0) return { ok: false, reason: "empty DACL" };
+  const daclFlags = daclSection.slice(0, firstParen);
+  if (!daclFlags.includes("P")) return { ok: false, reason: "unprotected DACL" };
+  const acesText = daclSection.slice(firstParen);
+  const expected = new Set(plan.allow);
+  let offset = 0;
+  const acePattern = /\(([^()]*)\)/y;
+  let count = 0;
+  while (offset < acesText.length) {
+    acePattern.lastIndex = offset;
+    const match = acePattern.exec(acesText);
+    if (!match) return { ok: false, reason: "malformed ACE" };
+    offset = acePattern.lastIndex;
+    count += 1;
+    const parts = match[1].split(";");
+    if (parts.length !== 6) return { ok: false, reason: "invalid ACE fields" };
+    const [type, flags, rights, objGuid, inheritObjGuid, rawTrustee] = parts;
+    const trustee = normalizeSddlSid(rawTrustee);
+    if (type !== "A") return { ok: false, reason: "non-allow ACE" };
+    if (objGuid || inheritObjGuid) return { ok: false, reason: "unexpected ACE GUID" };
+    if (!/^(?:FA|0x0*1f01ff)$/i.test(rights)) return { ok: false, reason: "unexpected rights" };
+    const flagTokens = flags.match(/.{2}/g) || [];
+    if (flagTokens.join("") !== flags) return { ok: false, reason: "invalid ACE flags" };
+    if (flagTokens.includes("ID")) return { ok: false, reason: "inherited ACE present" };
+    if (kind === "dir") {
+      if ([...flagTokens].sort().join("") !== "CIOI") return { ok: false, reason: "unexpected dir inheritance flags" };
+    } else if (flagTokens.length !== 0) {
+      return { ok: false, reason: "unexpected file inheritance flags" };
+    }
+    if (!expected.delete(trustee)) return { ok: false, reason: "unexpected trustee" };
+  }
+  if (expected.size !== 0 || count !== plan.allow.length) return { ok: false, reason: "missing ACE" };
+  return { ok: true };
+}
+
+function runWindowsIcaclsAcl({ canonical, kind, sid, env, execFile }) {
+  const icaclsPath = win32Tool("icacls.exe", env);
+  const plan = shadowAccessPlan("win32", sid, kind);
+  const grantSuffix = kind === "dir" ? ":(OI)(CI)F" : ":F";
+  const opts = { env, encoding: "utf8", stdio: "pipe", windowsHide: true, timeout: 15000, maxBuffer: 65536 };
+  const saveAndVerify = () => {
+    const verifyFile = join(tmpdir(), `dsh-shadow-acl-verify-${randomBytes(8).toString("hex")}.sddl`);
+    try {
+      execFile(icaclsPath, [canonical, "/save", verifyFile], opts);
+      const sddl = decodeWindowsSddl(readFileSync(verifyFile));
+      const verdict = verifyWindowsSddlDacl(sddl, sid, kind);
+      if (verdict.ok || !sddl.includes(";;;LA)") || !/^S-1-5-21-\d+-\d+-\d+-500$/.test(sid)) return verdict;
+
+      // icacls can serialize the local Administrator as LA. A domain account
+      // can have the same RID, so never infer identity from the suffix alone.
+      const expanded = verifyWindowsSddlDacl(sddl.replace(";;;LA)", `;;;${sid})`), sid, kind);
+      if (!expanded.ok) return verdict;
+      // Compare localized /findsid output on the same target with one known
+      // present (SYSTEM) and one known absent (Everyone) explicit trustee.
+      const find = trustee => execFile(icaclsPath, [canonical, "/findsid", "*" + trustee], opts);
+      const present = find("S-1-5-18"), absent = find("S-1-1-0");
+      if (!present?.trim() || !absent?.trim() || present === absent) return verdict;
+      return find(sid) === present ? expanded : verdict;
+    } finally {
+      try { unlinkSync(verifyFile); } catch {}
+    }
+  };
+  const grantArgs = [canonical, "/inheritance:r"];
+  for (const allowSid of plan.allow) grantArgs.push("/grant:r", `*${allowSid}${grantSuffix}`);
+  execFile(icaclsPath, grantArgs, opts);
+  let verdict = saveAndVerify();
+  if (!verdict.ok) {
+    // Legacy files or directories may retain unrelated explicit ACEs that /grant:r
+    // does not drop. Atomically replace the entire DACL via SDDL /restore, then re-verify.
+    const aceFlags = kind === "dir" ? "OICI" : "";
+    const sddl = "D:P" + plan.allow.map((allowSid) => `(A;${aceFlags};FA;;;${allowSid})`).join("");
+    const restoreFile = join(tmpdir(), `dsh-shadow-acl-restore-${randomBytes(8).toString("hex")}.sddl`);
+    try {
+      const payload = Buffer.concat([
+        Buffer.from([0xff, 0xfe]),
+        Buffer.from(`${basename(canonical)}\r\n${sddl}\r\n`, "utf16le"),
+      ]);
+      writeFileSync(restoreFile, payload, { mode: 0o600, flag: "wx" });
+      execFile(icaclsPath, [dirname(canonical), "/restore", restoreFile], opts);
+    } finally {
+      try { unlinkSync(restoreFile); } catch {}
+    }
+    verdict = saveAndVerify();
+  }
+  if (!verdict.ok) {
+    throw new Error(`spine: shadow icacls DACL verification failed (${verdict.reason})`);
+  }
+}
+
 export function defaultShadowAccessRunner({
   path,
   kind,
@@ -3512,26 +3640,54 @@ export function defaultShadowAccessRunner({
     const before = accessEntry(path, kind);
     // Also guard direct runner callers, including legacy files through aliases.
     lockedDirectory(kind === "dir" ? before : accessEntry(dirname(path), "dir"));
+    // Node can create recovery markers beyond MAX_PATH even when the native
+    // ACL tools cannot open their ordinary spelling. Keep identity/cache keys unchanged.
+    const aclPath = before.canonical.length >= 260 ? win32.toNamespacedPath(before.canonical) : before.canonical;
     const childEnv = Object.fromEntries(Object.entries(env).filter(([key]) =>
       !/^DSH_SHADOW_ACL_(PATH|KIND|SID)$/i.test(key)));
     Object.assign(childEnv, {
-      DSH_SHADOW_ACL_PATH: before.canonical,
+      DSH_SHADOW_ACL_PATH: aclPath,
       DSH_SHADOW_ACL_KIND: kind,
       DSH_SHADOW_ACL_SID: sid,
     });
-    let result;
-    try {
-      result = execFile(
-        powershellPath,
-        // Issue #67 reported a build that rejects -EncodedCommand after whoami.
-        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_ACL_SCRIPT],
-        { env: childEnv, encoding: "utf8", stdio: "pipe", windowsHide: true, timeout: 15000, maxBuffer: 65536 },
-      );
-    } catch (execError) {
-      execError.__shadowAclExecFailed = true;
-      throw execError;
+    const preferIcacls = windowsAclUseIcacls ||
+      String(env?.SPINE_WINDOWS_ACL_ENGINE ?? "").trim().toLowerCase() === "icacls";
+    if (preferIcacls) {
+      try {
+        runWindowsIcaclsAcl({ canonical: aclPath, kind, sid, env, execFile });
+      } catch (execError) {
+        execError.__shadowAclExecFailed = true;
+        throw execError;
+      }
+    } else {
+      let result;
+      try {
+        result = execFile(
+          powershellPath,
+          // Issue #67 reported a build that rejects -EncodedCommand after whoami.
+          ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS_ACL_SCRIPT],
+          { env: childEnv, encoding: "utf8", stdio: "pipe", windowsHide: true, timeout: 15000, maxBuffer: 65536 },
+        );
+      } catch (execError) {
+        if (isWindowsAmsiCrash(execError)) {
+          // Issue #188: third-party AMSI providers (e.g. Huorong hramsi.dll) can crash
+          // Windows PowerShell 5.1 with AccessViolationException. Switch to native AMSI-free
+          // icacls.exe with full SDDL readback verification instead of tripping the fuse.
+          windowsAclUseIcacls = true;
+          try {
+            runWindowsIcaclsAcl({ canonical: aclPath, kind, sid, env, execFile });
+            result = "DSH_SHADOW_ACL_OK";
+          } catch (fallbackError) {
+            fallbackError.__shadowAclExecFailed = true;
+            throw fallbackError;
+          }
+        } else {
+          execError.__shadowAclExecFailed = true;
+          throw execError;
+        }
+      }
+      if (String(result).trim() !== "DSH_SHADOW_ACL_OK") throw new Error("spine: shadow DACL verification not confirmed");
     }
-    if (String(result).trim() !== "DSH_SHADOW_ACL_OK") throw new Error("spine: shadow DACL verification not confirmed");
     const after = accessEntry(path, kind);
     if (!sameAccessEntry(before, after)) {
       const err = new Error("spine: shadow permission target identity changed");
@@ -4139,11 +4295,11 @@ function readSessionKey(file) {
 
 export function listPluginShadows(dir, {
   includeRaws = true, includeArchives = true,
-  pendingDirs,
   readdir = readdirSync,
   stat = statSync,
   onError,
   includeSessionKey = true,
+  pendingDirs,
 } = {}) {
   const managed = includeArchives && (archiveReady(dir) || archiveReady(dirname(resolve(dir))));
   let names = [];
@@ -4197,14 +4353,17 @@ function byAge(left, right) {
   return left.mtimeMs - right.mtimeMs || left.name.localeCompare(right.name);
 }
 
-export function listShadowEntries(dir, alive = processAlive, {
+export function listShadowEntries(dir, alive = processAlive, options = {}) {
+  return scanShadowEntries(dir, alive, options);
+}
+
+function scanShadowEntries(dir, alive, {
   rawDirs,
-  pendingDirs,
   readdir = readdirSync,
   stat = statSync,
   onError,
   includeSessionKey = false,
-} = {}) {
+}, pendingDirs) {
   const entries = [];
   let names = [];
   try {
@@ -4233,12 +4392,15 @@ export function listShadowEntries(dir, alive = processAlive, {
     }
     if (!entry.isDirectory()) continue;
     // A capacity-only pass treats every sibling as live until eviction needs actual owners.
-    const live = pendingDirs ? true : sessionDirLive(path, alive);
+    const live = alive && sessionDirLive(path, alive);
     rawDirs?.set(path, live);
     for (const file of listPluginShadows(path, { readdir, stat, onError, includeSessionKey, includeRaws: !rawDirs, includeArchives: false, pendingDirs })) {
       // The directory and its owner define deletion authority. Raw tool output
       // is untrusted data and may itself start with a spine-session marker.
-      entries.push({ ...file, legacy: false, live, sessionKey: entry.name });
+      file.legacy = false;
+      file.live = live;
+      file.sessionKey = entry.name;
+      entries.push(file);
     }
   }
   // Read metadata once for a whole-root walk. Session-local readers below
@@ -4248,7 +4410,7 @@ export function listShadowEntries(dir, alive = processAlive, {
     for (const row of archiveEntries(root)) {
       const parent = dirname(row.path);
       const legacy = parent === root;
-      const live = !legacy && (pendingDirs ? true : sessionDirLive(parent, alive));
+      const live = !legacy && alive && sessionDirLive(parent, alive);
       entries.push({ ...row, sqlArchive: true, sessionKey: legacy ? "" : basename(parent), legacy, live });
     }
   }
@@ -4531,18 +4693,17 @@ function rotateShadowLocked({
   const rawDirs = new Map();
   // Never reuse file sizes across rotations. Even a shared writer updating a file
   // in place without changing its directory timestamp must be counted.
-  const pendingDirs = readdir === readdirSync && stat === statSync && unlink === unlinkSync &&
-    isSqliteManagedDir(join(root, "_")) ? new Set() : undefined;
+  const pendingDirs = new Set();
+  const sharedOverlap = rotationScope.guard?.owned === false;
   let files;
   try {
-    files = listShadowEntries(root, alive, { rawDirs, pendingDirs, readdir, stat, onError() { complete = false; } });
+    files = scanShadowEntries(root, sharedOverlap ? alive : null, { rawDirs, readdir, stat, onError() { complete = false; } }, pendingDirs);
     if (managed && files.some(f => !f.sqlArchive)) complete = false;
   } catch {
     return { ok: false, deleted: 0, freed: 0, used: 0, cap, oversize, failed: true, reason: "scan-incomplete" };
   }
   const fileBytes = files.reduce((sum, file) => sum + file.size, 0);
   const current = sanitizeSessionKey(sessionKey);
-  const sharedOverlap = rotationScope.guard?.owned === false;
   let protectedRawBytes = 0;
   let used = fileBytes;
   try {
@@ -4553,7 +4714,7 @@ function rotateShadowLocked({
     // Only evictions need individual raw paths. Recount from the actual candidates
     // under the rotation guard without scanning the file backend a second time.
     if (complete && rawBytes !== null && (oversize || used + incomingBytes > cap)) {
-      if (pendingDirs) {
+      if (!sharedOverlap) {
         for (const dir of rawDirs.keys()) rawDirs.set(dir, sessionDirLive(dir, alive));
         for (const file of files) {
           if (!file.legacy) file.live = rawDirs.get(dirname(file.path)) ?? true;
@@ -4590,7 +4751,7 @@ function rotateShadowLocked({
   // non-exclusive shared/recovered lock, unlinking a marker by pathname can
   // race with a concurrent writer creating a fresh live marker at that path.
   if (!sharedOverlap && readdir === readdirSync && unlink === unlinkSync) {
-    sweepOrphanPendingSidecarsLocked(root, sessionPath, current, alive, sharedOverlap, recoveredOwner, protect, complete ? pendingDirs : undefined);
+    sweepOrphanPendingSidecarsLocked(pendingDirs, sessionPath, alive, sharedOverlap, recoveredOwner, protect);
   }
   const validBytes = [used, incomingBytes, cap].every(Number.isSafeInteger) && used >= 0 && incomingBytes >= 0 && cap > 0;
   // Missing entries make used a lower bound, never evidence of free space.
@@ -4619,6 +4780,7 @@ function rotateShadowLocked({
   const legacy = [];
   const dead = [];
   const mine = [];
+  const liveSiblings = new Map();
   const checkRawPins = Number.isSafeInteger(protectCurrentRawAfterSeq);
   const checkPinRing = Number.isSafeInteger(protectCurrentRawPinRing);
   const pinState = checkRawPins ? readRawPins(sessionPath) : null;
@@ -4628,7 +4790,7 @@ function rotateShadowLocked({
     // replace those paths between liveness checks and unlink(path). Only legacy
     // root-level backup files may be reclaimed without an exclusive guard.
     if (sharedOverlap && (!file.legacy || file.name === DECISIONS_NAME)) continue;
-    if (pendingDirs && file.live && file.sessionKey !== current) continue;
+    if (file.live && file.sessionKey !== current) continue;
     if (protect.has(file.path) || isLiveInProcessPendingBackup(file.path)) continue;
     let pendingState = null;
     if (PENDING_BACKUP_NAME_RE.test(file.name)) {
@@ -4655,7 +4817,10 @@ function rotateShadowLocked({
     } else if (!file.legacy) {
       // Under a non-exclusive shared/recovered lock, never reclaim sibling
       // session files: the sibling could revive between the owner check and unlink.
-      if (sharedOverlap || file.live || sessionDirLive(dirname(file.path), alive)) continue;
+      if (sharedOverlap) continue;
+      const dir = dirname(file.path);
+      if (!liveSiblings.has(dir)) liveSiblings.set(dir, sessionDirLive(dir, alive));
+      if (liveSiblings.get(dir) || sessionDirLive(dir, alive)) continue;
     }
     if (file.legacy) legacy.push(file);
     else if (file.sessionKey === current) mine.push(file);

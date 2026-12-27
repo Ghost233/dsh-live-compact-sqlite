@@ -330,7 +330,9 @@ function snapshotAncestorChain(dir, dirStat) {
 
 // Restart recovery is read-only: never manufacture an original from the surface.
 // Resolve only the requested ID, with the same permissions/meta checks as capture.
-export function readRawToolResult({ dir, toolCallId, access = {}, tighten = true, expectedDirIdentity = "", includeText = false }) {
+export function readRawToolResult({
+  dir, toolCallId, access = {}, tighten = true, expectedDirIdentity = "", includeText = false, eventText,
+}) {
   const base = rawName(toolCallId);
   const file = join(dir, base);
   if (isSqliteManagedDir(dir) && !hasInjectedAccess(access)) {
@@ -378,10 +380,12 @@ export function readRawToolResult({ dir, toolCallId, access = {}, tighten = true
     // macOS/BSD & Windows: snapshot BOTH lexical and physical canonical
     // ancestor chains before opening raw & meta once via O_NOFOLLOW|O_NONBLOCK.
     // Any identity change on ANY ancestor, or ctimeNs change on dir or
-    // shadowRoot, immediately throws ESHADOWACCESS. Any ctimeNs change on a
-    // higher ancestor (e.g. tmpdir) discards the read completely and retries at
-    // most once so an ancestor A->B->A substitution can never be trusted.
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    // shadowRoot, immediately throws ESHADOWACCESS. Discard every read during
+    // higher ancestor churn (e.g. other activity in tmpdir). Only explicit recall
+    // bound to the exact tool event may spend one extra attempt on a fresh snapshot.
+    const eventBound = includeText && typeof eventText === "string";
+    const attempts = eventBound ? 3 : 2;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
       let dirFd = null;
       try {
         let dirBefore;
@@ -398,6 +402,11 @@ export function readRawToolResult({ dir, toolCallId, access = {}, tighten = true
         }
         const ancestorsBefore = snapshotAncestorChain(dir, dirBefore);
         if (tighten) {
+          // Rotation may have retired just the raw. Never send a known-missing
+          // target to the Windows ACL runner or read a file that appears later.
+          if (process.platform === "win32" && pathDefinitelyAbsent(file)) {
+            return { ok: false, reason: "missing-file", toolCallId, retryable: true };
+          }
           ensureShadowDir(dir, access);
           tightenShadow(file, "file", access);
           if (!pathDefinitelyAbsent(`${file}.meta.json`)) {
@@ -437,7 +446,7 @@ export function readRawToolResult({ dir, toolCallId, access = {}, tighten = true
           }
         }
         if (higherAncestorTouched) {
-          if (attempt === 0) continue;
+          if (attempt + 1 < attempts && (!eventBound || (result.ok && result.text === eventText))) continue;
           throw Object.assign(new Error("spine: shadow ancestor changed during recovery read"), { code: "ESHADOWACCESS", step: "dir" });
         }
         return result;

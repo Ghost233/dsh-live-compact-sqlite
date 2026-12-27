@@ -55,6 +55,7 @@ export const ENV = Object.freeze({
 
 // volatile 字段的现值是 cosmokit 的取值对象，读之前先摊平。
 const plain = (value) => (value && typeof value === "object" && typeof value.get === "function" ? value.get() : value);
+const INHERITED_ARRAY_KEYS = new Set(["modelPolicies", "statelessResponsesRoutes", "presetEngines"]);
 
 /** 预设加载时取得独立快照；未配置的 volatile 引用不能覆盖较低优先级的值。 */
 export function configSnapshot(config = {}) {
@@ -135,10 +136,17 @@ export function hybridSettings(config = {}, env = process.env) {
 
 const PLUGIN_KEYS = new Set([
   ...Object.keys(HYBRID_DEFAULTS), "sqliteZstd", "sqliteReclaim", "shadowMaxMiB", "takeoverPresets", "forceCurrentModel", "engineMode",
-  "appendOnlyReasoningGuard", "statelessResponsesRoutes", ...Object.keys(DEFAULTS),
+  "appendOnlyReasoningGuard", "statelessResponsesRoutes", "presetEngines", "summaryProfile", "implicitHeadroomTokens", ...Object.keys(DEFAULTS),
 ]);
 
 const RETRY_KEYS = ["compactionRetries", "maxOverflowRetries"];
+
+/** Peer-only options are read by the adapter, never passed to the stock validator. */
+export function peerConfig(config = {}, stockSchema) {
+  const fields = stockSchema?.dict ?? ENGINE_DEFAULTS;
+  return Object.fromEntries(Object.entries(config).filter(([key]) =>
+    PLUGIN_KEYS.has(key) || RETRY_KEYS.includes(key) || Object.hasOwn(fields, key)));
+}
 
 /** Read capabilities from the loaded host rather than assuming a release number. */
 export function stockRetryKeys(stockSchema) {
@@ -186,7 +194,7 @@ export function engineConfig(config = {}, env = process.env, stockSchema) {
   return next;
 }
 
-const finite = (value) => {
+export const finite = (value) => {
   const source = plain(value);
   if (typeof source !== "number" && typeof source !== "string") return undefined;
   if (typeof source === "string" && !source.trim()) return undefined;
@@ -240,9 +248,12 @@ export function configSchema(z, stockSchema) {
     compactionRetries: count(0),
   };
   return z.object({
-    ...Object.fromEntries(Object.entries(stockFields).map(([key, field]) => [
-      key, field.meta?.volatile ? field : z(field).volatile(),
-    ])),
+    ...Object.fromEntries(Object.entries(stockFields).map(([key, field]) => {
+      // Array schemas otherwise synthesize [] for absence, losing the distinction
+      // from an explicit reset in a child preset or a live settings update.
+      const optional = INHERITED_ARRAY_KEYS.has(key) ? z(field).default(undefined) : field;
+      return [key, optional.meta?.volatile ? optional : z(optional).volatile()];
+    })),
     ...Object.fromEntries(RETRY_KEYS.filter((key) => !Object.hasOwn(stockFields, key)).map((key) => [
       key, count(0).description("旧版宿主兼容设置；映射到宿主原生重试字段，原生字段显式值优先。").volatile(),
     ])),
@@ -250,15 +261,27 @@ export function configSchema(z, stockSchema) {
       .description("引擎模式：auto 自动选择，cloud 使用云端策略，local 使用本地策略。").volatile(),
     appendOnlyReasoningGuard: z.union([z.const("auto"), z.const("on"), z.const("off")])
       .description("追加式推理保护：auto 自动判断，on 启用，off 关闭。").volatile(),
-    statelessResponsesRoutes: z.array(z.object({ provider: z.string().required(), model: z.string().required() }))
+    statelessResponsesRoutes: z.array(z.object({ provider: z.string().required(), model: z.string().required() })).default(undefined)
       .description("仅 auto：声明可完全无状态重放的 Responses 路由（精确 provider 和 model）。仅纯文本与工具调用历史可用，默认不声明。")
       .volatile(),
     takeoverPresets: z.union([z.boolean(), z.array(z.string())]).default(true)
       .description("接管官方预设中的压缩引擎；可填 false 或 preset ID 数组限制接管范围。修改后只影响新加载的预设，已有会话需重建。")
       .volatile(),
-    forceCurrentModel: z.boolean().default(false)
+    forceCurrentModel: z.boolean()
       .description("强制官方大压缩跟随当前会话所选模型，覆盖专用摘要模型。开启后历史内容可能发送至新供应商。")
       .volatile(),
+    // opt-in：默认不接管官方 Basic 与 dsh-live-compact 之外的任何引擎，保持原行为。
+    presetEngines: z.array(z.object({
+      name: z.string().required(),
+      summary: z.union([z.const("native"), z.const("claude-code")]).default("native"),
+    })).default(undefined)
+      .description("可选：声明预设压缩组里可被本插件接管的派生压缩引擎（插件名），默认空不接管。summary=native 使用宿主原生摘要指令；claude-code 要求该引擎模组导出 CLAUDE_CODE_COMPACTION_INSTRUCTION 等约定，沿用它的 9 段式摘要与 <summary> 提取。对端声明 basic/weave/off 模式时让位。修改后只影响新加载或重建的预设。")
+      .volatile(),
+    // 内部字段也保持 volatile，避免破坏宿主表单；hidden 使它不出现在自动设置页。
+    summaryProfile: z.string()
+      .description("本次接管要沿用的摘要约定来源模组，由 presetEngines 的接管自动写入；留空用宿主原生摘要指令。")
+      .hidden().volatile(),
+    implicitHeadroomTokens: z.boolean().hidden().volatile(),
     showStatusPill: z.boolean().description("显示输入栏压缩状态。关闭后停止轮询，不影响压缩和命令。").volatile(),
     firstStepPrefix: z.boolean().description("首轮前缀优化（默认关闭）。新会话和独立子代理优先写入工作区指令和技能目录，会改变首轮消息的保存顺序。").volatile(),
     precisePreview: z.boolean().description("精准入站预览（默认关闭）。开启后过滤源码、文件路径、零计数与异常捕获噪音，去 ANSI 并优先展示真实诊断；关闭即还原上游原版预览规则。").volatile(),

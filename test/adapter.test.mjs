@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { entryOf, rootContext } from "../adapter.js";
+import { agentLoopMarkers, entryOf, rootContext } from "../adapter.js";
 
 const entryKey = Symbol.for("cordis.entry");
 const rootKey = Symbol.for("cordis.root");
@@ -89,6 +89,23 @@ function desktopFixture(t, layout = "official") {
   }
   return { root, resources, profile, bundled, probe };
 }
+
+test("unavailable or partial host markers never mix two identities", t => {
+  const { profile, bundled } = desktopFixture(t, "empty");
+  writePackage(bundled, "dsh-llm", "export const isAgentLoopRequest = () => true;");
+  const manifestPath = join(bundled, "package.json");
+  writeFileSync(manifestPath, "{}");
+  const fallback = { isAgentLoopRequest: () => false, markAgentLoopRequest: request => request };
+  const warnings = [];
+  const logger = { warn: line => warnings.push(line) };
+  const resolve = packages => agentLoopMarkers(packages, fallback, logger);
+  assert.equal(resolve(undefined), fallback);
+  assert.equal(resolve({ resolution: { profileDir: profile }, packageOf: () => undefined }), fallback);
+  assert.equal(warnings.length, 0);
+  assert.equal(resolve({ resolution: { profileDir: profile }, packageOf: () => ({ manifestPath }) }), fallback);
+  assert.equal(resolve({ resolution: { profileDir: profile }, packageOf() { throw Error("lookup failed"); } }), fallback);
+  assert.equal(warnings.length, 2);
+});
 
 test("Desktop can load the host's ESM packages when the profile has no peers", (t) => {
   const { probe } = desktopFixture(t);

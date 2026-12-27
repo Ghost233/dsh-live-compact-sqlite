@@ -7818,7 +7818,9 @@ test("Round 31 invariants: stranded raw keeps certification across Path A1 + fai
   assert.equal(readRawToolResult({ dir: dir1, toolCallId: id1, tighten: false, includeText: true }).text, body1);
 
   // 1b. External dead PID .wxi-* + rotateShadow unlink(raw) EBUSY: rotateShadow restores the external dead PID .wxi-* on disk.
-  const dir1b = join(h.root, "r31-ext-pid-rotate");
+  // #201: keep the marker beyond MAX_PATH even on a short Windows temp root.
+  const session1b = "r31-ext-pid-rotate".padEnd(112, "x");
+  const dir1b = join(h.root, session1b);
   mkdirSync(dir1b, { recursive: true, mode: 0o700 });
   const id1b = "r31-ext-rot";
   const body1b = "ROUND31_EXT_PID_ROTATE\n".repeat(40);
@@ -7832,13 +7834,14 @@ test("Round 31 invariants: stranded raw keeps certification across Path A1 + fai
   });
   syncBuiltinESMExports();
   try {
-    const rot1b = rotateShadow({ dir: h.root, incomingBytes: 4000, sessionKey: "r31-ext-pid-rotate", cap: 100 });
+    const rot1b = rotateShadow({ dir: h.root, incomingBytes: 4000, sessionKey: session1b, cap: 100 });
     assert.equal(rot1b.failed, true);
   } finally {
     unlinkM1b.mock.restore();
     syncBuiltinESMExports();
   }
   assert.equal(readdirSync(dir1b).some((n) => n.startsWith(`${rawName(id1b)}.wxi-999999995-`)), true, "rotate must restore external dead PID .wxi-* when raw unlink fails");
+  assert.equal(shadowAccessFused(), false, "a long marker must not block subsequent backups");
   assert.equal(captureOwnedToolResult({ dir: dir1b, root: h.root, toolCallId: id1b, text: "" }).reason, "duplicate-tool-call-id");
   assert.equal(captureOwnedToolResult({ dir: dir1b, root: h.root, toolCallId: id1b, text: body1b }).ok, true);
 

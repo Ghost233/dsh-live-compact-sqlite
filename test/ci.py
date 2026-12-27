@@ -43,7 +43,9 @@ def peers(version):
     if version in ("0.3.0-rc.5", "0.4.0-alpha.1"):
         modules += ["host-webserver", "client-ui-conversation"]
     versions.update({"dsh-" + name: version for name in modules})
-    return ["@deepseek-ai/" + name + "@" + v for name, v in versions.items()] + ["js-yaml@4", "react@19"]
+    return ["@deepseek-ai/" + name + "@" + v for name, v in versions.items()] + [
+        "js-yaml@4.3.3", "semver@7.8.6", "react@19",
+    ]
 
 
 def run(root, *command, capture=False):
@@ -55,6 +57,8 @@ def run(root, *command, capture=False):
 def check(root, version):
     (root / "package.json").write_text('{"private":true}', encoding="utf-8")
     os.environ["SPINE_SHADOW_DIR"] = str(root / "shadow")
+    # Historical host fixtures have incomplete upstream peer metadata. Validate
+    # this plugin's peers independently against each installed host below.
     args = ["install", "--no-audit", "--no-fund", "--no-save", "--no-package-lock",
             "--legacy-peer-deps", "--registry=https://registry.npmjs.org", *peers(version)]
     compat = version == "0.2.2-rc.1"
@@ -85,6 +89,7 @@ def check(root, version):
             raise ValueError("packed file mismatch: " + path)
     print("Verified packed files:", len(pack["files"]), flush=True)
     shutil.copytree(REPO / "test", package / "test")
+    run(package, "node", "--test", "test/peer-dependencies.test.mjs")
     cli = root / "node_modules/.bin" / ("dsh-live-compact.cmd" if os.name == "nt" else "dsh-live-compact")
     os.environ["SPINE_SHADOW_DIR"] = str(root / "empty")
     if run(root, str(cli), "--version", capture=True).strip() != pack["version"]:
@@ -95,6 +100,7 @@ def check(root, version):
     run(package, NPM, "run", "test:penro")
     run(package, NPM, "run", "test:release124")
     run(package, NPM, "run", "test:release131")
+    run(package, NPM, "run", "test:release133")
     if version.startswith(("0.3.", "0.4.")):
         if version in ("0.3.0-rc.5", "0.4.0-alpha.1"):
             run(package, "node", "test/ci-dock.mjs", version)

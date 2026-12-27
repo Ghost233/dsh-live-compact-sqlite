@@ -1,3 +1,4 @@
+import { classA, classC } from "./helpers/local-addresses.mjs";
 import assert from "node:assert/strict";
 import {
   buildCard,
@@ -51,7 +52,7 @@ providers:
     displayName: Zhipu Coding Plan
     baseURL: https://open.bigmodel.cn/api/coding/paas/v4
   other:
-    baseURL: http://10.0.0.8:9
+    baseURL: http://${classA}:9
 `;
   const config = {
     config: {
@@ -78,11 +79,11 @@ providers:
   assert.equal(resolveEngine({ provider: "custom", baseURL: "" }).engine, "local");
   assert.equal(providerURLFromLayers([
     {
-      override: { providers: { other: { baseURL: "http://10.0.0.8:9" } } },
+      override: { providers: { other: { baseURL: `http://${classA}:9` } } },
       inherited: { providers: { "zhipu-coding": { baseURL: "https://open.bigmodel.cn/api/coding/paas/v4" } } },
     },
   ], "zhipu-coding"), "");
-  const inline = `providers:\n  my-glm: { baseURL: https://example.test/v1, api: openai-completions }\n  desk: { baseURL: http://192.168.1.9:8080 }\n`;
+  const inline = `providers:\n  my-glm: { baseURL: https://example.test/v1, api: openai-completions }\n  desk: { baseURL: http://${classC}:8080 }\n`;
   assert.equal(providerURLFromPatch(inline, "my-glm"), "https://example.test/v1");
   assert.equal(resolveEngine({ provider: "my-glm", baseURL: providerURLFromPatch(inline, "my-glm") }).engine, "cloud");
   assert.equal(resolveEngine({ provider: "desk", baseURL: providerURLFromPatch(inline, "desk") }).engine, "local");
@@ -111,9 +112,9 @@ providers:
   }).engine, "cloud");
   assert.equal(resolveProviderBaseURL({
     provider: "openai",
-    config: { providers: { openai: { baseURL: "http://10.1.2.3:9" } } },
+    config: { providers: { openai: { baseURL: `http://${classA}:9` } } },
     catalog: [{ id: "openai", baseURL: "https://api.openai.com/v1" }],
-  }), "http://10.1.2.3:9");
+  }), `http://${classA}:9`);
   assert.equal(resolveEngine({ provider: "strata-box", baseURL: "https://api.example.com" }).engine, "local");
 });
 

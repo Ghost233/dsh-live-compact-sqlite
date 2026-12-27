@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createAssistantMessage } from "@deepseek-ai/dsh-llm";
 import { resolveEngine } from "../plan.js";
 import { resolvePriceRates } from "../penro-rates.js";
 import { setup } from "./helpers/hybrid.mjs";
@@ -28,12 +29,13 @@ test("#162 Gemini aliases use family estimates only when host pricing is absent"
   }
 });
 
-async function batch(t, { provider = "antigravity", config, usage, interrupted, window = 1000000, tail = 6500, prior = 11000, growth = 0 } = {}) {
+async function batch(t, { provider = "antigravity", config, usage, interrupted, window = 1000000, tail = 6500, prior = 11000, growth = 0, extraBetween = null } = {}) {
   const x = await setup(t, config);
   delete x.engine.engineFor;
   Object.assign(x.agent.options, { provider, model: "gemini-helium", maxTokens: 8192 });
   x.begin("prior context\n".repeat(prior));
   x.round("small", "ok\n".repeat(1500));
+  if (extraBetween) extraBetween(x);
   for (let i = 0; i < 3; i++) x.round("recent" + i, "recent data\n".repeat(tail));
   x.end();
   x.capture();
@@ -96,4 +98,47 @@ test("#162 without a route budget only non-urgent cached turns defer", async t =
   assert.ok((await batch(t, { ...small, provider: "custom", usage: { cacheWriteTokens: 1 } })).skip);
   const forced = await batch(t, { ...small, config: { engineMode: "local" } });
   assert.equal(forced.engine.maxRewriteRatio, 0);
+});
+
+test("#162 rewrite ratio guard still defers when residual tail >= chunkMin causes priceOpening to return null", async t => {
+  const extraAssistant = (x) => {
+    const pair = x.nextStep();
+    x.append("step/start", pair);
+    x.append("assistant/message", {
+      ...pair,
+      stream: [],
+      message: createAssistantMessage({
+        source: x.agent.options,
+        content: [{ type: "text", text: "intermediate summary\n".repeat(400) }],
+      }),
+    }, { surfaceOp: "append" });
+    x.append("step/end", pair);
+  };
+  const { engine, skip, committed } = await batch(t, { tail: 36000, extraBetween: extraAssistant });
+  assert.equal(engine.maxRewriteRatio, 8);
+  assert.ok(skip, "residual tail >= chunkMin must not bypass maxRewriteRatio");
+  assert.equal(skip.rewriteBound, true);
+  assert.ok(skip.residualBound >= 1000);
+  assert.ok(skip.estimatedRewrite > 8 * skip.estimatedSaved);
+  assert.equal(committed, false);
+});
+
+test("#162 rewrite ratio bound does not veto when residual tail can amortize the rewrite", async t => {
+  const largeExtra = (x) => {
+    const pair = x.nextStep();
+    x.append("step/start", pair);
+    x.append("assistant/message", {
+      ...pair,
+      stream: [],
+      message: createAssistantMessage({
+        source: x.agent.options,
+        content: [{ type: "text", text: "intermediate summary\n".repeat(3000) }],
+      }),
+    }, { surfaceOp: "append" });
+    x.append("step/end", pair);
+  };
+  const { engine, skip, committed } = await batch(t, { tail: 6500, prior: 1000, extraBetween: largeExtra });
+  assert.equal(engine.maxRewriteRatio, 8);
+  assert.equal(skip, undefined);
+  assert.equal(committed, true);
 });

@@ -491,3 +491,22 @@ test("revoking the route declaration during a pending L2 commit leaves the origi
   assert.equal(x.session.seq, before);
   assert.ok(x.engine.appendOnlyGuard(x.agent));
 });
+
+test("#194 protected ingress archives only when the preview avoids the adjusted pressure line", async t => {
+  for (const used of [67000, 112000]) await t.test(String(used), async t => {
+    const x = await nearPressure(t, { input: used, window: 262000, route: { ...guarded, maxTokens: 128000 },
+      config: { headroomTokens: undefined, appendOnlyReasoningGuard: "on" } });
+    const measure = x.meter.measure.bind(x.meter);
+    t.mock.method(x.meter, "measure", (...args) => ({ ...measure(...args), totalTokens: used }));
+    t.mock.method(x.controller(), "estimate", text => text === buildLog ? 4000 : 800);
+    // An expected re-read makes ordinary cost-based offload unattractive.
+    t.mock.method(x.controller().policy, "getOffloadPrior", () => 1);
+    const pressure = t.mock.method(x.engine, "avoidsGuardedPressure");
+    const result = await x.ingress();
+    assert.equal(pressure.mock.callCount(), 1);
+    assert.equal(pressure.mock.calls[0].result, used === 112000);
+    if (used === 67000) assert.equal(result.content, undefined);
+    else assert.match(result.content[0].text, /shadow:ingress:build/);
+    assert.equal(x.engine.stateFor(x.agent).ingressOffloadCount ?? 0, used === 67000 ? 0 : 1);
+  });
+});

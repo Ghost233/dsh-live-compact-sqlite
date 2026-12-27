@@ -8,6 +8,7 @@ import {
   normalizeReadPath,
   ptcDispatches,
 } from "../penro-read-targets.js";
+import { readIngress } from "../penro-ingress-kind.js";
 import { PolicyController, POLICY_PRIORS } from "../penro-policy.js";
 import { archive, loadArchive } from "../penro-vault.js";
 import { shadowDirectory } from "../shadow.js";
@@ -243,6 +244,164 @@ test("extended reads require matching, successful, read-only dispatches", async 
     if (id === "mixed") dispatch(x, id, "write", 2);
     assert.equal(Boolean((await ingress(x, id, medium)).content), !protect, id);
     outer.finish();
+  }
+});
+
+test("versioned operation metadata protects only non-mutating content, even without UI intent", () => {
+  const read = { version: 1, operation: "read", mutates: false, resultKind: "content" };
+  const check = (toolOperation, name = "library", legacy, view) => {
+    const meta = { toolOperation, ...(legacy && { liveCompact: { ingress: legacy } }) };
+    return readIngress({ name, definition: { presentCall: () => view } }, { meta }, []);
+  };
+  assert.equal(check(read), true);
+  for (const invalid of [null, "read", [], {}, { ...read, version: 2 }, { ...read, mutates: "false" },
+    { ...read, mutates: true }, { ...read, operation: "search" }, { ...read, resultKind: "receipt" },
+    { ...read, resultKind: "diagnostic" }, { ...read, mutates: undefined }]) {
+    assert.equal(check(invalid, "ops_read_files", "read"), false);
+  }
+  assert.equal(check(read, "library", "default"), false);
+  assert.equal(check(read, "library", undefined, { card: "generic", kind: "edit" }), false);
+  assert.equal(check(undefined, "library", "read"), true);
+  assert.equal(readIngress({ name: "library", arguments: { toolOperation: read } },
+    { value: { toolOperation: read }, content: [block(JSON.stringify(read))] }, []), false);
+  const logged = toolOperation => readIngress({ name: "run_code", token: Symbol() }, {}, [
+    { type: "tool/ptc-dispatch-start", data: { name: "library", subCallId: "a" } },
+    { type: "tool/ptc-dispatch", data: { name: "library", subCallId: "a", meta: { toolOperation } } },
+  ]);
+  assert.equal(logged(read), true);
+  assert.equal(logged({ ...read, mutates: true }), false);
+});
+
+test("read pricing follows the operation, not the tool name, arguments or output text", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 200000, cost: [2, 0.5, 8] });
+  const c = x.controller();
+  c.latest = 90000;
+  const text = exactTokens(c, 3360);
+  let seq = 0;
+  const library = { presentCall: args => ({ card: "generic", title: "Library", kind: args.op }) };
+  async function archived(definition, op, meta, name = "library") {
+    const exec = { agent: x.agent, name, callId: "case-" + ++seq, arguments: { op, readOnlyHint: true },
+      signal: x.signal, definition };
+    const result = { content: [block(text)], isError: false, value: { liveCompact: { ingress: "read" } }, meta };
+    const decision = await x.tools.ctx.waterfall("tools/post-execute", exec, result, () => ({ kind: "accept" }));
+    return !!decision.content;
+  }
+  assert.equal(await archived(library, "read"), false);
+  assert.equal(await archived(library, "edit"), true);
+  assert.equal(await archived(library, "search"), true);
+  assert.equal(await archived(library, "execute", undefined, "ops_read_files"), true);
+  assert.equal(await archived({}, "read", { liveCompact: { ingress: "read" } }), false);
+  assert.equal(await archived(library, "read", { liveCompact: { ingress: "default" } }), true);
+  assert.equal(await archived(library, "edit", { liveCompact: { ingress: "read" } }), true);
+  assert.equal(await archived({ isConcurrencySafe: () => true }, "read"), true);
+  assert.equal(await archived({ presentCall() { throw Error("unsupported"); } }, "read"), true);
+});
+
+test("PTC read evidence belongs to one execution, not a reusable call ID", () => {
+  const rows = [{ data: { name: "library", subCallId: "same" } }];
+  const child = (parent, kind, callId = "same") => readIngress({ name: "library", parent, callId,
+    definition: { presentCall: () => ({ card: "generic", title: "Library", kind }) } }, {}, []);
+  const program = token => readIngress({ name: "run_code", token }, {}, rows);
+  const read = Symbol(), conflict = Symbol(), incomplete = Symbol();
+  child({ token: read }, "read");
+  child(conflict, "edit");
+  child(conflict, "read");
+  child(incomplete, "read");
+  child(incomplete, "edit", "missing-from-log");
+  assert.equal(program(read), true);
+  assert.equal(program(conflict), false, "a duplicate child ID cannot hide a write");
+  assert.equal(program(incomplete), false, "a missing log row cannot hide a write");
+  assert.equal(program(read), false, "consumed evidence must not carry over");
+});
+
+test("PTC pricing uses settled metadata without a live child and defaults on conflicts", () => {
+  const row = (name, hint, id = "child", start = false) => ({
+    type: start ? "tool/ptc-dispatch-start" : "tool/ptc-dispatch",
+    data: { name, subCallId: id, meta: { liveCompact: { ingress: hint } } },
+  });
+  const classify = (...rows) => readIngress({ name: "run_code", token: Symbol() }, {}, rows);
+  const begin = row("library", undefined, "child", true);
+  const read = row("library", "read");
+  assert.equal(classify(begin, read), true, "the start is not a second operation");
+  assert.equal(classify(read), true);
+  assert.equal(classify(row(undefined, "read")), false, "unbound tool");
+  assert.equal(classify(row("", "read")), false);
+  assert.equal(classify({ ...read, data: { ...read.data, isError: true } }), false);
+  assert.equal(classify({ ...read, data: { ...read.data, error: { code: "STOP" } } }), false);
+  assert.equal(classify(begin, begin, read), false, "duplicate start");
+  assert.equal(classify(read, read), false, "duplicate outcome");
+  assert.equal(classify(read, begin), false, "start after outcome");
+  assert.equal(classify(row("read", "default", "")), false);
+  assert.equal(classify(row("read", undefined, "")), true, "legacy rows without IDs");
+  assert.equal(classify(row("ops_read_files", "default")), false, "explicit default beats legacy");
+  assert.equal(classify(row("ops_read_files", "invalid")), false);
+  assert.equal(classify(row("library", "read", "child", true)), false, "no result metadata on start");
+  assert.equal(classify(begin, row("read", "read")), false, "different tool under the same ID");
+  assert.equal(classify(begin, read, row("library", "default")), false);
+  assert.equal(classify(read, row("library", "read", "other")), true);
+  assert.equal(classify(read, row("library", "default", "other")), false);
+  assert.equal(classify(row("library", "read", "")), false, "unbound hint");
+  for (const [kind, hint] of [["edit", "read"], ["read", "default"]]) {
+    const token = Symbol();
+    readIngress({ name: "library", parent: { token }, callId: "child",
+      definition: { presentCall: () => ({ card: "generic", title: "Library", kind }) } }, {}, []);
+    assert.equal(readIngress({ name: "run_code", token }, {}, [begin, row("library", hint)]), false);
+  }
+});
+
+test("PTC archive fallback prices logged reads and explicit defaults at the same size", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 200000, cost: [2, 0.5, 8] });
+  const c = x.controller();
+  c.latest = 90000;
+  const text = exactTokens(c, 3360);
+  for (const [name, hint] of [["library", "read"], ["ops_read_files", "default"]]) {
+    const id = "logged-" + hint;
+    const outer = outerCall(x, { id, name: "run_code" });
+    const data = { rootCallId: id, parentCallId: id, subCallId: id + ":ptc:1", name, arguments: {} };
+    x.append("tool/ptc-dispatch-start", data);
+    x.append("tool/ptc-dispatch", { ...data, content: [block(text)], isError: false,
+      meta: { liveCompact: { ingress: hint } } });
+    const result = await ingress(x, id, text);
+    assert.equal(!!result.content, hint === "default", name);
+    if (result.content) assert.equal(loadArchive(x.session, "ingress:" + id).text, text);
+    outer.finish();
+  }
+});
+
+test("#170: direct and PTC dsh-ops reads share the native read cap, not the command threshold", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 200000, cost: [2, 0.5, 8] });
+  const c = x.controller();
+  c.latest = 90000;
+  const medium = exactTokens(c, 3360);
+  const cap = POLICY_PRIORS.DEFAULT_READ_HARD_CAP;
+  let seq = 0;
+  async function run(names, text) {
+    const id = "ops-" + ++seq;
+    const name = Array.isArray(names) ? "run_code" : names;
+    const outer = outerCall(x, { id, name });
+    if (Array.isArray(names)) names.forEach((child, i) => dispatch(x, id, child, i + 1));
+    const result = await ingress(x, id, text, name);
+    outer.finish();
+    if (result.content) assert.equal(loadArchive(x.session, "ingress:" + id).text, text);
+    return !!result.content;
+  }
+  for (const tool of ["ops_inspect_local_file", "ops_read_files", "ops_read_table", "ops_read_docx", "ops_read_pdf"]) {
+    assert.equal(await run(tool, medium), false, tool);
+    assert.equal(await run([tool], medium), false, "PTC " + tool);
+  }
+  for (const names of ["ops_read_files", ["read", "ops_read_pdf", "ops_read_docx"]]) {
+    assert.equal(await run(names, exactTokens(c, cap)), false);
+    assert.equal(await run(names, exactTokens(c, cap + 1)), true);
+  }
+  for (const names of ["ops_bash", ["ops_bash"], "ops_read_future", ["ops_read_files", "ops_bash"],
+    ["ops_read_files", "ops_edit_file"], ["ops_read_files", "ops_read_future"]]) {
+    assert.equal(await run(names, medium), true, String(names));
   }
 });
 

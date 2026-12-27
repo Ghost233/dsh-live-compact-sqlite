@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
 import { createUserMessage, isAgentLoopRequest } from "@deepseek-ai/dsh-llm";
 import { fidelityContract, POLICY_PRIORS } from "../penro-policy.js";
 import Engine, { isCheckpoint } from "../index.js";
 import { setup, persist, outerCall } from "./helpers/hybrid.mjs";
 import { sessionDir, shadowDirectory } from "../shadow.js";
+import { rawName } from "../raw.js";
+import { isSqliteRawPath, sqliteDeleteRaw } from "../sqlite-store.js";
 
 const block = (text) => ({ type: "text", text });
 async function ingress(x, callId, text, name = "bash", extra = {}) {
@@ -133,6 +138,70 @@ async function forkFixture(t, x, id, origin = "rewind", at = x.session.seq - 1) 
   return child;
 }
 
+test("#203: retry verified raw recall after transient ancestor churn, never return an unstable read", {
+  skip: process.platform === "linux" && "Linux reads through a pinned directory descriptor",
+}, async t => {
+  // This test instruments file descriptor opens and directory timestamps.
+  const previous = process.env.SPINE_SQLITE;
+  process.env.SPINE_SQLITE = "0";
+  t.after(() => {
+    if (previous === undefined) delete process.env.SPINE_SQLITE;
+    else process.env.SPINE_SQLITE = previous;
+  });
+  const x = await setup(t);
+  if (x.engine.answeredRoute == null) return t.skip("requires V4 fork data");
+  x.begin();
+  x.round("ordinary", "verified result");
+  x.end();
+  x.capture();
+  const child = await forkFixture(t, x, "read-after-churn");
+  const read = () => child.context({ action: "read", target: "ordinary" });
+  const root = shadowDirectory();
+  const raw = join(sessionDir(root, x.session.id), rawName("ordinary"));
+  const outer = fs.realpathSync.native(x.root);
+  const { openSync, statSync, lstatSync } = fs;
+  const shared = statSync(tmpdir(), { bigint: true });
+  let opens = 0, changed = outer, until = 2;
+  const open = t.mock.method(fs, "openSync", (path, ...args) => {
+    if (path === raw) opens++;
+    return openSync(path, ...args);
+  });
+  // Other test processes create siblings in the shared temp directory. Pin
+  // just its timestamp (including aliases), so the third snapshot is stable.
+  const clock = original => (path, options) => {
+    const info = original(path, options);
+    if (info?.dev === shared.dev && info.ino === shared.ino) info.ctimeNs = shared.ctimeNs;
+    if (path === changed && options?.bigint) info.ctimeNs += BigInt(Math.min(opens, until));
+    return info;
+  };
+  const stat = t.mock.method(fs, "statSync", clock(statSync));
+  const lstat = t.mock.method(fs, "lstatSync", clock(lstatSync));
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await read()).lines[0].text, "verified result");
+    assert.equal(opens, 3);
+    opens = 0;
+    until = Infinity;
+    await assert.rejects(read(), /Inherited archive unavailable/);
+    assert.equal(opens, 3, "persistent churn must stop");
+    opens = 0;
+    changed = fs.realpathSync.native(root);
+    await assert.rejects(read(), /Inherited archive unavailable/);
+    assert.equal(opens, 1, "never retry a change to the shadow root");
+    opens = 0;
+    changed = outer;
+    until = 2;
+    fs.writeFileSync(raw, "corrupt result");
+    await assert.rejects(read(), /Inherited archive unavailable/);
+    assert.equal(opens, 1, "a bad hash is not a timestamp-only conflict");
+  } finally {
+    open.mock.restore();
+    stat.mock.restore();
+    lstat.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test("V4: inherited archives require the exact seeded event and stop at the fork boundary", async (t) => {
   const x = await setup(t);
   if (x.engine.answeredRoute == null) return t.skip("requires V4 fork data");
@@ -211,6 +280,28 @@ test("V4: inherited archives require the exact seeded event and stop at the fork
   await assert.rejects(read(id), /Inherited archive unavailable/);
 });
 
+test("#204: a missing inherited raw denies recall without disabling other sessions", async t => {
+  const x = await setup(t);
+  if (x.engine.answeredRoute == null) return t.skip("requires V4 fork data");
+  const { captureOwnedToolResult, rawName } = await import("../raw.js");
+  const { shadowAccessFused } = await import("../shadow.js");
+  x.begin();
+  x.round("retired", "visible but not a backup");
+  x.end();
+  x.capture();
+  const child = await forkFixture(t, x, "missing-parent-raw");
+  const root = shadowDirectory();
+  const raw = join(sessionDir(root, x.session.id), rawName("retired"));
+  if (isSqliteRawPath(raw)) assert.ok(sqliteDeleteRaw(raw));
+  else fs.unlinkSync(raw);
+  assert.equal(shadowAccessFused(), false);
+  await assert.rejects(child.context({ action: "read", target: "retired" }), /Inherited archive unavailable/);
+  assert.equal(fs.existsSync(raw), false, "never reconstruct from visible text");
+  assert.equal(shadowAccessFused(), false);
+  const saved = captureOwnedToolResult({ root, dir: sessionDir(root, "unrelated"), toolCallId: "new", text: "other result" });
+  assert.equal(saved.ok, true);
+});
+
 test("V4: inherited folds and catalogs remain navigable after a child refold", async (t) => {
   const x = await setup(t, { localCut: false });
   if (x.engine.answeredRoute == null) return t.skip("requires V4 fork data");
@@ -245,6 +336,91 @@ test("V4: inherited folds and catalogs remain navigable after a child refold", a
   assert.ok((await read(nested.folded[0] + ":catalog")).lines.some((l) => l.text.endsWith(folded[0] + ":catalog")));
   assert.deepEqual(await read(folded[1]), await x.context({ action: "read", target: folded[1] }));
   await assert.rejects(x.context({ action: "read", target: nested.folded[0] }));
+});
+
+async function officialForkFixture(t) {
+  const x = await setup(t, { localCut: false });
+  if (x.engine.answeredRoute == null) return;
+  x.llm.stream = async function* () {
+    yield { type: "text-delta", index: 0, text: "Reviewed the report." };
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+  const e = x.engine;
+  e.listedProviders = () => [{ id: "fixture", visibleModels: ["gpt-5.4"], baseURL: "https://offline.invalid" }];
+  e.providerLayers = e.configurableProviders = e.catalogProviders = () => [];
+  e.profilePatchText = () => "";
+  x.begin();
+  x.round("early", "before the fork");
+  x.end();
+  const before = x.session.seq - 1;
+  x.begin("check codes");
+  const from = x.session.surface.nodes.length;
+  const { seq: end } = x.round("report", "codebook-207\n" + "report line\n".repeat(1200));
+  const start = x.session.surface.nodes[from];
+  x.round("keep", "latest");
+  x.end();
+  x.begin("continue");
+  await e.compactRegion(start, end, x.agent, x.signal);
+  x.end();
+  const summary = x.session.snapshotEvents().find(event => event.type === "compaction/summary");
+  const target = /shadow:(official:[0-9]+-[a-f0-9]{8})/.exec(summary.data.summary.at(-1).text)[1];
+  return { x, before, summary, target };
+}
+
+test("#207: an inherited official checkpoint reads only its verified source archive", async t => {
+  const fixture = await officialForkFixture(t);
+  if (!fixture) return t.skip("requires V4 fork data");
+  const { x, before, summary, target } = fixture;
+  const read = owner => owner.context({ action: "read", target, query: "codebook-207" });
+  const parent = await read(x);
+  assert.equal(parent.lines.length, 1);
+  const child = await forkFixture(t, x, "official-child");
+  assert.ok((await child.context({ action: "read", target: "fold:index" })).lines.some(l => l.text.endsWith(target)));
+  assert.deepEqual(await read(child), parent);
+  const line = parent.lines[0].line;
+  const page = await child.context({ action: "read", target: `${target}#L${line}` });
+  assert.deepEqual(page.lines, parent.lines);
+  const plain = await forkFixture(t, x, "official-plain", null);
+  assert.deepEqual(await read(plain), parent);
+  const service = plain.engine.hostService.bind(plain.engine);
+  plain.engine.hostService = key => key === "sessions" ? { list: () => [x.session, x.session] } : service(key);
+  await assert.rejects(read(plain));
+  const early = await forkFixture(t, x, "official-earlier", "rewind", before);
+  early.begin(`[shadow:${target}]`);
+  await assert.rejects(read(early));
+  await assert.rejects(read(await forkFixture(t, x, "official-subagent", "subagent")));
+
+  child.end();
+  const nested = await forkFixture(t, child, "official-side", "side");
+  const chain = new Map([[child.session.id, child.session], [x.session.id, x.session]]);
+  const host = nested.engine.hostService.bind(nested.engine);
+  nested.engine.hostService = key => key === "sessions" ? { get: id => chain.get(id) } : host(key);
+  assert.deepEqual(await read(nested), parent);
+  const source = child.engine.hostService.bind(child.engine);
+  const storage = await persist(x);
+  const reader = await storage.backend().open(x.session.id, "read");
+  let restored;
+  try { restored = (await reader.read()).events; } finally { await reader.close(); }
+  child.engine.hostService = key => key === "sessions" ? { get: () => undefined } :
+    key === "sessionData" ? { open: async (id, { mode }) => {
+      assert.equal(id, x.session.id);
+      assert.equal(mode, "read");
+      return { header: x.session.header, inheritedEventCount: 0, seq: restored.length,
+        readEvents: async (from, to) => restored.slice(from, to) };
+    } } : source(key);
+  assert.deepEqual(await read(child), parent);
+  for (const seq of [summary.seq, summary.seq + 1]) {
+    child.engine.hostService = key => key === "sessions" ? { get: () => ({
+      header: x.session.header, inheritedEventCount: 0, seq: x.session.seq,
+      readEvents: async (from, to) => (await x.session.readEvents(from, to)).map(event =>
+        event.seq === seq ? { ...event, time: event.time + 1 } : event),
+    }) } : source(key);
+    await assert.rejects(read(child), /Inherited archive unavailable/);
+  }
+  child.engine.hostService = source;
+  const file = join(sessionDir(shadowDirectory(), x.session.id), target.replace(":", "-") + ".txt");
+  fs.unlinkSync(file);
+  await assert.rejects(read(child), /Inherited archive unavailable/);
 });
 
 test("hybrid: Responses call IDs survive ingress, local cut pointers and fold catalogs", async (t) => {
@@ -404,6 +580,32 @@ test("hybrid: a second large same-ID result stays inline and is read by its own 
   assert.equal((await read(`same#S${b.seq}#L6302`)).lines[0].text, "Error: second diagnostic");
   assert.equal((await read("ingress:same")).lines[0].text, "FIRST");
   assert.equal(x.engine.stateFor(x.agent).ingressOffloadCount, 1);
+});
+
+test("hybrid: one measurement supplies group prices and pressure per fresh L3 decision", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice();
+  const c = x.controller();
+  const measure = t.mock.method(x.meter, "measure");
+  const decide = t.mock.method(c.policy, "decide");
+  x.round("first");
+  c.notice(x.agent);
+  assert.equal(measure.mock.callCount(), 1);
+  const { nodes, totalTokens } = measure.mock.calls[0].result;
+  const [groups, pressure] = decide.mock.calls[0].arguments;
+  const work = groups.find(g => g.kind === "work");
+  assert.equal(work.tokens, nodes.filter(n => work.seqs.includes(n.seq)).reduce((sum, n) => sum + n.tokens, 0));
+  assert.equal(pressure, totalTokens);
+
+  c.notice(x.agent);
+  assert.equal(measure.mock.callCount(), 1, "an unchanged request reuses its decision");
+  x.round("second");
+  observeUsage(x, { inputTokens: 100000 });
+  c.notice(x.agent);
+  assert.equal(measure.mock.callCount(), 2);
+  assert.ok(measure.mock.calls[1].result.totalTokens > totalTokens);
+  assert.equal(decide.mock.calls[1].arguments[1], 100000, "retain a higher provider anchor");
 });
 
 function assertInvalidated(x) {
@@ -935,6 +1137,81 @@ for (const mode of ["hybrid", "pure"]) test(`${mode}: reject backwards and overl
   await assert.rejects(fold([change(0, 5, "first"), change(5, 8, "overlap")]), /Protected or stale range/);
   assert.equal(x.session.seq, pendingSeq);
   outer.finish();
+});
+
+test("L3 follows the agent loop ESM instance when the profile installs its own LLM peer", async t => {
+  const root = fs.mkdtempSync(join(tmpdir(), "lc-request-brand-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const loop = join(root, "host", "agent-loop");
+  const peer = join(root, "host", "node_modules", "@deepseek-ai", "dsh-llm");
+  fs.mkdirSync(loop, { recursive: true });
+  fs.mkdirSync(peer, { recursive: true });
+  fs.writeFileSync(join(loop, "package.json"), JSON.stringify({ name: "@deepseek-ai/dsh-agent-loop", type: "module" }));
+  fs.writeFileSync(join(peer, "package.json"), JSON.stringify({
+    name: "@deepseek-ai/dsh-llm", type: "module", exports: { import: "./brand.js", require: "./wrong.cjs" },
+  }));
+  fs.writeFileSync(join(peer, "brand.js"), [
+    "const requests = new WeakSet();",
+    "export function markAgentLoopRequest(request) { requests.add(request); return request; }",
+    "export function isAgentLoopRequest(request) { return requests.has(request); }",
+  ].join("\n"));
+  fs.writeFileSync(join(peer, "wrong.cjs"), 'throw Error("the loop uses the import condition");');
+  fs.writeFileSync(join(loop, "main.js"), 'export * from "@deepseek-ai/dsh-llm";');
+  // A workspace link can see the LLM peer only from its physical parent.
+  const linked = join(root, "linked-loop");
+  fs.symlinkSync(loop, linked, process.platform === "win32" ? "junction" : "dir");
+  const manifestPath = join(linked, "package.json");
+  const host = await import(pathToFileURL(join(linked, "main.js")).href);
+  const profileDir = join(root, "profile");
+  const packages = {
+    resolution: { profileDir },
+    packageOf(name, from) {
+      if (name === "@deepseek-ai/dsh-agent-loop" && from === pathToFileURL(join(profileDir, "cordis.yml")).href)
+        return { manifestPath };
+    },
+  };
+  const x = await setup(t, {}, undefined, undefined, undefined, packages);
+  x.begin();
+  for (let i = 0; i < 3; i++) x.round("work" + i, "evidence record\n".repeat(600));
+  x.end();
+  x.begin("next phase");
+  const options = { ...x.agent.options, model: "deepseek-v4-pro", contextWindow: 3000,
+    sessionId: x.session.id, messages: Object.freeze([]) };
+  const skipped = overrides => {
+    const request = host.markAgentLoopRequest(Object.freeze({ ...options, ...overrides }));
+    assert.equal(x.llm.stream(request), request);
+    assert.equal(x.controller().grant, null);
+  };
+  skipped({ provider: "magpie-responses", model: "gpt-6.3", api: "magpie-responses" });
+  x.engine.liveConfig = { stageFold: false };
+  skipped();
+  x.engine.liveConfig = {};
+  const state = x.engine.stateFor(x.agent);
+  state.enabled = false;
+  skipped();
+  state.enabled = true;
+  state.frozen = true;
+  skipped();
+  state.frozen = false;
+  const request = host.markAgentLoopRequest(Object.freeze(options));
+  assert.equal(isAgentLoopRequest(request), false, "the two peer instances must actually differ");
+  const seq = x.session.seq;
+  const delivered = x.llm.stream(request);
+  assert.match(delivered.messages.at(-1)?.content[0].text ?? "", /<live_compact_notice>/);
+  assert.ok(host.isAgentLoopRequest(delivered), "the host must recognize the replacement too");
+  assert.equal(request.messages.length, 0);
+  assert.equal(x.session.seq, seq, "the notice itself is transient");
+  assert.equal(x.llm.stream({ ...request }).messages.length, 0, "no identity by shape");
+  assert.equal(x.notice(options).messages.length, 0, "the plugin peer cannot brand host requests");
+  const ids = [...x.controller().grant.spans.keys()];
+  const call = outerCall(x);
+  const { folded } = await x.context({ action: "fold", changes: [
+    { start_id: ids[0], end_id: ids.at(-1), text: "Finished checking the evidence." },
+  ] }, call.exec);
+  call.finish();
+  assert.equal(x.controller().state.stageFoldCount, 1);
+  const page = await x.context({ action: "read", target: folded[0], query: "evidence record", limit: 1 });
+  assert.ok(page.lines[0].text.includes("evidence record"));
 });
 
 for (const mode of ["hybrid", "pure"]) test(`${mode}: branded transient notice, protected ranges and multi-level fold`, async (t) => {

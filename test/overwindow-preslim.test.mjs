@@ -139,7 +139,9 @@ test("official pre-slim leaves the exact 82 percent boundary unchanged", async (
   const original = message("Keep this request byte-for-byte at the threshold.");
   const h = fixture(t, { original, originalCost: 82_000, window: 100_000 });
   const input = { messages: [original], tools: [], inputTokens: 82_000 };
-  assert.equal(await h.engine.summarize(input, h.agent), result);
+  const out = await h.engine.summarize(input, h.agent);
+  assert.deepEqual(out.summary[0], result.summary[0]);
+  assert.match(out.summary[1].text, /\[shadow:official:\d+-[a-f0-9]{8}\]/);
   assert.equal(h.calls.length, 1);
   assert.equal(h.calls[0], input);
   assert.equal(h.decisions().filter((entry) => entry.result === "pre-slimmed").length, 0);
@@ -197,7 +199,9 @@ test("one explicit upstream overflow retries a previously unslimmed official inp
     if (h.calls.length === 1) throw overflow();
     return result;
   };
-  assert.equal(await h.engine.summarize(input, h.agent), result);
+  const out = await h.engine.summarize(input, h.agent);
+  assert.deepEqual(out.summary[0], result.summary[0]);
+  assert.match(out.summary[1].text, /\[shadow:official:\d+-[a-f0-9]{8}\]/);
   assert.equal(h.calls.length, 2);
   assert.equal(h.calls[0], input);
   assert.notEqual(h.calls[1], input);

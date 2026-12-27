@@ -5,7 +5,7 @@
  */
 
 import { realpathSync, statSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { createRequire, registerHooks } from "node:module";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -103,6 +103,39 @@ function resolveFromDesktop(name, anchor, modulesDir = join(dirname(anchor), "no
     throw new Error(`Desktop dependency resolves outside the bundled DSH runtime: ${name}`);
   }
   return resolved;
+}
+
+// Agent Loop brands requests in a module-private WeakSet. A pnpm peer in the
+// profile may have identical code and still not recognize the host object.
+export function agentLoopMarkers(packages, fallback, logger) {
+  if (process.versions.electron) return fallback;
+  try {
+    const dir = packages?.resolution?.profileDir;
+    if (typeof dir !== "string" || !isAbsolute(dir) || typeof packages.packageOf !== "function") return fallback;
+    const root = pathToFileURL(join(dir, "cordis.yml")).href;
+    const loop = packages.packageOf("@deepseek-ai/dsh-agent-loop", root);
+    if (typeof loop?.manifestPath !== "string" || !isAbsolute(loop.manifestPath)) return fallback;
+    // DSH can return the profile peer from its ESM cache before a Node
+    // resolve hook runs. Preserve the host manifest path spelling first (so
+    // Windows 8.3 short paths match the host's ESM module key) and fall back
+    // to its physical path for workspace symlinks whose peer sits above it.
+    let fromLoop = createRequire(loop.manifestPath);
+    let entry;
+    try {
+      entry = fromLoop.resolve("@deepseek-ai/dsh-llm", { conditions: new Set(["node", "import"]) });
+    } catch {
+      fromLoop = createRequire(realpathSync(loop.manifestPath));
+      entry = fromLoop.resolve("@deepseek-ai/dsh-llm", { conditions: new Set(["node", "import"]) });
+    }
+    const { isAgentLoopRequest, markAgentLoopRequest } = fromLoop(entry);
+    if (typeof isAgentLoopRequest !== "function" || typeof markAgentLoopRequest !== "function")
+      throw Error("missing Agent Loop request markers");
+    return { isAgentLoopRequest, markAgentLoopRequest };
+  } catch (error) {
+    logger?.warn?.("Live Compact: Agent Loop markers unavailable; keeping the original identity check (" +
+      (error?.code ?? "unavailable") + ")");
+    return fallback;
+  }
 }
 
 function canUseEntryRuntime() {

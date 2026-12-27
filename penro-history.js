@@ -8,17 +8,46 @@ const totals = ["ingressOffloadCount", "ingressSavedTokens", "localCutCount", "c
 
 // Several compaction engines can maintain one live Session. Only the writer
 // sees the commit, while the status route may belong to another engine.
-// Snapshots contain only live L2 deltas, never replayed totals or messages.
+// Snapshots contain only live deltas, never replayed totals or messages.
 const liveCuts = new WeakMap();
+const liveNative = new WeakMap();
 // Session.append may synchronously bind a sibling engine before recordLocalCut.
 // Exclude that replacement from its prefix so it belongs only to the live delta.
 const pendingCuts = new WeakMap();
-export function appendCutCheckpoint(session, message, options) {
-  pendingCuts.set(session, session.seq);
-  try { return session.append("user/message", message, options); }
-  finally { pendingCuts.delete(session); }
-}
+const pendingNative = new WeakMap();
 const noCuts = { count: 0, saved: 0 };
+
+function livePrefix(session) {
+  return { end: session.seq, cuts: liveCuts.get(session) ?? noCuts, native: liveNative.get(session) ?? 0 };
+}
+
+function withPendingStats(pending, session, fn) {
+  const boundaries = pending.get(session) ?? new Set();
+  const boundary = livePrefix(session);
+  boundaries.add(boundary);
+  pending.set(session, boundaries);
+  const finish = () => {
+    boundaries.delete(boundary);
+    if (!boundaries.size) pending.delete(session);
+  };
+  try {
+    const result = fn();
+    if (typeof result?.then === "function") return Promise.resolve(result).finally(finish);
+    finish();
+    return result;
+  } catch (error) {
+    finish();
+    throw error;
+  }
+}
+
+export function appendCutCheckpoint(session, message, options) {
+  return withPendingStats(pendingCuts, session, () => session.append("user/message", message, options));
+}
+
+export function withPendingNativeCompaction(session, fn) {
+  return withPendingStats(pendingNative, session, fn);
+}
 
 function syncCuts(state, session) {
   const prefix = state?.statsPrefix;
@@ -36,6 +65,24 @@ export function recordLocalCut(state, session, saved) {
   syncCuts(state, session);
 }
 
+function syncNative(state, session) {
+  const prefix = state?.statsPrefix;
+  if (prefix?.session.deref() !== session) return;
+  const current = liveNative.get(session) ?? 0;
+  state.nativeCompactions = (state.nativeCompactions ?? 0) + current - prefix.native;
+  prefix.native = current;
+}
+
+export function recordNativeCompaction(state, session) {
+  liveNative.set(session, (liveNative.get(session) ?? 0) + 1);
+  syncNative(state, session);
+}
+
+function syncLive(state, session) {
+  syncCuts(state, session);
+  syncNative(state, session);
+}
+
 // Capture the exclusive boundary before any live callbacks. Only a status
 // request needs to read the prefix, including when the engine is hot-loaded.
 export function bindStats(state, session) {
@@ -46,8 +93,16 @@ export function bindStats(state, session) {
     for (const key of totals) delete state[key];
     delete state.peakTokens;
   }
-  // Earlier commits already belong to the history prefix for this binding.
-  state.statsPrefix = { session: new WeakRef(session), end: pendingCuts.get(session) ?? session.seq, cuts: liveCuts.get(session) ?? noCuts };
+  // Use the earliest in-flight boundary and its live snapshots together. A
+  // later commit may already have finished inside another pending operation.
+  let boundary;
+  for (const pending of [pendingCuts.get(session), pendingNative.get(session)]) {
+    for (const candidate of pending ?? []) {
+      if (!boundary || candidate.end < boundary.end || (candidate.end === boundary.end &&
+          candidate.cuts.count + candidate.native < boundary.cuts.count + boundary.native)) boundary = candidate;
+    }
+  }
+  state.statsPrefix = { session: new WeakRef(session), ...(boundary ?? livePrefix(session)) };
 }
 
 export function observePrompt(state, event) {
@@ -119,6 +174,9 @@ function checkpoint(stats, event, previous, lastTool, estimate) {
   }
 }
 
+const HISTORY_PAGE = 1024;
+const yieldToHost = () => new Promise(resolve => setImmediate(resolve));
+
 async function summarize(session, end, meter) {
   const start = session.inheritedEventCount ?? 0;
   if (!Number.isSafeInteger(start) || start < 0 || start > end) throw Error("Invalid session boundary");
@@ -140,28 +198,33 @@ async function summarize(session, end, meter) {
     if (event.surfaceOp) lastTool = event.type === "tool/result" ? seq : undefined;
     previous = event;
   };
-  if (typeof session.readEvents === "function") {
-    for (let from = start; from < end; from += 1024) {
-      const to = Math.min(from + 1024, end);
-      const events = await session.readEvents(from, to);
-      if (events.length !== to - from) throw Error("Incomplete session page");
-      for (let i = 0; i < events.length; i++) consume(events[i], from + i);
-    }
-  } else if (start < end) {
-    // Older DSH versions expose only the synchronous snapshot.
-    const events = session.snapshotEvents();
-    for (let i = start; i < end; i++) consume(events[i], i);
+  // V4 readEvents can resolve from memory. Awaiting it alone does not
+  // let the host process a prompt or a timer between pages.
+  const paged = typeof session.readEvents === "function";
+  let snapshot;
+  for (let from = start; from < end; from += HISTORY_PAGE) {
+    if (end - start > HISTORY_PAGE) await yieldToHost();
+    const to = Math.min(from + HISTORY_PAGE, end);
+    if (!paged) snapshot ??= session.snapshotEvents();
+    const events = paged ? await session.readEvents(from, to) : snapshot.slice(from, to);
+    if (events.length !== to - from) throw Error("Incomplete session page");
+    for (let i = 0; i < events.length; i++) consume(events[i], from + i);
   }
   return stats;
 }
 
-export async function restoreStats(state, session, meter, logger) {
+export async function restoreStats(state, session, meter, logger, { dock = false } = {}) {
   const prefix = state.statsPrefix;
   if (!prefix || !Number.isSafeInteger(prefix.end) || prefix.end < 0) return false;
   if (prefix.session.deref() !== session || state.key !== session.id) return false;
+  syncLive(state, session);
   if (prefix.restored || prefix.end === 0) {
-    syncCuts(state, session);
     return true;
+  }
+  // After a failed read serve live counts, without replaying the same broken
+  // prefix on every poll. An explicit status command can still retry.
+  if (dock && prefix.warned && !prefix.pending) {
+    return false;
   }
   // Polls, actions and the slash command share one flight. Merge only after
   // every page succeeds; callbacks may have added live totals while we waited.
@@ -176,9 +239,13 @@ export async function restoreStats(state, session, meter, logger) {
     if (!prefix.warned) logger?.warn?.("Live Compact could not load prior session statistics; showing live totals");
     prefix.warned = true;
     return false;
-  }).finally(() => { prefix.pending = null; });
+  }).finally(() => {
+    prefix.pending = null;
+    syncLive(state, session);
+  });
+  if (dock && prefix.end - (session.inheritedEventCount ?? 0) > HISTORY_PAGE) return null;
   const restored = await prefix.pending;
   // A sibling may have committed while the history pages were loading.
-  syncCuts(state, session);
+  syncLive(state, session);
   return restored;
 }

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import { join } from "node:path";
 import Engine from "../index.js";
 import { owns } from "../penro-host.js";
-import { persist, setup } from "./helpers/hybrid.mjs";
+import { outerCall, persist, setup } from "./helpers/hybrid.mjs";
 import { bindStats, recordLocalCut, restoreStats } from "../penro-history.js";
 import { readControls, changeControls, observePrompt } from "../penro-controls.js";
 import { hybridSettings, engineConfig } from "../settings.js";
@@ -226,6 +226,42 @@ test("per-session state resists sanitized ID collisions and failed writes", asyn
   assert.equal(a.frozen, true);
 });
 
+test("status distinguishes L3 requests, policy decisions, notices and actual checkpoints", async t => {
+  const x = await setup(t);
+  const run = await commands(x);
+  const report = async () => JSON.parse((await run("status")).text.slice("Live Compact ".length));
+  x.begin();
+  const empty = { requests: 0, evaluations: 0, notices: 0, submissions: 0, commits: 0 };
+  x.llm.stream({ sessionId: x.session.id, messages: [] });
+  assert.deepEqual((await report()).l3SinceAttach, empty);
+  for (let i = 0; i < 3; i++) x.round("work" + i, "completed verification\n".repeat(600));
+  x.end();
+  x.begin("next phase");
+  const opts = { contextWindow: 3000 };
+  await run("freeze");
+  assert.equal(x.notice(opts).messages.length, 0);
+  await run("unfreeze");
+  assert.deepEqual((await report()).l3SinceAttach, { ...empty, requests: 1 });
+  const notice = x.notice(opts).messages.at(-1).content[0].text;
+  assert.match(notice, /<live_compact_notice>/);
+  const offered = { ...empty, requests: 2, evaluations: 1, notices: 1 };
+  assert.deepEqual((await report()).l3SinceAttach, offered);
+  const ids = [...x.controller().grant.spans.keys()];
+  const outer = outerCall(x);
+  const fold = changes => x.context({ action: "fold", changes }, outer.exec);
+  await assert.rejects(fold([{ start_id: "no-such-group", text: "invalid" }]));
+  assert.deepEqual((await report()).l3SinceAttach, { ...offered, submissions: 1 });
+  await fold([{ start_id: ids[0], end_id: ids.at(-1), text: "Completed verification." }]);
+  outer.finish();
+  const done = await report();
+  assert.deepEqual(done.l3SinceAttach, { ...offered, submissions: 2, commits: 1 });
+  assert.equal(done.folds, 1);
+  x.engine.dropSessionState(x.session.id);
+  const restored = await report();
+  assert.deepEqual(restored.l3SinceAttach, empty);
+  assert.equal(restored.folds, 1);
+});
+
 test("status combines real prompt counters and does not leak other sessions", async t => {
   const x = await setup(t);
   x.begin();
@@ -269,6 +305,157 @@ async function dock(x) {
   return { request, routes };
 }
 
+test("stored sessions keep a read-only dock without waking an agent or replaying history", async t => {
+  const x = await setup(t);
+  const { request } = await dock(x);
+  const id = x.session.id;
+  let active, reads = 0, snapshot = { header: { id, cwd: process.cwd() } };
+  const host = x.engine.hostService.bind(x.engine);
+  x.engine.hostService = key => key === "agents" ? { get: () => active } :
+    key === "sessionPersistence" ? { stat: async () => { reads++; return snapshot; } } : host(key);
+  x.engine.dropSessionState(id);
+  assert.equal((await request(null, null, id, { kind: "guest" })).statusCode, 403);
+  assert.equal((await request("freeze")).statusCode, 404);
+  assert.equal(reads, 0);
+  const stored = await request();
+  assert.equal(stored.statusCode, 200);
+  assert.deepEqual(stored.body, { sessionId: id, cold: true });
+  assert.equal(x.engine.sessionState.has(id), false);
+  const valid = snapshot;
+  for (snapshot of [undefined, { header: { id } }, { header: { ...valid.header, id: "other" } },
+    { header: { ...valid.header, origin: "subagent" } }, { ...valid, formatStatus: "migration-required" }]) {
+    assert.equal((await request()).statusCode, 404);
+  }
+  snapshot = valid;
+  x.engine.liveConfig = { showStatusPill: false };
+  assert.equal((await request()).statusCode, 404);
+  x.engine.liveConfig = {};
+  active = x.agent;
+  assert.equal((await request()).body.sessionTotals, true);
+  active = undefined; // A weak reference may still point to the disposed agent.
+  assert.equal((await request()).body.cold, true);
+  assert.equal((await request("disable")).statusCode, 404);
+  assert.equal(x.engine.stateFor(x.agent).enabled, true);
+});
+
+test("a live takeover wins a pending storage lookup, without taking controls from another engine", async t => {
+  const x = await setup(t);
+  const { request } = await dock(x);
+  let active, finish;
+  const host = x.engine.hostService.bind(x.engine);
+  x.engine.hostService = key => key === "agents" ? { get: () => active } :
+    key === "sessionPersistence" ? { stat: () => new Promise(resolve => { finish = resolve; }) } : host(key);
+  const pending = request();
+  active = x.agent;
+  finish(undefined);
+  assert.equal((await pending).body.sessionTotals, true);
+  active = { ...x.agent, ctx: { get: () => ({}) } };
+  assert.equal((await request()).statusCode, 404);
+});
+
+test("polls do not replay an unreadable prefix forever; explicit status can retry", async () => {
+  let attempts = 0;
+  const session = { id: "stored", seq: 1, readEvents: async () => ++attempts === 1 ? [] : [{ seq: 0 }] };
+  const state = { key: session.id };
+  bindStats(state, session);
+  const poll = () => restoreStats(state, session, {}, null, { dock: true });
+  assert.equal(await poll(), false);
+  assert.equal(await poll(), false);
+  assert.equal(attempts, 1);
+  assert.equal(await restoreStats(state, session, {}), true);
+  assert.equal(await poll(), true);
+  assert.equal(attempts, 2);
+});
+
+test("large dock restores yield, share work, and merge live updates without blocking first paint", async t => {
+  const x = await setup(t, { localCut: false });
+  x.begin();
+  for (let i = 0; i < 500; i++) x.round("long-" + i, "small");
+  x.end();
+  const { request } = await dock(x);
+  x.engine.dropSessionState(x.session.id);
+  const state = x.engine.stateFor(x.agent);
+  const measure = x.meter.measure.bind(x.meter);
+  const read = x.session.readEvents?.bind(x.session) ??
+    ((from, to) => x.session.snapshotEvents().slice(from, to));
+  let reads = 0, prices = 0, yielded = false;
+  x.session.readEvents = (...args) => {
+    if (++reads === 1) setImmediate(() => { yielded = true; });
+    else assert.ok(yielded);
+    return read(...args);
+  };
+  x.meter.measure = (...args) => { prices++; return measure(...args); };
+  const [a, b] = await Promise.all([request(), request()]);
+  assert.equal(a.body.restoring, true);
+  assert.deepEqual(a.body, b.body);
+  assert.equal(a.body.offloads, undefined);
+  assert.equal(prices, 0);
+  assert.equal(reads, 0);
+  recordLocalCut(state, x.session, 198);
+  assert.ok(await state.statsPrefix.pending);
+  const done = (await request()).body;
+  assert.ok(yielded);
+  assert.equal(reads, Math.ceil(state.statsPrefix.end / 1024));
+  assert.equal(done.sessionTotals, true);
+  assert.equal(done.cuts, 1);
+  assert.equal(done.savedByLayer.cuts, 198);
+  const scanned = reads;
+  await request();
+  assert.equal(reads, scanned);
+});
+
+test("#193: native totals follow the Session across writers, polls and history replay", async t => {
+  const x = await setup(t, { localCut: false });
+  const run = await commands(x);
+  const { request } = await dock(x);
+  const scope = x.ctx.isolate("compaction");
+  const writer = new Engine(scope, { auto: false, localCut: false });
+  t.after(() => scope.fiber.dispose());
+  await writer.answeredRoute;
+  writer.engineFor = () => ({ engine: "cloud", source: "fixture" });
+  writer.listedProviders = () => [{ id: "fixture", visibleModels: ["gpt-5.4"], baseURL: "https://offline.invalid" }];
+  writer.providerLayers = writer.configurableProviders = writer.catalogProviders = () => [];
+  writer.profilePatchText = () => "";
+  x.llm.stream = async function* () {
+    yield { type: "text-delta", index: 0, text: "Summary of completed task." };
+    yield { type: "finish", reason: { kind: "stop" } };
+  };
+  // The isolated writer owns its agent. Both agents share the same Session.
+  const writerAgent = { ...x.agent, ctx: scope };
+  const state = writer.stateFor(writerAgent);
+  const check = async count => {
+    const [web, slash] = await Promise.all([request(), run("status")]);
+    assert.equal(web.body.sessionTotals, true);
+    const status = JSON.parse(slash.text.slice("Live Compact ".length));
+    assert.deepEqual([web.body.nativeCompactions, status.nativeCompactions, web.body.cuts], [count, count, 0]);
+  };
+  const attached = { key: x.session.id }, append = x.session.append.bind(x.session);
+  t.mock.method(x.session, "append", (...args) => {
+    const event = append(...args);
+    if (event.data?.source?.kind === "compact-checkpoint") bindStats(attached, x.session);
+    return event;
+  });
+  x.begin();
+  await check(0);
+  for (let i = 0; i < 2; i++) {
+    const from = x.session.surface.nodes.length;
+    const { seq: end } = x.round("official-" + i, "report line\n".repeat(1500));
+    const start = x.session.surface.nodes[from];
+    x.round("tail-" + i, "recent");
+    x.end();
+    x.begin("continue");
+    await writer.compactRegion(start, end, writerAgent, x.signal);
+    assert.equal(state.nativeCompactions, i + 1);
+    await check(i + 1);
+  }
+  await check(2);
+  assert.equal(await restoreStats(attached, x.session, x.meter), true);
+  assert.equal(attached.nativeCompactions, 2);
+  x.engine.dropSessionState(x.session.id);
+  x.engine.stateFor(x.agent);
+  await check(2);
+});
+
 test("dock and slash share live cut totals across engines on the same session (#157)", async t => {
   const x = await setup(t);
   const run = await commands(x);
@@ -308,7 +495,14 @@ test("dock and slash share live cut totals across engines on the same session (#
     assert.deepEqual([web.body.savedByLayer.cuts, web.body.savedTokens, status.savedTokens], [saved, saved, saved]);
   };
   await check(0, 0);
-  for (const span of spans.slice(0, 9)) await other.commitSelectedSpan(x.agent, span, x.signal);
+  const previous = x.agent.ctx;
+  x.agent.ctx = scope;
+  assert.equal(owns(other, x.agent), true);
+  try {
+    for (const span of spans.slice(0, 9)) await other.commitSelectedSpan(x.agent, span, x.signal);
+  } finally {
+    x.agent.ctx = previous;
+  }
   const cards = () => x.session.snapshotEvents().filter(e => e.data?.source?.kind === "spine-checkpoint");
   const saved = () => cards().reduce((sum, e, i) => sum + spans[i].tokens - x.meter.estimateMessage(e.data), 0);
   assert.equal(cards().length, 9);

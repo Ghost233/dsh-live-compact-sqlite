@@ -126,7 +126,7 @@ if (upstream) {
   settingsNumberField = context.numberField;
 }
 
-function harness({ capacity, writable = true, accept = true, defaults: defaultOverrides = {}, base = {}, user = {},
+function harness({ roster, capacity, writable = true, accept = true, defaults: defaultOverrides = {}, base = {}, user = {},
   bundleSlot = true, served = true, selectedSlot = "plugins.row.config" } = {}) {
   // Hybrid fields have no schema default: a fresh Host snapshot leaves them undefined.
   const defaults = { takeoverPresets: true, forceCurrentModel: false, minTokens: 20000, pointerTokens: 40000, keepRounds: 3,
@@ -160,6 +160,10 @@ function harness({ capacity, writable = true, accept = true, defaults: defaultOv
   let bundle;
   const dictionaries = {};
   const ctx = {
+    inject: roster && ((keys, run) => {
+      assert.deepEqual(Array.from(keys), ["remote", "remote:agentPresets"]);
+      run({ effect: ctx.effect, remote: { agentPresets: { list: roster } } });
+    }),
     configForms: {
       get: (ns) => { assert.equal(ns, "compaction-spine"); return scope; },
       whileServed: (names, register) => {
@@ -180,7 +184,18 @@ function harness({ capacity, writable = true, accept = true, defaults: defaultOv
       },
     },
   };
-  const React = { useState: initial => [initial === null ? capacity : initial, () => {}], useEffect() {}, createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }) };
+  // Navigation, disclosure and search state live outside the shared form model.
+  const hooks = [];
+  let cursor;
+  const React = {
+    useEffect() {},
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat() }),
+    useState(initial) {
+      const i = cursor++;
+      if (!(i in hooks)) hooks[i] = initial === null ? capacity : initial;
+      return [hooks[i], value => { hooks[i] = value; }];
+    },
+  };
   const window = { __ModuleLoader__: { load: ({ factory }) => {
     bundle = factory((name) => {
       if (name === "react") return React;
@@ -188,18 +203,21 @@ function harness({ capacity, writable = true, accept = true, defaults: defaultOv
       return primitives;
     });
   } } };
-  vm.runInNewContext(readFileSync(new URL("../client.js", import.meta.url), "utf8"), { window });
+  vm.runInNewContext(readFileSync(new URL("../client.js", import.meta.url), "utf8"), { window, requestAnimationFrame() {} });
   bundle.apply(ctx);
   const { options: entry, component: Page } = entries.get(selectedSlot) ?? {};
   const face = entry?.inject();
-  const render = (view = "page", locale = "zh") => Page({ ...face, view,
-    t: (key) => dictionaries.liveCompact[locale][key] ?? key,
-    useLiveCompact: (select) => select(face.hooks.liveCompact.getSnapshot()) });
+  const render = (view = "page", locale = "zh") => {
+    cursor = 0;
+    return Page({ ...face, view,
+      t: (key) => dictionaries.liveCompact[locale][key] ?? key,
+      useLiveCompact: (select) => select(face.hooks.liveCompact.getSnapshot()) });
+  };
   const fields = (locale = "zh") => {
     const result = [];
     function walk(node) {
       if (!node || typeof node !== "object") return;
-      if (node.type === SettingsValueField || node.type?.name === "SettingsSelectField") result.push(node.props);
+      if (node.type === SettingsValueField || ["SettingsSelectField", "SettingsRoutesField"].includes(node.type?.name)) result.push(node.props);
       for (const child of node.children ?? []) walk(child);
     }
     walk(render("page", locale));
@@ -209,7 +227,7 @@ function harness({ capacity, writable = true, accept = true, defaults: defaultOv
     const result = [];
     function walk(node) {
       if (!node || typeof node !== "object") return;
-      if (node.type?.name === "SettingsSelectField") return walk(node.type(node.props));
+      if (["SettingsSelectField", "SettingsRoutesField"].includes(node.type?.name)) return walk(node.type(node.props));
       if (node.type === type) result.push(node);
       for (const child of node.children ?? []) walk(child);
     }
@@ -272,17 +290,18 @@ test("shared capacity is optional, editable, and resettable in either settings s
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 37);
+  assert.equal(ui.fields().length, 38);
   const floor = ui.fields().find(field => field.id === "live-compact-turnEndMinGain");
   assert.equal(floor.numeric, true);
   assert.equal(floor.text, "");
-  for (const name of ["showStatusPill", "firstStepPrefix", "precisePreview", "preciseQuery", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "maxOverflowRetries"]) {
+  for (const name of ["showStatusPill", "firstStepPrefix", "ingressOffload", "ingressMinTokens", "stageFold", "foldConservatism", "engineMode", "appendOnlyReasoningGuard", "statelessResponsesRoutes", "maxOverflowRetries"]) {
     assert.ok(ui.fields().some(field => field.id === "live-compact-" + name), name);
   }
   assert.equal(ui.fields().find(field => field.id === "live-compact-firstStepPrefix").label, "首轮前缀优化");
+  assert.equal(selectOf(ui, "takeoverPresets").props.value, "");
+  assert.equal(textContent(selectOf(ui, "takeoverPresets").children[0]), "继承 · 全部预设");
   assert.equal(ui.fields().find(field => field.id === "live-compact-precisePreview").label, "精准入站预览");
   assert.equal(ui.fields().find(field => field.id === "live-compact-preciseQuery").label, "长行关键词按列回读");
-  assert.equal(ui.fields().find(field => field.id === "live-compact-takeoverPresets").text, "true");
   assert.equal(ui.fields().find(field => field.id === "live-compact-takeoverPresets").disabled, false);
   assert.equal(typeof ui.render("summary"), "string");
   ui.dispose();
@@ -301,12 +320,12 @@ test("unconfigured hybrid fields stay empty without overrides or validation erro
     assert.equal(field.numeric, name === "ingressMinTokens", name);
   }
   for (const name of ["localCut", "ingressOffload", "stageFold"]) {
-    assert.match(ui.fields().find(entry => entry.id === `live-compact-${name}`).options[0].label, /实际默认：true/);
+    assert.match(ui.fields().find(entry => entry.id === `live-compact-${name}`).options[0].label, /继承 · 开启/);
   }
-  assert.match(ui.fields().find(entry => entry.id === "live-compact-firstStepPrefix").options[0].label, /实际默认：false/);
-  assert.match(ui.fields().find(entry => entry.id === "live-compact-precisePreview").options[0].label, /实际默认：false/);
-  assert.match(ui.fields().find(entry => entry.id === "live-compact-preciseQuery").options[0].label, /实际默认：false/);
-  assert.match(ui.fields().find(entry => entry.id === "live-compact-foldConservatism").options[0].label, /实际默认：auto/);
+  assert.match(ui.fields().find(entry => entry.id === "live-compact-firstStepPrefix").options[0].label, /继承 · 关闭/);
+  assert.match(ui.fields().find(entry => entry.id === "live-compact-foldConservatism").options[0].label, /继承 · 自动/);
+  assert.match(ui.fields().find(entry => entry.id === "live-compact-precisePreview").options[0].label, /继承 · 关闭/);
+  assert.match(ui.fields().find(entry => entry.id === "live-compact-preciseQuery").options[0].label, /继承 · 关闭/);
   assert.equal(ui.render().props.state.dirty, false);
   assert.equal(ui.render().props.state.invalid, false);
   await ui.save();
@@ -381,7 +400,7 @@ test("host refusal preserves drafts and exposes save failure", async () => {
 
 test("preset takeover field stages a JSON allowlist", async () => {
   const ui = harness();
-  assert.equal(ui.fields().find(field => field.id === "live-compact-takeoverPresets").text, "true");
+  assert.equal(fieldOf(ui, "takeoverPresets").text, "");
   ui.fields().find(field => field.id === "live-compact-takeoverPresets").onEdit('["standard"]');
   assert.equal(ui.fields().find(field => field.id === "live-compact-takeoverPresets").text, '["standard"]');
   assert.equal(ui.writes.length, 0);
@@ -421,17 +440,12 @@ test("forceCurrentModel is a boolean opt-in with validation and reset", async ()
 test("localCut scenario guidance follows its field in both locales", () => {
   const ui = harness();
   for (const [locale, hybrid, pure] of [
-    ["zh", /默认 true.*前端 UI.*20K/, /设为 false.*架构重构.*排障/],
-    ["en", /Default true.*UI\/test loops/, /Set false.*architectural refactors.*investigations/],
+    ["zh", /20K.*高频调试/, /排障.*关闭.*原文/],
+    ["en", /20K.*frequent tests/, /Turn off.*detail.*investigations/],
   ]) {
-    const { children } = ui.render("page", locale);
-    const index = children.findIndex(node => node.props.id === "live-compact-localCut");
-    assert.ok(index >= 0);
-    const hint = children[index + 1];
-    assert.equal(hint.type, "p");
-    assert.match(hint.children[0], hybrid);
-    assert.match(hint.children[0], pure);
-    assert.equal(children[index + 2].children[0].children[0].props.id, "live-compact-minTokens");
+    const hint = ui.nodes("p", locale).find(node => node.props.id === selectOf(ui, "localCut").props["aria-describedby"]);
+    assert.match(textContent(hint), hybrid);
+    assert.match(textContent(hint), pure);
   }
   ui.dispose();
 });
@@ -593,7 +607,7 @@ function selectOf(ui, name, locale = "zh") {
   return ui.nodes("select", locale).find(node => node.props.id === `live-compact-${name}`);
 }
 function change(node, value) {
-  node.props.onChange({ target: { value } });
+  node.props.onChange({ target: { value }, currentTarget: { closest: () => ({}) } });
 }
 function textContent(node) {
   if (node === null || node === undefined || typeof node === "boolean") return "";
@@ -604,8 +618,8 @@ function textContent(node) {
 test("the leading status banner and every field are localized", () => {
   const ui = harness();
   for (const [locale, loaded, mode, ready, slim] of [
-    ["zh", /🟢 Live Compact v1\.3\.1 已加载/, /当前模式预览: 三层融合/, /GPT-6\.2\+ append-only 已就绪/, /自动 pre-slim 已开启/],
-    ["en", /🟢 Live Compact v1\.3\.1 loaded/, /Current mode preview: 3-layer fusion/, /GPT-6\.2\+ append-only ready/, /auto pre-slim enabled/],
+    ["zh", /🟢 Live Compact v1\.3\.2 已加载/, /当前模式预览: 三层融合/, /GPT-6\.2\+ append-only 已就绪/, /自动 pre-slim 已开启/],
+    ["en", /🟢 Live Compact v1\.3\.2 loaded/, /Current mode preview: 3-layer fusion/, /GPT-6\.2\+ append-only ready/, /auto pre-slim enabled/],
   ]) {
     const page = ui.render("page", locale);
     assert.equal(page.children[0].props.id, "live-compact-status");
@@ -656,11 +670,11 @@ test("each boolean has three native choices and can force its inherited value ex
     const ui = harness({ base: { [name]: inherited } });
     assert.deepEqual(Array.from(selectOf(ui, name).children, option => option.props.value), ["", "true", "false"], name);
     assert.equal(selectOf(ui, name).props.value, "", name);
-    assert.match(textContent(selectOf(ui, name).children[0]), new RegExp(`实际默认：${inherited}`), name);
+    assert.match(textContent(selectOf(ui, name).children[0]), new RegExp(`继承 · ${inherited ? "开启" : "关闭"}`), name);
     change(selectOf(ui, name), String(inherited));
     assert.equal(fieldOf(ui, name).overridden, true, name);
     assert.equal(ui.render().props.state.dirty, true, name);
-    assert.equal(ui.nodes("span").filter(node => node.props["data-overridden"]).length, 1, name);
+    assert.equal(ui.nodes("button").filter(node => node.props["aria-label"]?.startsWith("恢复继承")).length, 1, name);
     await ui.save();
     assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: [name], value: inherited }], name);
     assert.equal(ui.snapshot().user[name], inherited, name);
@@ -682,9 +696,11 @@ test("inheritance labels and previews follow composition values rather than hard
   assert.equal(preview.mode, "modeIngress");
   assert.equal(preview.engineMode, "cloud");
   assert.equal(preview.appendOnlyReasoningGuard, "off");
-  for (const [name, value] of Object.entries(ui.snapshot().base)) {
+  const labels = { localCut: "Off", firstStepPrefix: "On", ingressOffload: "On", stageFold: "Off",
+    engineMode: "Cloud cache billing", appendOnlyReasoningGuard: "Off", foldConservatism: "2" };
+  for (const [name, label] of Object.entries(labels)) {
     assert.equal(selectOf(ui, name).props.value, "", name);
-    assert.match(textContent(selectOf(ui, name, "en").children[0]), new RegExp(`effective default: ${value}`), name);
+    assert.equal(textContent(selectOf(ui, name, "en").children[0]), "Inherit · " + label, name);
   }
   assert.equal(ui.render().props.state.dirty, false);
   ui.dispose();
@@ -805,11 +821,15 @@ test("preset takeover rejects garbage and empty IDs while whitespace clears the 
 });
 
 test("native selects, custom numeric input and reset buttons honor read-only state", async () => {
-  const ui = harness({ writable: false, user: { localCut: false, foldConservatism: 2 } });
+  const ui = harness({ writable: false, user: { localCut: false, foldConservatism: 2, takeoverPresets: ["one", "two"] } });
   for (const type of ["select", "input", "button"]) {
-    assert.ok(ui.nodes(type).length > 0, type);
-    assert.equal(ui.nodes(type).every(node => node.props.disabled), true, type);
+    const controls = ui.nodes(type).filter(node => node.props.type !== "search" && !node.props["aria-controls"]);
+    assert.ok(controls.length > 0, type);
+    assert.equal(controls.every(node => node.props.disabled), true, type);
   }
+  assert.ok(!searchBox(ui).props.disabled);
+  nav(ui, "archive").props.onClick();
+  assert.deepEqual(visible(ui), ["archive"]);
   change(selectOf(ui, "localCut"), "true");
   await ui.save();
   assert.deepEqual(ui.writes, []);
@@ -884,8 +904,8 @@ test("bundle and component pages have one edit session and display the saved pre
   assert.equal(row.options.key, "dsh-live-compact#compaction-spine");
   assert.equal(row.component, ui.entries.get(ui.entry.name).component);
   assert.equal(row.options.inject().hooks.liveCompact, ui.face.hooks.liveCompact);
-  assert.equal(ui.fields().length, 37);
-  assert.equal(new Set(ui.fields().map(f => f.id)).size, 37);
+  assert.equal(ui.fields().length, 38);
+  assert.equal(new Set(ui.fields().map(f => f.id)).size, 38);
   assert.deepEqual(ui.writes, []);
   assert.equal(changeText(ui), "");
   const select = () => ui.nodes("select").find(n => n.props.id === "live-compact-firstStepPrefix");
@@ -912,7 +932,7 @@ test("bundle and component pages have one edit session and display the saved pre
 test("a legacy component entry survives a missing bundle slot, and both depend on the form", () => {
   const old = harness({ bundleSlot: false });
   assert.deepEqual([...old.entries.keys()], ["plugins.row.config"]);
-  assert.equal(old.fields().length, 37);
+  assert.equal(old.fields().length, 38);
   old.dispose();
   const absent = harness({ served: false });
   assert.equal(absent.entries.size, 0);
@@ -931,26 +951,38 @@ test("failed saves preserve the draft and discard restores explicit false over i
   ui.dispose();
 });
 
-test("first-step control is visible without expansion and collapsed groups flag invalid drafts", () => {
+function nav(ui, id) {
+  return ui.nodes("button").find(node => node.props["aria-controls"] === "live-compact-group-" + id);
+}
+function visible(ui) {
+  return ui.nodes("section").filter(node => node.props.id.startsWith("live-compact-group-") && !node.props.hidden).map(node => node.props.id.replace("live-compact-group-", ""));
+}
+function searchBox(ui) {
+  return ui.nodes("input").find(node => node.props.type === "search");
+}
+
+test("the first-step control is visible by default and other sections flag invalid drafts", () => {
   const ui = harness({ selectedSlot: "plugins.bundle.config" });
-  const groups = ui.nodes("details").filter(n => n.props.id);
-  assert.deepEqual(groups.map(g => g.props.id), ["archive", "limits", "summary"].map(id => "live-compact-group-" + id));
-  const archive = groups[0].children[1].children.map(node => node.props.id);
-  assert.ok(archive.includes("live-compact-penroPreset"));
-  assert.ok(archive.includes("live-compact-activeWorkHysteresis"));
-  assert.ok(ui.render().children.some(n => n?.props?.id === "live-compact-firstStepPrefix"));
-  ui.fields().find(f => f.id === "live-compact-thresholdRatio").onEdit("2");
-  assert.equal(ui.nodes("span").filter(n => n.props.role === "alert").length, 1);
+  assert.deepEqual(visible(ui), ["basic"]);
+  assert.ok(ui.nodes("section")[0].children.at(-1).children.some(node => node.props.id === "live-compact-firstStepPrefix"));
+  nav(ui, "archive").props.onClick();
+  assert.deepEqual(visible(ui), ["archive"]);
+  const archive = ui.nodes("section")[1].children.at(-1).children;
+  assert.ok(archive.some(node => node.props.id === "live-compact-penroPreset"));
+  assert.ok(archive.some(node => node.children[0]?.props.id === "live-compact-activeWorkHysteresis"));
+  fieldOf(ui, "thresholdRatio").onEdit("2");
+  assert.match(textContent(nav(ui, "summary")), /!/);
+  assert.ok(ui.nodes("button").some(node => textContent(node).includes("去修正「大压缩触发比例」")));
   ui.render().props.onDiscard();
-  assert.equal(ui.nodes("span").filter(n => n.props.role === "alert").length, 0);
+  assert.doesNotMatch(textContent(nav(ui, "summary")), /!/);
   ui.dispose();
 });
 
 test("settings preview distinguishes a pending draft, a failed save and the saved value", async () => {
   const ui = harness({ selectedSlot: "plugins.bundle.config", accept: false });
   const banner = () => textContent(ui.render().children[0]).replace(/\s+/g, " ");
-  assert.deepEqual(ui.fields().slice(0, 9).map(f => f.id.replace("live-compact-", "")),
-    ["engineMode", "takeoverPresets", "showStatusPill", "localCut", "minTokens", "keepRounds", "pointerTokens", "appendOnlyReasoningGuard", "firstStepPrefix"]);
+  assert.deepEqual(ui.fields().slice(0, 7).map(f => f.id.replace("live-compact-", "")),
+    ["engineMode", "takeoverPresets", "showStatusPill", "localCut", "appendOnlyReasoningGuard", "statelessResponsesRoutes", "firstStepPrefix"]);
   assert.doesNotMatch(banner(), /首轮前缀/);
   assert.match(banner(), /入站归档 · 开启/);
   assert.doesNotMatch(banner(), /有未保存的改动/);
@@ -968,9 +1000,13 @@ test("settings preview distinguishes a pending draft, a failed save and the save
 test("groups are visible in both languages and reset controls identify their own setting", () => {
   const ui = harness({ selectedSlot: "plugins.bundle.config", user: { firstStepPrefix: true, localCut: false } });
   for (const locale of ["zh", "en"]) {
-    const groups = ui.nodes("details", locale).filter(node => node.props.id);
-    assert.equal(groups.length, 3);
-    assert.equal(new Set(groups.map(node => node.props.id)).size, 3);
+    const groups = ui.nodes("section", locale).filter(node => node.props.id.startsWith("live-compact-group-"));
+    assert.equal(groups.length, 4);
+    assert.equal(new Set(groups.map(node => node.props.id)).size, 4);
+    for (const group of groups) {
+      const button = ui.nodes("button", locale).find(node => node.props["aria-controls"] === group.props.id);
+      assert.equal(textContent(button).trim(), group.props["aria-label"]);
+    }
     const resets = ui.nodes("button", locale).filter(node => node.props["aria-label"]);
     assert.equal(new Set(resets.map(node => node.props["aria-label"])).size, 2);
     assert.equal(ui.nodes("select", locale).every(node => node.props["aria-describedby"]), true);
@@ -1039,5 +1075,287 @@ test("giant divider and dedicated fork section cleanly separate upstream setting
   ui.fields().find(f => f.id === "live-compact-precisePreview").onEdit("true");
   assert.match(forkBanner(), /精准入站预览 · 开启/);
   assert.doesNotMatch(upstreamBanner(), /精准入站预览/);
+  ui.dispose();
+});
+
+test("bilingual search spans sections and never drops or commits a hidden draft", async () => {
+  const ui = harness();
+  nav(ui, "limits").props.onClick();
+  fieldOf(ui, "minTokens").onEdit("12345");
+  assert.match(textContent(nav(ui, "limits")), /•/);
+  change(searchBox(ui), "精准入站预览");
+  assert.deepEqual(ui.fields().map(f => f.id), ["live-compact-precisePreview"]);
+  change(searchBox(ui), "  PREFIX  ");
+  assert.deepEqual(visible(ui), ["basic"]);
+  assert.deepEqual(ui.fields().map(f => f.id), ["live-compact-firstStepPrefix"]);
+  change(searchBox(ui), "折叠");
+  assert.deepEqual(visible(ui), ["archive"]);
+  change(searchBox(ui), "cut threshold");
+  assert.ok(fieldOf(ui, "minTokens"));
+  change(searchBox(ui), "tokens");
+  assert.deepEqual(visible(ui), ["archive", "limits", "summary"]);
+  change(searchBox(ui), "noSuchSetting");
+  assert.deepEqual(visible(ui), []);
+  assert.ok(ui.nodes("div").some(node => node.props.role === "status" && textContent(node).includes("没有找到")));
+  searchBox(ui).props.onKeyDown({ key: "Escape" });
+  assert.deepEqual(visible(ui), ["limits"]);
+  assert.equal(fieldOf(ui, "minTokens").text, "12345");
+  change(searchBox(ui), "ratio");
+  fieldOf(ui, "thresholdRatio").onEdit("0");
+  nav(ui, "archive").props.onClick();
+  assert.equal(searchBox(ui).props.value, "");
+  assert.deepEqual(visible(ui), ["archive"]);
+  assert.match(textContent(nav(ui, "summary")), /!/);
+  await ui.save();
+  assert.deepEqual(ui.writes, []);
+  ui.nodes("button").find(node => textContent(node) === "放弃更改").props.onClick();
+  assert.equal(ui.render().props.state.invalid, false);
+  assert.equal(ui.render().props.state.dirty, false);
+  ui.dispose();
+});
+
+const routesKey = "statelessResponsesRoutes";
+const routeId = "live-compact-" + routesKey;
+function routeEditor(ui) {
+  const event = { currentTarget: { closest: () => ({}) } };
+  const button = id => ui.nodes("button").find(n => n.props.id === id);
+  return {
+    field: () => fieldOf(ui, routesKey),
+    toggle: () => button(routeId).props.onClick(),
+    header: () => button(routeId),
+    add: () => button(routeId + "-add").props.onClick(event),
+    input: (i, key) => ui.nodes("input").find(n => n.props.id === routeId + "-" + i + "-" + key),
+    remove: i => ui.nodes("button").find(n => n.props["aria-label"] === "移除路由 " + (i + 1)).props.onClick(event),
+  };
+}
+
+test("advanced Responses routes start collapsed, empty and untouched, including after add/remove", async () => {
+  const ui = harness();
+  const routes = routeEditor(ui);
+  assert.equal(routes.header().props["aria-expanded"], false);
+  assert.match(textContent(routes.header()), /无状态 Responses 路由.*高级.*未配置/);
+  assert.equal(routes.field().text, "");
+  routes.toggle();
+  assert.equal(routes.header().props["aria-expanded"], true);
+  assert.equal(routes.input(0, "provider"), undefined);
+  assert.equal(ui.render().props.state.dirty, false);
+  routes.add();
+  assert.equal(routes.input(0, "provider").props.value, "");
+  assert.equal(routes.input(0, "model").props.value, "");
+  assert.equal(routes.field().invalid, true);
+  routes.remove(0);
+  assert.equal(ui.render().props.state.dirty, false);
+  change(selectOf(ui, "localCut"), "false");
+  await ui.save();
+  assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: ["localCut"], value: false }]);
+  ui.dispose();
+});
+
+test("exact route pairs preserve case and model paths in one shared draft and save", async () => {
+  const ui = harness({ selectedSlot: "plugins.bundle.config" });
+  const routes = routeEditor(ui);
+  change(searchBox(ui), "  STATELESSRESPONSESROUTES ");
+  assert.equal(routes.header().props["aria-expanded"], true);
+  assert.deepEqual(ui.fields().map(field => field.id), [routeId]);
+  routes.add();
+  change(routes.input(0, "provider"), " Bridge-A  ");
+  change(routes.input(0, "model"), " org/project/gpt-6.3 ");
+  routes.add();
+  change(routes.input(1, "provider"), "bridge-a");
+  change(routes.input(1, "model"), "org/project/gpt-6.3");
+  assert.equal(routes.field().invalid, false);
+  assert.match(textContent(routes.header()), /待保存 2 条/);
+  const other = ui.entries.get("plugins.row.config").options.inject().hooks.liveCompact;
+  assert.equal(other.getSnapshot()[routesKey].text, routes.field().text);
+  nav(ui, "summary").props.onClick();
+  await ui.save();
+  const pairs = [{ provider: "Bridge-A", model: "org/project/gpt-6.3" }, { provider: "bridge-a", model: "org/project/gpt-6.3" }];
+  assert.deepEqual(ui.writes, [{ revision: 7, ops: [{ op: "set", path: [routesKey], value: pairs }] }]);
+  change(searchBox(ui), "无状态");
+  assert.match(textContent(routes.header()), /已配置 2 条/);
+  assert.equal(routes.input(0, "provider").props.value, "Bridge-A");
+  routes.remove(0);
+  assert.equal(routes.input(0, "provider").props.value, "bridge-a");
+  routes.remove(0);
+  await ui.save();
+  assert.deepEqual(ui.writes.at(-1).ops, [{ op: "unset", path: [routesKey] }]);
+  ui.dispose();
+});
+
+test("invalid, wildcard, duplicate or incomplete routes block all saves even when collapsed", async () => {
+  const ui = harness();
+  const routes = routeEditor(ui);
+  for (const input of ["null", "bad JSON", "{}", "[null]", "[{}]", '[{"provider":false,"model":"m"}]',
+    '[{"provider":"x","model":"m","other":true}]']) {
+    routes.field().onEdit(input);
+    assert.equal(routes.field().invalid, true, input);
+    await ui.save();
+  }
+  ui.face.discard();
+  routes.toggle();
+  routes.add();
+  change(routes.input(0, "provider"), "bridge");
+  assert.equal(routes.input(0, "provider").props["aria-invalid"], false);
+  for (const value of [" ", "*", "gpt-?", "project/*"]) {
+    change(routes.input(0, "model"), value);
+    assert.equal(routes.input(0, "model").props["aria-invalid"], true);
+    assert.equal(routes.field().invalid, true);
+    await ui.save();
+  }
+  change(routes.input(0, "model"), "project/gpt-6.3");
+  routes.add();
+  change(routes.input(1, "provider"), " bridge ");
+  change(routes.input(1, "model"), "project/gpt-6.3");
+  assert.ok(ui.nodes("p").some(n => n.props.role === "alert" && textContent(n).includes("已在列表中")));
+  assert.equal(routes.input(1, "provider").props["aria-invalid"], true);
+  routes.toggle();
+  nav(ui, "archive").props.onClick();
+  change(selectOf(ui, "stageFold"), "false");
+  assert.match(textContent(nav(ui, "basic")), /!/);
+  await ui.save();
+  assert.deepEqual(ui.writes, []);
+  ui.nodes("button").find(n => n.props.className === "lc-link lc-error")
+    .props.onClick({ currentTarget: { closest: () => ({ parentElement: {} }) } });
+  assert.deepEqual(visible(ui), ["basic"]);
+  assert.equal(routes.header().props["aria-expanded"], true);
+  change(routes.input(1, "provider"), "bridge2");
+  assert.equal(ui.render().props.state.invalid, false);
+  ui.face.discard();
+  assert.equal(routes.input(0, "provider"), undefined);
+  assert.equal(ui.render().props.state.dirty, false);
+  ui.dispose();
+});
+
+test("removing inherited routes masks the base with [] until restore inheritance unsets the field", async () => {
+  const base = { [routesKey]: [{ provider: "primary", model: "org/gpt-6.3" }] };
+  const ui = harness({ base });
+  const routes = routeEditor(ui);
+  assert.match(textContent(routes.header()), /继承 1 条/);
+  routes.toggle();
+  assert.equal(routes.input(0, "provider").props.value, "primary");
+  routes.add();
+  routes.remove(1);
+  assert.equal(ui.render().props.state.dirty, false);
+  routes.remove(0);
+  assert.equal(routes.input(0, "provider"), undefined);
+  assert.equal(routes.field().invalid, false);
+  await ui.save();
+  assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: [routesKey], value: [] }]);
+  assert.match(textContent(routes.header()), /已清空/);
+  routes.field().onReset();
+  assert.equal(routes.input(0, "model").props.value, "org/gpt-6.3");
+  await ui.save();
+  assert.deepEqual(ui.writes[1].ops, [{ op: "unset", path: [routesKey] }]);
+  assert.equal(routes.field().overridden, false);
+  assert.equal(base[routesKey].length, 1);
+  ui.dispose();
+});
+
+test("non-auto guard modes explain the inactive list without changing the guard or losing rejected edits", async () => {
+  const ui = harness({ accept: false, base: { appendOnlyReasoningGuard: "on" } });
+  const routes = routeEditor(ui);
+  routes.toggle();
+  routes.add();
+  change(routes.input(0, "provider"), "my-bridge");
+  change(routes.input(0, "model"), "m");
+  assert.ok(ui.nodes("p").some(n => /强制开启.*自动/.test(textContent(n))));
+  await ui.save();
+  assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: [routesKey], value: [{ provider: "my-bridge", model: "m" }] }]);
+  assert.equal(ui.render().props.state.failed, true);
+  assert.equal(routes.input(0, "model").props.value, "m");
+  change(selectOf(ui, "appendOnlyReasoningGuard"), "off");
+  assert.ok(ui.nodes("p", "en").some(n => /Off.*Auto mode/.test(textContent(n))));
+  change(selectOf(ui, "appendOnlyReasoningGuard"), "auto");
+  assert.ok(!ui.nodes("p", "en").some(n => /guard is set/.test(textContent(n))));
+  assert.equal(routes.input(0, "model").props.value, "m");
+  ui.dispose();
+});
+
+test("read-only route rows are inspectable and a saved empty override survives unrelated edits", async () => {
+  const ui = harness({ writable: false, user: { [routesKey]: [{ provider: "visible", model: "m" }] } });
+  const routes = routeEditor(ui);
+  routes.toggle();
+  assert.equal(routes.input(0, "provider").props.value, "visible");
+  assert.equal(routes.input(0, "model").props.disabled, true);
+  for (const node of ui.nodes("button").filter(n => n.props.id === routeId + "-add" || /路由/.test(n.props["aria-label"]))) {
+    assert.equal(node.props.disabled, true);
+  }
+  ui.dispose();
+  const empty = harness({ user: { [routesKey]: [] } });
+  const list = routeEditor(empty);
+  list.toggle();
+  list.add();
+  list.remove(0);
+  change(selectOf(empty, "showStatusPill"), "false");
+  await empty.save();
+  assert.deepEqual(empty.writes[0].ops, [{ op: "set", path: ["showStatusPill"], value: false }]);
+  assert.equal(list.field().overridden, true);
+  empty.dispose();
+});
+
+test("preset rows preserve custom IDs, reject incomplete lists and save a typed selection", async () => {
+  const ui = harness({ base: { takeoverPresets: ["custom-agent"] } });
+  const select = () => selectOf(ui, "takeoverPresets");
+  const row = i => ui.nodes("input").find(node => node.props.id === "live-compact-takeoverPresets-" + i);
+  const event = { currentTarget: { closest: () => ({}) } };
+  assert.deepEqual(Array.from(select().children, option => option.props.value), ["", "true", "false", "list"]);
+  assert.match(textContent(select().children[0]), /继承.*custom-agent/);
+  change(select(), "list");
+  assert.equal(row(0).props.value, "custom-agent");
+  ui.nodes("button").find(n => textContent(n).includes("添加预设")).props.onClick(event);
+  assert.equal(row(1).props["aria-invalid"], true);
+  assert.match(textContent(nav(ui, "basic")), /!/);
+  await ui.save();
+  assert.deepEqual(ui.writes, []);
+  change(row(1), "  planner  ");
+  await ui.save();
+  assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: ["takeoverPresets"], value: ["custom-agent", "planner"] }]);
+  ui.nodes("button").find(n => n.props["aria-label"] === "移除预设 1").props.onClick(event);
+  assert.equal(row(0).props.value, "planner");
+  assert.equal(row(1), undefined);
+  await ui.save();
+  assert.deepEqual(Array.from(ui.snapshot().user.takeoverPresets), ["planner"]);
+  change(select(), "");
+  await ui.save();
+  assert.deepEqual(ui.writes.at(-1).ops, [{ op: "unset", path: ["takeoverPresets"] }]);
+  assert.equal(select().props.value, "");
+  ui.dispose();
+});
+
+test("preset suggestions use the optional DSH roster, with an editable fallback", async () => {
+  let reads = 0;
+  const ui = harness({ roster: async () => {
+    reads++;
+    return { ok: true, value: { presets: [
+      { id: "standard", name: "Standard" }, { id: "broken", broken: "missing" }, { id: "local" },
+    ] } };
+  } });
+  assert.equal(reads, 0);
+  const presets = await ui.face.loadPresets();
+  assert.deepEqual(Array.from(presets, entry => entry.id), ["standard", "local"]);
+  assert.equal(reads, 1);
+  assert.deepEqual(ui.writes, []);
+  ui.dispose();
+  for (const roster of [undefined, async () => ({ ok: false }), async () => { throw Error("offline"); }]) {
+    const fallback = harness({ roster, user: { takeoverPresets: ["custom"] } });
+    assert.equal((await fallback.face.loadPresets()).length, 0);
+    assert.equal(selectOf(fallback, "takeoverPresets").props.value, "list");
+    assert.equal(fallback.nodes("input").find(n => n.props.id?.endsWith("Presets-0")).props.value, "custom");
+    assert.deepEqual(fallback.writes, []);
+    fallback.dispose();
+  }
+});
+
+test("legacy aliases and empty preset lists stay untouched until explicitly edited", async () => {
+  const ui = harness({ user: { takeoverPresets: [], penroPreset: "vnext" } });
+  assert.equal(selectOf(ui, "takeoverPresets").props.value, "false");
+  assert.equal(selectOf(ui, "penroPreset").props.value, "latest");
+  await ui.save();
+  assert.deepEqual(ui.writes, []);
+  change(selectOf(ui, "localCut"), "false");
+  await ui.save();
+  assert.deepEqual(ui.writes[0].ops, [{ op: "set", path: ["localCut"], value: false }]);
+  assert.equal(ui.snapshot().user.penroPreset, "vnext");
+  assert.deepEqual(ui.snapshot().user.takeoverPresets, []);
   ui.dispose();
 });

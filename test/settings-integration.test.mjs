@@ -12,7 +12,7 @@ import Entry from "../shell.js";
 import Spine from "../index.js";
 import { STOCK_ENGINE } from "../adapter.js";
 import Gate, { rewritePresetConfig } from "../gate.js";
-import { DEFAULTS, ENV, engineConfig, hybridSettings, readSettings } from "../settings.js";
+import { DEFAULTS, ENV, configSnapshot, engineConfig, hybridSettings, readSettings, routeSettings } from "../settings.js";
 
 // Only these plugin test variables are read or changed. Never use a real profile.
 const envKeys = ["SPINE_LOCAL_CUT", "SPINE_STAGE_FOLD", "SPINE_INGRESS_OFFLOAD", "SPINE_PRECISE_PREVIEW", "SPINE_PRECISE_QUERY", ...Object.values(ENV), "SPINE_THRESHOLD_RATIO", "SPINE_HEADROOM_TOKENS", "SPINE_RETAIN_TOKENS",
@@ -484,6 +484,39 @@ const stockFields = {
   modelPolicies: [{ provider: "test", model: "routed", thresholdRatio: 0.7, retainTokens: 2048,
     maxTokens: 1024, summarizationProvider: "test", summarizationModel: "other-summary", maxOverflowRetries: 3 }],
 };
+
+
+test("real volatile policy arrays distinguish omitted inheritance from explicit and live clearing", (t) => {
+  const h = host(t);
+  const policies = stockFields.modelPolicies;
+  const routes = [{ provider: "test", model: "routed" }];
+  const root = Entry.Config({ auto: false, modelPolicies: policies, statelessResponsesRoutes: routes });
+  const forward = (child) => rewritePresetConfig({ id: "standard", plugins: [{ name: STOCK_ENGINE, config: child }] }, true, root).plugins[0].config;
+  for (const child of [{}, Entry.Config({})]) {
+    const inherited = forward(child);
+    assert.equal(inherited.modelPolicies.length, policies.length);
+    assert.deepEqual(inherited.statelessResponsesRoutes, routes);
+  }
+  const live = Entry.Config({ modelPolicies: policies, statelessResponsesRoutes: routes });
+  for (const key of ["modelPolicies", "statelessResponsesRoutes"]) {
+    updateVolatile(live[key], Entry.Config({ [key]: [] })[key]);
+  }
+  for (const child of [{ modelPolicies: [], statelessResponsesRoutes: [] }, Entry.Config({ modelPolicies: [], statelessResponsesRoutes: [] }), live]) {
+    const cleared = forward(child);
+    assert.deepEqual(cleared.modelPolicies, []);
+    assert.deepEqual(cleared.statelessResponsesRoutes, []);
+    const { engine } = h.engine(cleared);
+    assert.deepEqual(engine.config.modelPolicies, []);
+    assert.deepEqual(routeSettings(engine.liveConfig, {}).statelessResponsesRoutes, []);
+  }
+  for (const key of ["modelPolicies", "statelessResponsesRoutes"]) {
+    updateVolatile(live[key], Entry.Config({})[key]);
+    assert.equal(Object.hasOwn(configSnapshot(live), key), false);
+  }
+  const reset = forward(live);
+  assert.equal(reset.modelPolicies.length, policies.length);
+  assert.deepEqual(reset.statelessResponsesRoutes, routes);
+});
 
 test("plugin preserves host-supported stock fields, native schema and constructor validation", (t) => {
   const h = host(t);

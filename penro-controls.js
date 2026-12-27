@@ -107,9 +107,12 @@ function applyControls(state, agent, next, action) {
 export async function controlStatus(engine, agent, controller, { dock = false } = {}) {
   const state = controller.state;
   const session = agent.session;
-  const sessionTotals = await restoreStats(state, session, engine.ctx.tokenMeter, engine.ctx.logger);
+  const sessionTotals = await restoreStats(state, session, engine.ctx.tokenMeter, engine.ctx.logger, { dock });
   if (agent.session !== session || engine.sessionState.get(state.key) !== state ||
       state.statsPrefix?.session.deref() !== session) return null;
+  if (sessionTotals === null) {
+    return { sessionId: state.key, restoring: true, showStatusPill: hybridSettings(engine.liveConfig).showStatusPill };
+  }
   const savedByLayer = {
     offloads: state.ingressSavedTokens ?? 0, cuts: state.cutSavedTokens ?? 0, folds: state.foldSavedTokens ?? 0,
   };
@@ -129,6 +132,7 @@ export async function controlStatus(engine, agent, controller, { dock = false } 
     } : {}),
     offloads: state.ingressOffloadCount ?? 0, cuts: state.localCutCount ?? 0,
     folds: state.stageFoldCount ?? 0, nativeCompactions: state.nativeCompactions ?? 0,
+    ...(!dock && { l3SinceAttach: { ...controller.l3SinceAttach } }),
     tau: controller.policy.getReuseTau(), offload_q: controller.policy.getOffloadPrior(),
     window: controller.contextWindow,
   };

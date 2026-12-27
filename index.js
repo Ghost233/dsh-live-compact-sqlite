@@ -13,21 +13,22 @@ import { sqliteOptions } from "./settings.js";
  * message. Under 1000 tokens, skip. Do not walk back to manufacture a cut.
  * Above 650000, small cuts stop for the host gate.
  */
-import { appendOnlyReason, guardedEngine } from "./penro-route.js";
-import { installHybrid, installControls, owns } from "./penro-host.js";
+import { appendOnlyReason } from "./penro-route.js";
+import { installHybrid, installControls, owns, ownsAutomatic } from "./penro-host.js";
 import { bindControls as bindSessionControls, paused, readControls } from "./penro-controls.js";
-import { appendCutCheckpoint, bindStats, observePrompt, recordLocalCut } from "./penro-history.js";
+import { appendCutCheckpoint, bindStats, observePrompt, recordLocalCut, recordNativeCompaction, withPendingNativeCompaction } from "./penro-history.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { setImmediate as scheduleImmediate } from "node:timers";
 import { Worker } from "node:worker_threads";
+import { isDeepStrictEqual } from "node:util";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { observeBatch, observeUsage } from "./penro-economics.js";
 import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext } from "./adapter.js";
-import { DEFAULTS, engineConfig, forceCurrentModel, hybridSettings, normalizeRetryConfig, readSettings, routeSettings, turnEndGainSetting } from "./settings.js";
+import { DEFAULTS, ENGINE_DEFAULTS, configSnapshot, engineConfig, finite, forceCurrentModel, hybridSettings, normalizeRetryConfig, readSettings, routeSettings, turnEndGainSetting } from "./settings.js";
 import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, hasPruneMarker, prunedTextContradictsOriginal, rawExcerptText, rawName, rawRecordExists, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
 import { bindCompactStorage, SQLITE_BUSY, closeAllSqliteStores, isSqliteManagedDir, isSqliteUnavailableDir, sqliteReadCursor, sqliteWriteCursor } from "./sqlite-store.js";
@@ -73,6 +74,7 @@ import {
 import { buildBoundedPreSlim, buildSendLess, decideThunder, estimateThunderTokens } from "./thunder.js";
 import { inCooldown, skipLiveOfficialCompaction } from "./cooldown.js";
 import { activeCompactionPeers, warnCompactionStandDown, ENGINE_GENERATION, ENGINE_GENERATION_KEY } from "./gate.js";
+import { loadSummaryProfile } from "./summary-profile.js";
 
 const PI_AI_CATALOG = "@earendil-works/pi-ai/providers/all";
 const PI_AI_PACKAGE = "@earendil-works/pi-ai";
@@ -479,7 +481,56 @@ function observedCache(session, events) {
   return false;
 }
 
-function routePressureLimit(agent, config, request) {
+// Mirror only the host's numeric pressure inputs. Do not log headers, policy
+// objects, credentials or endpoint URLs. The host still validates the spec.
+function pressureFields(config, route, window, reserve = route?.maxTokens) {
+  const policy = config.modelPolicies?.find(entry => sameRoute(entry, route));
+  const thresholdRatio = policy?.thresholdRatio ?? config.thresholdRatio;
+  const headroomTokens = policy?.headroomTokens ?? config.headroomTokens;
+  const maxTokens = policy?.maxTokens ?? config.maxTokens;
+  const fields = { thresholdRatio, headroomTokens, maxTokens };
+  if (!Number.isSafeInteger(window) || window <= 0 || !Number.isSafeInteger(reserve) || reserve < 0) return fields;
+  const messageBudgetTokens = window - reserve;
+  const thresholdTokens = Math.floor(Math.min(window * thresholdRatio, messageBudgetTokens - headroomTokens));
+  const retention = policy?.retainRatio != null || policy?.retainTokens != null ? policy : config;
+  const retainTokens = (policy?.retainTail ?? config.retainTail) === false ? 0 :
+    retention.retainTokens ?? Math.floor(messageBudgetTokens * retention.retainRatio);
+  return { ...fields, thresholdTokens, messageBudgetTokens, retainTokens };
+}
+
+function sessionPressureFields(config, session) {
+  try {
+    const route = session.requestHeader?.()?.config;
+    const context = session.requestContext?.();
+    return pressureFields(config, route, sameRoute(context, route) ? context?.contextWindow : undefined);
+  } catch { return {}; }
+}
+
+function implicitPressureDefaults(engine, route) {
+  const policy = engine.config.modelPolicies?.find(entry => sameRoute(entry, route));
+  const live = configSnapshot(engine.liveConfig);
+  if (policy?.headroomTokens != null || engine.config.headroomTokens !== ENGINE_DEFAULTS.headroomTokens ||
+      (live.headroomTokens != null && !live.implicitHeadroomTokens) || finite(process.env.SPINE_HEADROOM_TOKENS) != null) return;
+  return { implicitMax: policy?.maxTokens == null && live.maxTokens == null };
+}
+
+// Share the exact capacity and validity checks between Basic's pressure
+// receiver, ingress and deferral. Only scan replay when the line can move.
+function effectivePressureConfig(engine, agent, defaults, base, window) {
+  const budget = base.messageBudgetTokens;
+  const effective = Math.min(base.headroomTokens, Math.max(16384, Math.floor(budget * 0.15)));
+  if (defaults && budget > base.headroomTokens && base.retainTokens < base.thresholdTokens &&
+      effective < base.headroomTokens && base.thresholdTokens < Math.floor(window * base.thresholdRatio) &&
+      engine.appendOnlyGuard(agent)) {
+    // Basic normally derives the output cap from headroom at construction.
+    // Preserve explicit user/policy caps, even ones equal to the old default.
+    return Object.freeze({ ...engine.config, headroomTokens: effective,
+      ...(defaults.implicitMax ? { maxTokens: Math.min(base.maxTokens, effective) } : {}) });
+  }
+  return engine.config;
+}
+
+function routePressureLimit(agent, engine, request) {
   const { session } = agent;
   let route, context;
   try {
@@ -499,23 +550,22 @@ function routePressureLimit(agent, config, request) {
   if (!Number.isSafeInteger(window) || window <= 0 || !Number.isSafeInteger(reserve) || reserve < 0) return 0;
 
   // Match the host pressure line only when the route and its budget are known.
-  const policy = config.modelPolicies?.find((entry) => sameRoute(entry, route));
-  const ratio = policy?.thresholdRatio ?? config.thresholdRatio;
-  const headroom = policy?.headroomTokens ?? config.headroomTokens;
-  return Math.floor(Math.min(window * ratio, window - reserve - headroom));
+  const base = pressureFields(engine.config, route, window, reserve);
+  const config = effectivePressureConfig(engine, agent, implicitPressureDefaults(engine, route), base, window);
+  return config === engine.config ? base.thresholdTokens : pressureFields(config, route, window, reserve).thresholdTokens;
 }
 
 // A large window can have ample slack even above the fixed emergency line.
-function roomToDefer(agent, config, settings, total, growth) {
-  const limit = Math.min(routePressureLimit(agent, config), settings.bigGate);
+function roomToDefer(agent, engine, settings, total, growth) {
+  const limit = Math.min(routePressureLimit(agent, engine), settings.bigGate);
   if (limit === 0) return total < URGENT_TOKENS;
   return total + Math.max(growth, limit * 0.1) < limit;
 }
 
-function turnEndGainFloor(agent, config, settings, total, growth) {
+function turnEndGainFloor(agent, engine, settings, total, growth) {
   const floor = settings.turnEndMinGain;
   if (!(floor > 0)) return 0;
-  const limit = Math.min(routePressureLimit(agent, config), settings.bigGate);
+  const limit = Math.min(routePressureLimit(agent, engine), settings.bigGate);
   return total + Math.max(growth, floor) < limit ? floor : 0;
 }
 
@@ -546,6 +596,13 @@ function toLiveRef(agent) {
   if (!agent || (typeof agent !== "object" && typeof agent !== "function")) return agent ?? null;
   return new WeakRef(agent);
 }
+
+// Session events omit the agent. A detached host may emit them before the
+// registry is populated. Share just the weak binding, never per-engine state.
+const sessionAgents = new WeakMap();
+// Cordis can expose the same pruner through different scoped service proxies.
+const pruneHubs = new WeakMap();
+const cordisOriginal = Symbol.for("cordis.original");
 
 function liveAgentOf(state) {
   const ref = state?.liveAgent;
@@ -2097,6 +2154,50 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     return { following, ...projectedDrain(total, chunk, saved, following) };
   };
 
+  // When priceOpening cannot produce an exact non-overlapping plan (e.g.,
+  // overlapping packed windows or residual tail >= chunkMin), bound any
+  // additional savings from remaining non-kept cuttable items after endIndex
+  // so maxRewriteRatio is never silently bypassed while avoiding false vetoes.
+  const priceRewriteBound = (opening, windows) => {
+    if (!draining) return { following: [], residualBound: 0 };
+    const { endIndex } = opening;
+    const covered = new Set();
+    const following = [];
+    let last = endIndex;
+    let overlap = false;
+    for (let i = windows.length - 1; i >= 0; i--) {
+      const next = windows[i];
+      if (next.endIndex <= endIndex) continue;
+      if (next.startIndex <= last) { overlap = true; break; }
+      const gain = quotedGain(next);
+      if (!(gain > 0)) { overlap = true; break; }
+      last = next.endIndex;
+      following.push({ kind: "cut", saved: gain });
+      for (let j = next.startIndex; j <= next.endIndex; j++) covered.add(j);
+    }
+    if (overlap) {
+      covered.clear();
+      following.length = 0;
+    }
+    const kept = new Set();
+    for (const round of rounds) {
+      const rs = visible[round.start]?.index;
+      const re = visible[round.end]?.index;
+      if (!Number.isInteger(rs) || !Number.isInteger(re)) continue;
+      for (let j = rs; j <= re; j++) kept.add(j);
+    }
+    let residualBound = 0;
+    for (let j = endIndex + 1; j < priced.length; j++) {
+      if (kept.has(j) || covered.has(j)) continue;
+      const item = items[j];
+      if (item && (item.type === "user" || item.type === "system")) continue;
+      if (isCheckpoint(session, nodes[j])) continue;
+      residualBound += priced[j]?.tokens || 0;
+    }
+    if (residualBound > 0) following.push({ kind: "cut", saved: residualBound });
+    return { following, residualBound };
+  };
+
   const pickOrdinary = () => {
     if (forceLongRead) {
       for (const candidate of candidates) {
@@ -2139,6 +2240,20 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
           useLong = true;
         }
         context.turnEnd.following = (useLong ? read : ordinary)?.following;
+        const priced = useLong ? read : ordinary;
+        if (!priced && context.turnEnd.maxRewriteRatio > 0) {
+          const fallback = priceRewriteBound(
+            useLong
+              ? { chunk: longChunk, startIndex: nodes.indexOf(longChunk.start), endIndex: longEnd }
+              : ordinaryEntry,
+            useLong ? [] : planned,
+          );
+          context.turnEnd.fallbackFollowing = fallback.following;
+          context.turnEnd.residualBound = fallback.residualBound;
+        } else {
+          context.turnEnd.fallbackFollowing = undefined;
+          context.turnEnd.residualBound = 0;
+        }
       }
       return attachChunkShadow(useLong ? longChunk : ordinaryEntry.chunk);
     }
@@ -2310,16 +2425,72 @@ function summaryTarget(config, target, force = false) {
     minSummaryTokens: policy?.minSummaryTokens ?? config.minSummaryTokens };
 }
 
+// Always dispatch on the original service. Some hosts implement stream by
+// calling streamWithRegistration, so wrapping the receiver twice would apply
+// the instruction twice or discard the prepared registration.
+function summaryStreams(ctx, wrap) {
+  const llm = ctx.llm;
+  const overrides = {};
+  for (const key of ["stream", "streamWithRegistration"]) {
+    if (typeof llm[key] === "function") overrides[key] = { value: wrap(llm[key].bind(llm)) };
+  }
+  return Object.create(ctx, { llm: { value: Object.create(llm, overrides) } });
+}
+
+function ownsCompaction(engine, agent, session) {
+  return !engine.disposed && ownsAutomatic(engine, agent, session) && !engine.standDown?.();
+}
+
+function assertCompactionOwner(engine, agent, session) {
+  if (!ownsCompaction(engine, agent, session)) throw new Error("spine: compaction ownership lost");
+}
+
+// Basic publishes compaction/summary synchronously, after its last stability
+// check. A listener can rebind the preset before Basic appends the checkpoint.
+// Keep the real Session identity for projections, observers and generation counts.
+function guardOfficialCommit(engine, agent, session) {
+  const descriptor = Object.getOwnPropertyDescriptor(session, "append");
+  const append = session.append;
+  let id;
+  function release() {
+    if (session.append !== guardedAppend) return;
+    if (descriptor) Object.defineProperty(session, "append", descriptor);
+    else delete session.append;
+  }
+  function guardedAppend(type, data, ...options) {
+    if (type === "compaction/start" && id === undefined) {
+      assertCompactionOwner(engine, agent, session);
+      id = data.compactionId;
+    }
+    if (id !== undefined && type === "user/message" && data.source?.kind === "compact-checkpoint" &&
+        data.source.compactionId === id && options[0]?.surfaceOp?.op === "replace") {
+      assertCompactionOwner(engine, agent, session);
+    }
+    // Leave the close event and any later transaction to the host.
+    if (type === "compaction/end" && data.compactionId === id) release();
+    return append.call(this, type, data, ...options);
+  }
+  Object.defineProperty(session, "append", { configurable: true, writable: true, value: guardedAppend });
+  return release;
+}
+
 // Check the final 0.3 envelope, including the host's appended instruction.
 // Neither a failed capacity check nor a failed stream may re-route old history.
-function guardedSummaryContext(ctx, selected) {
+function guardedSummaryContext(ctx, selected, assertOwner, checkCapacity) {
+  if (!checkCapacity) return summaryStreams(ctx, dispatch => (options, ...args) => {
+    assertOwner();
+    return dispatch(options, ...args);
+  });
   const llm = ctx.llm;
-  async function* stream(options) {
+  return summaryStreams(ctx, dispatch => async function* (options, ...args) {
     const { provider, model, messages, tools, maxTokens, signal } = options;
-    if (!sameRoute(options, selected)) throw new Error("spine: unexpected summary route");
+    // Basic 0.4 may already have awaited its own capacity lookup.
+    assertOwner();
+    if (selected && !sameRoute(options, selected)) throw new Error("spine: unexpected summary route");
     signal?.throwIfAborted();
     const info = await llm.resolveModelInfo(provider, model, signal);
     signal?.throwIfAborted();
+    assertOwner();
     const window = info?.context?.contextWindow;
     let needed = maxTokens ?? info?.defaultMaxTokens ?? 0;
     if (!Number.isSafeInteger(window) || window <= 0 || !Number.isSafeInteger(needed) || needed < 0) {
@@ -2339,10 +2510,90 @@ function guardedSummaryContext(ctx, selected) {
     if (!Number.isSafeInteger(needed) || needed > window) {
       throw new Error("spine: summary exceeds the selected model's context window; select a larger window or a dedicated summary model");
     }
-    yield* llm.stream(options);
+    assertOwner();
+    yield* dispatch(options, ...args);
+  });
+}
+
+// Validate the entire returned list, including sparse array holes. The host
+// token meter dereferences text and tool-call fields without null checks.
+const nonemptyString = value => typeof value === "string" && value.trim().length > 0;
+function validHookList(list, accepts) {
+  if (!Array.isArray(list) || !list.length) return false;
+  for (const item of list) if (!accepts(item)) return false;
+  return true;
+}
+
+function validHookBlock(block) {
+  if (!block || typeof block !== "object" || Array.isArray(block) || !nonemptyString(block.type)) return false;
+  if (block.type === "text" || block.type === "reasoning") return nonemptyString(block.text);
+  if (block.type === "tool-call") {
+    return nonemptyString(block.id) && nonemptyString(block.name) && typeof block.arguments === "string";
   }
-  const scoped = Object.create(llm, { stream: { value: stream } });
-  return Object.create(ctx, { llm: { value: scoped } });
+  if (block.type === "tool-addition" || block.type === "tool-removal") return nonemptyString(block.toolName);
+  if (block.type === "image" || block.type === "file") return nonemptyString(block.attachment?.attachmentId);
+  return false;
+}
+
+function validHookMessage(message) {
+  return message && typeof message === "object" && !Array.isArray(message) &&
+    ["system", "developer", "user", "assistant", "tool"].includes(message.role) &&
+    (validHookList(message.content, validHookBlock) ||
+      (message.role === "system" && Array.isArray(message.content) && !message.content.length));
+}
+
+// Hooks may mutate or retain their arguments. Only pass detached data, even
+// when a host's projection contains a non-cloneable extension.
+function hookInput(value) {
+  try { return structuredClone(value); }
+  catch { return JSON.parse(JSON.stringify(value)); }
+}
+
+// opt-in 的摘要约定继承：只影响被接管引擎的官方摘要请求。给 ctx.llm.stream 套一层，
+// 把宿主在末尾追加的压缩指令换成对端的指令；其余系统提示、工具、历史与路由不变。
+function summaryProfileContext(ctx, profile) {
+  if (!profile?.instruction) return ctx;
+  return summaryStreams(ctx, dispatch => async function* (options, ...args) {
+    let messages;
+    if (profile.replaceInstruction) {
+      try {
+        const original = options.messages;
+        const rewritten = structuredClone(await profile.replaceInstruction(hookInput(original), profile.instruction));
+        if (!validHookList(rewritten, validHookMessage) || rewritten.length !== original.length ||
+            original.at(-1)?.role !== "user" || rewritten.at(-1).role !== "user" ||
+            !rewritten.at(-1).content.every(block => block.type === "text") ||
+            !isDeepStrictEqual(rewritten.slice(0, -1), original.slice(0, -1))) throw new TypeError();
+        // Preserve the host's exact history and the instruction's source metadata.
+        messages = [...original.slice(0, -1), { ...original.at(-1), content: rewritten.at(-1).content }];
+      } catch {
+        ctx.logger?.warn?.("spine: invalid summary instruction hook, using the built-in replacement");
+        messages = undefined;
+      }
+    }
+    messages ??= replaceSummaryInstruction(options.messages, profile.instruction);
+    yield* dispatch({ ...options, messages }, ...args);
+  });
+}
+
+function usableSummary(blocks) {
+  return Array.isArray(blocks) && blocks.some((block) => {
+    if (typeof block === "string") return block.trim().length > 0;
+    if (!block || typeof block !== "object") return false;
+    if (typeof block.text === "string" && block.text.trim()) return true;
+    return Array.isArray(block.content) && block.content.some((part) => typeof part?.text === "string" && part.text.trim());
+  });
+}
+
+function replaceSummaryInstruction(messages, instruction) {
+  if (!Array.isArray(messages) || messages.length === 0) return messages;
+  const copy = [...messages];
+  const last = copy[copy.length - 1];
+  if (last?.role !== "user") return copy;
+  copy[copy.length - 1] = Object.freeze({
+    ...last,
+    content: Object.freeze([{ type: "text", text: instruction }]),
+  });
+  return copy;
 }
 
 // Headless hosts may not install the API modelSelection projection. Fold
@@ -2398,10 +2649,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   pendingCatchups = new Map();
   pendingCatchupJobs = new Set();
   pendingCuts = new Set();
-  pruneGuarded = false;
+  pruneHub = null;
   catalogCache = [];
   catalogPromise = null;
-  __originalPruneSession = null;
   disposed = false;
 
   get rawSeen() {
@@ -2556,6 +2806,34 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     this.registerLifecycle(this.ctx, true);
   }
 
+  // Untagged Cordis listeners receive scoped events too. Filter the host's
+  // callbacks before it touches overflowAgents/retries or checks a switch.
+  // Use a registration-only context, leaving the shared host and its listener
+  // order, disposers and version-specific retry protocol intact.
+  _registerAutomaticCompaction() {
+    const ctx = this.ctx;
+    const on = (name, listener, ...options) => ctx.on(name, (...args) => {
+      if (name === "session/event") {
+        if (!this.ownsSession(args[0])) return;
+      } else if (args[0]?.agent && !ownsAutomatic(this, args[0].agent)) {
+        return typeof args[1] === "function" ? args[1]() : undefined;
+      }
+      return listener(...args);
+    }, ...options);
+    const registration = Object.create(this, {
+      ctx: { value: Object.create(ctx, { on: { value: on } }) },
+      compactIfNeeded: { value: (...args) => this.compactIfNeeded(...args) },
+      compactPressure: { value: (...args) => this.compactPressure(...args) },
+    });
+    super._registerAutomaticCompaction.call(registration);
+  }
+
+  ownsSession(session) {
+    const agent = this.hostService("agents")?.get?.(session.id) ??
+      sessionAgents.get(session)?.deref() ?? liveAgentOf(this.sessionState.get(session.id));
+    return ownsAutomatic(this, agent, session);
+  }
+
   registerLifecycle(ctx, strictActivation) {
     try {
       this.archiveUpgrade = startArchiveUpgrade(shadowDirectory(), ctx.logger);
@@ -2606,7 +2884,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       });
       ctx.on("session/event", (session, event) => {
         try {
-          if (this.standDown?.()) {
+          if (this.standDown?.() || !this.ownsSession(session)) {
             this.sessionState.get(session.id)?.penro?.cancelCorrection();
             return;
           }
@@ -2650,7 +2928,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
                 const deadline = performance.now() + 4000;
                 for (let attempt = 0; ; attempt++) {
                   if (attempt && (shadowDirectory() !== root || this.tablesFor(session.id, false) !== bucket || bucket.retiredRawIds.has(id))) return;
-                  if (paused(state) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
+                  if (!this.ownsSession(session) || paused(state) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
                   const current = this.cachedCaptureFor(session, event);
                   const record = current && !current.retryable
                     ? this.pinCachedRaw(session, current) : this.captureOne(session, event);
@@ -2679,11 +2957,12 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         }
       });
       ctx.on("agent/created", ({ agent }) => {
-        if (this.standDown?.()) return;
+        sessionAgents.set(agent.session, new WeakRef(agent));
+        if (!ownsAutomatic(this, agent) || this.standDown?.()) return;
         this.stateFor(agent);
       });
       ctx.on("agent/status", ({ agent, status }) => {
-        if (status !== "idle" || !hybridSettings(this.liveConfig).localCut) return;
+        if (status !== "idle" || !ownsAutomatic(this, agent) || !hybridSettings(this.liveConfig).localCut) return;
         if (this.standDown?.()) return;
         const state = this.stateFor(agent);
         if (paused(state) || state.turnEndScheduled) return;
@@ -2699,9 +2978,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       });
       ctx.on("agent/pre-step", async (event, next) => {
         const { agent, signal } = event;
-        if (this.stateFor(agent).enabled === false) return next?.();
+        if (!ownsAutomatic(this, agent) || this.stateFor(agent).enabled === false) return next?.();
         await this.waitForMaintenance(agent, signal);
         if (typeof next !== "function") return;
+        if (!ownsAutomatic(this, agent)) return next();
         const settings = hybridSettings(this.liveConfig);
         // Order the admitted batch once, even in pure Penro mode. Let downstream
         // errors propagate and never mutate the claimed inbox or committed history.
@@ -2716,7 +2996,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         state.stepCheck = check;
         try {
           const decision = await admit();
-          if (decision?.kind === "enter" && check.cleared) {
+          if (decision?.kind === "enter" && check.cleared && ownsAutomatic(this, agent)) {
             try {
               await this.tryMidTurnCut(event, check.revision);
             } catch (error) {
@@ -2729,7 +3009,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         }
       }, { prepend: true });
       ctx.on("agent/turn-stopping", async ({ agent, signal, turn }) => {
-        await this.runTurnStoppingMaintenance(agent, signal, turn);
+        if (ownsAutomatic(this, agent)) await this.runTurnStoppingMaintenance(agent, signal, turn);
       });
     } catch (error) {
       if (strictActivation) throw error;
@@ -2932,7 +3212,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   startTurnMaintenance(agent, events = agent.session.snapshotEvents()) {
-    if (!hybridSettings(this.liveConfig).localCut) return false;
+    if (!ownsAutomatic(this, agent) || !hybridSettings(this.liveConfig).localCut) return false;
     if (this.standDown?.()) return;
     const state = this.stateFor(agent);
     if (paused(state)) return false;
@@ -3043,8 +3323,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   async runDriverMaintenance(agent, signal, turn, stepEndSeq) {
-    if (!hybridSettings(this.liveConfig).localCut) return false;
+    if (!ownsAutomatic(this, agent) || !hybridSettings(this.liveConfig).localCut) return false;
     const midTurn = stepEndSeq !== undefined;
+    const { session } = agent;
     if (this.standDown?.() || signal?.aborted) return;
     const state = this.stateFor(agent);
     if (paused(state)) return false;
@@ -3069,7 +3350,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       let observation, reservation;
       let outcome = false;
       try {
-        if (paused(state) || !hybridSettings(this.liveConfig).localCut) return false;
+        if (agent.session !== session || !ownsAutomatic(this, agent) || paused(state) || !hybridSettings(this.liveConfig).localCut) return false;
         const settings = readSettings(this.liveConfig);
         const events = agent.session.snapshotEvents();
         const start = latestTurnStart(events);
@@ -3092,15 +3373,18 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (events.length > CAPTURE_EVENT_BATCH) {
           catchup = this.scheduleCaptureCatchup(agent, events, settings, { freezeSnapshot: true });
         } else {
-          await this.flushPendingCaptures(agent.session);
-          this.captureNew(agent.session, events, settings);
+          await this.flushPendingCaptures(session);
+          if (agent.session !== session || !ownsAutomatic(this, agent)) return false;
+          this.captureNew(session, events, settings);
         }
         if (catchup?.promise && !catchup.finished) await catchup.promise;
+        if (agent.session !== session || !ownsAutomatic(this, agent)) return false;
         if (maintenanceAbort.signal.aborted) {
           markObservationCancelled(observation, "maintenance-aborted");
           return false;
         }
-        await this.flushPendingCaptures(agent.session);
+        await this.flushPendingCaptures(session);
+        if (agent.session !== session || !ownsAutomatic(this, agent)) return false;
         if (maintenanceAbort.signal.aborted) {
           markObservationCancelled(observation, "maintenance-aborted");
           return false;
@@ -3115,6 +3399,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           stoppingTurn,
           observation,
         });
+        if (!ownsAutomatic(this, agent, session)) return reservation.committed;
         if (!midTurn && outcome === true && (stoppingSeq !== undefined || stoppingStartSeq !== undefined)) {
           state.lastStoppingTurnEndSeq = stoppingSeq ?? -1;
           state.lastStoppingTurnStartSeq = stoppingStartSeq ?? -1;
@@ -3214,7 +3499,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   scheduleTurnEndMaintenance(agent, seq, boundaryEvent = null) {
-    if (!hybridSettings(this.liveConfig).localCut) return false;
+    if (!ownsAutomatic(this, agent) || !hybridSettings(this.liveConfig).localCut) return false;
     if (this.standDown?.()) return;
     const state = this.stateFor(agent);
     if (paused(state)) return false;
@@ -3226,7 +3511,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     state.turnEndScheduled = true;
     scheduleImmediate(async () => {
       state.turnEndScheduled = false;
-      if (paused(state) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
+      if (!ownsAutomatic(this, agent) || paused(state) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
       // `turn/end` is the host's persisted turn boundary.  Some CLI agents
       // expose `whenIdle()` but never resolve it after disposal, and DSH does
       // not emit a matching `agent/status=idle`.  Waiting here would hold the
@@ -3318,7 +3603,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   scheduleCaptureCatchup(agent, events, settings, options = {}) {
-    if (paused(this.sessionState?.get(sessionKey(agent))) || !hybridSettings(this.liveConfig).localCut) return { finished: true, progressed: false, retryRequested: false };
+    if (!ownsAutomatic(this, agent) || paused(this.sessionState?.get(sessionKey(agent))) || !hybridSettings(this.liveConfig).localCut) return { finished: true, progressed: false, retryRequested: false };
     this.pendingCatchups ||= new Map();
     this.pendingCatchupJobs ||= new Set();
     this.pendingCuts ||= new Set();
@@ -3382,7 +3667,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     scheduleImmediate(() => {
       task.scheduled = false;
       try {
-        if (paused(this.sessionState?.get(sessionKey(task.agent))) || task.finished || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
+        if (task.agent.session !== task.session || !ownsAutomatic(this, task.agent) ||
+            paused(this.sessionState?.get(sessionKey(task.agent))) || task.finished || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
           this.finishCaptureCatchup(task);
           return;
         }
@@ -3485,6 +3771,13 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     this.pendingCatchupJobs.delete(task.promise);
     task.resolve();
     if (this.disposed) return;
+    if ((task.session && task.agent.session !== task.session) || !ownsAutomatic(this, task.agent)) {
+      const state = this.sessionState?.get(task.key);
+      if (state && !state.maintenanceOwner && !state.maintenanceJob) {
+        state.turnEndPending = state.pendingMaintenance = state.warming = false;
+      }
+      return;
+    }
     if (task.failed) {
       const state = this.stateFor(task.agent);
       if (state.maintenanceOwner) {
@@ -3540,7 +3833,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   scheduleMaintenanceRetry(agent) {
-    if (paused(this.sessionState?.get(sessionKey(agent))) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
+    const { session } = agent;
+    if (!ownsAutomatic(this, agent) || paused(this.sessionState?.get(sessionKey(agent))) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) return;
     const state = this.stateFor(agent);
     if (state.maintenanceOwner) {
       state.turnEndPending = true;
@@ -3552,7 +3846,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     state.retryScheduled = true;
     scheduleImmediate(() => {
       state.retryScheduled = false;
-      if (paused(this.sessionState?.get(sessionKey(agent))) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
+      if (agent.session !== session || !ownsAutomatic(this, agent) || paused(this.sessionState?.get(sessionKey(agent))) || this.disposed || !hybridSettings(this.liveConfig).localCut || this.standDown?.()) {
         state.pendingMaintenance = false;
         state.retryRequestedDuringJob = null;
         state.warming = false;
@@ -3608,7 +3902,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   async finishTurn(agent, events, options = {}) {
-    if (!hybridSettings(this.liveConfig).localCut) return false;
+    const { session } = agent;
+    if (!ownsAutomatic(this, agent) || !hybridSettings(this.liveConfig).localCut) return false;
     const midTurn = options.stepEndSeq !== undefined;
     if (this.standDown?.()) {
       setObservationReason(options.observation, "stand-down");
@@ -3677,8 +3972,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (ev.length > CAPTURE_EVENT_BATCH) {
           catchup = this.scheduleCaptureCatchup(agent, ev, settings, { freezeSnapshot: true });
         } else {
-          await this.flushPendingCaptures(agent.session);
-          this.captureNew(agent.session, ev, settings);
+          await this.flushPendingCaptures(session);
+          if (agent.session !== session || !ownsAutomatic(this, agent)) return false;
+          this.captureNew(session, ev, settings);
         }
       }
       // Never enter the host's maintenance gate while another session's
@@ -3688,13 +3984,15 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       if (catchup?.promise && !catchup.finished) {
         if (options.maintenanceRetry || (!deferCapture && ev.length <= CAPTURE_EVENT_BATCH)) {
           await catchup.promise;
+          if (agent.session !== session || !ownsAutomatic(this, agent)) return false;
         } else {
           setObservationReason(observation, "capture-catchup-pending");
           outcome = null;
           return null;
         }
       }
-      await this.flushPendingCaptures(agent.session);
+      await this.flushPendingCaptures(session);
+      if (agent.session !== session || !ownsAutomatic(this, agent)) return false;
       const jobs = collectJobs(ev);
       const calls = indexToolCalls(ev);
       let enteredMaintenance = false;
@@ -3707,7 +4005,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const runMaintenance = options.stoppingTurn !== undefined ? (job) => job() : agent.runMaintenance.bind(agent);
         await runMaintenance(async (agentSignal) => {
           enteredMaintenance = true;
-          if (paused(state) || !hybridSettings(this.liveConfig).localCut) return;
+          if (agent.session !== session || !ownsAutomatic(this, agent) || paused(state) || !hybridSettings(this.liveConfig).localCut) return;
           if (this.standDown?.()) {
             stoodDown = true;
             setObservationReason(observation, "stand-down");
@@ -3766,8 +4064,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           // discoverable. Do not classify the first request as local merely
           // because catalogProviders() was called before the import settled.
           if (this.catalogPromise) await this.catalogPromise;
-          const resolved = guardedEngine(this, agent, ev);
-          if (!resolved) return;
+          if (agent.session !== session || !ownsAutomatic(this, agent) || this.appendOnlyGuard(agent)) return;
+          const resolved = this.engineFor(agent, ev);
           if (state.engine !== resolved.engine || state.engineSource !== resolved.source) {
             this.ctx.logger?.info?.(`spine engine=${resolved.engine} source=${resolved.source}`);
             state.engine = resolved.engine;
@@ -3789,14 +4087,15 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           const drain = local ? urgentLocal || (proxy && projected) : projected || last >= URGENT_TOKENS;
           const configuredTurnEndMinGain = settings.turnEndMinGain;
           const effectiveTurnEndMinGain = midTurn ? 0 :
-            turnEndGainFloor(agent, this.config, settings, last, state.maxTurnGrowth);
+            turnEndGainFloor(agent, this, settings, last, state.maxTurnGrowth);
           const maxRewriteRatio = !midTurn && cacheEconomicsActive && turnEndGainSetting(this.liveConfig) == null &&
-            roomToDefer(agent, this.config, settings, last, state.maxTurnGrowth) ? 8 : 0;
+            roomToDefer(agent, this, settings, last, state.maxTurnGrowth) ? 8 : 0;
           const gainGuardReason = maxRewriteRatio ? "cache-rewrite" : !configuredTurnEndMinGain ? "disabled" : midTurn ? "mid-turn" :
             !effectiveTurnEndMinGain ? "pressure-or-unverified-route" :
             proxy ? "proxy-cache" : local ? "explicit-local" : "cloud";
           this.recordDecision(state, {
             phase: "engine", trigger: midTurn ? "mid-turn" : "turn-end",
+            ...sessionPressureFields(this.config, agent.session),
             stepEndSeq: options.stepEndSeq ?? reservation?.seq,
             cacheEconomicsActive, appendOnlyGuard: false,
             configuredTurnEndMinGain, effectiveTurnEndMinGain, gainGuardReason, maxRewriteRatio,
@@ -3820,7 +4119,13 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             }
             let historicalRetryable = false;
             const turnEnd = !pass && (effectiveTurnEndMinGain || maxRewriteRatio)
-              ? { minGain: effectiveTurnEndMinGain, maxRewriteRatio, id: CompactionId(randomUUID()) } : null;
+              ? {
+                  minGain: effectiveTurnEndMinGain,
+                  maxRewriteRatio,
+                  keepRoundTokens: settings.keepRoundTokens,
+                  id: CompactionId(randomUUID()),
+                }
+              : null;
             const diagnostics = {};
             const chunk = selectNewestChunk(agent.session, measured, state.key, {
               performanceFix: this.hostService?.("ghostPerformanceFix"),
@@ -3928,6 +4233,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
                 midTurnBudget: budget, reservation, turnEnd,
                 afterCommittedCut: drainNotes.length > 0,
               });
+              if (agent.session !== session || !ownsAutomatic(this, agent)) return;
               if (committed === CUT_SKIPPED || !hybridSettings(this.liveConfig).localCut) break;
               if (committed === false) {
                 if (this.standDown?.()) {
@@ -4007,6 +4313,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           }
           if (!midTurn || drainNotes.length) {
             await this.ctx.sessions?.flush?.(agent.session);
+            if (!ownsAutomatic(this, agent, session)) return;
             this.rememberPrefix(agent);
           }
           if (!maintenanceFailed && !stoodDown) {
@@ -4105,6 +4412,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       return reason === "append-only" && options.afterCommittedCut ? CUT_SKIPPED : false;
     };
     const blocked = () => {
+      if (this.disposed || agent.session !== session || !ownsAutomatic(this, agent)) return "ownership-lost";
       if (state?.enabled === false) return "session-disabled";
       if (state?.frozen) return "frozen";
       if (!hybridSettings(this.liveConfig).localCut) return "local-cut-disabled";
@@ -4306,17 +4614,29 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const compactionId = options.turnEnd?.id ?? CompactionId(randomUUID());
     const source = spineCheckpointSource(compactionId, card.rawPaths || [], card.shadowFile);
     const localPointers = source.backupName ? checkpointPointers(compactionId, messages) : null;
-    if (options.turnEnd?.following) {
+    const usingFallbackFollowing = !options.turnEnd?.following && options.turnEnd?.maxRewriteRatio > 0 &&
+      Array.isArray(options.turnEnd?.fallbackFollowing);
+    const rawFollowing = options.turnEnd?.following ?? (usingFallbackFollowing ? options.turnEnd.fallbackFollowing : null);
+    if (rawFollowing) {
       const blocks = [{ type: "text", text: card.text }];
       if (localPointers) blocks.push(localPointers);
       const framed = this.ctx.tokenMeter.estimateMessage?.(makeSpineCheckpoint(blocks, source));
       const saved = chunk.tokens - framed;
-      const batch = projectedDrain(options.totalTokens, chunk, saved, options.turnEnd.following);
+      const stopAfterOpening = usingFallbackFollowing && (!options.drain ||
+        (Number.isSafeInteger(options.turnEnd.keepRoundTokens) && options.totalTokens - saved <= options.turnEnd.keepRoundTokens));
+      const following = stopAfterOpening ? [] : rawFollowing;
+      const batch = projectedDrain(options.totalTokens, chunk, saved, following);
       if (Number.isSafeInteger(framed) && framed > 0 && saved > 0 && lowGainBatch(batch, options.turnEnd)) {
         state.approvedCard = null;
         this.recordDecision(state, {
           phase: "cut-skip", trigger: "turn-end", reason: "turn-end-low-gain",
-          totalTokens: options.totalTokens, tokens: chunk.tokens, ...batch, drain: options.drain,
+          totalTokens: options.totalTokens, tokens: chunk.tokens, ...batch,
+          ...(usingFallbackFollowing ? {
+            plannedCuts: null,
+            rewriteBound: true,
+            residualBound: stopAfterOpening ? 0 : (options.turnEnd.residualBound || 0),
+          } : {}),
+          drain: options.drain,
         });
         return CUT_SKIPPED;
       }
@@ -4533,8 +4853,16 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           surfaceOp: { op: "replace", startSeq: chunk.start, endSeq: chunk.end },
           sourceEventSeqs: localPrune ? [priceEvent.seq, ...shadowedSeqs] : [startEvent.seq, priceEvent.seq, ...shadowedSeqs],
         };
+        // Appending lifecycle events may synchronously rebind a preset.
+        if (this.disposed || agent.session !== session || !ownsAutomatic(this, agent)) {
+          if (started) session.append("compaction/end", { ...lifecycle, error: "ownership-lost" });
+          return skip("ownership-lost");
+        }
         if (deterministic) appendCutCheckpoint(session, checkpointMessage, replacement);
-        else session.append("user/message", checkpointMessage, replacement);
+        else withPendingNativeCompaction(session, () => {
+          session.append("user/message", checkpointMessage, replacement);
+          recordNativeCompaction(state, session);
+        });
         replaced = true;
         if (options.reservation) options.reservation.committed = true;
         try {
@@ -4549,7 +4877,6 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               chunkStart: chunk.start, chunkEnd: chunk.end, removedTokens: chunk.tokens, summaryTokens: framedTokens,
             }, session);
           } else {
-            if (state) state.nativeCompactions = (state.nativeCompactions ?? 0) + 1;
             state?.penro?.onNativeCompacted?.(session);
           }
         } catch {
@@ -4633,7 +4960,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   // A switch can bypass compactIfNeeded. Scope both paths to a fresh
   // operation signal, even when concurrent agents share the caller signal.
   async compactPressure(agent, header, signal, requireBelowThreshold, summaryPaused = false) {
-    if (this.standDown?.()) return null;
+    if (!ownsAutomatic(this, agent) || this.standDown?.()) return null;
     this.ensurePruneGuard();
     const target = requireBelowThreshold ? modelRoute(header?.config) : undefined;
     if (requireBelowThreshold && !target) throw new Error("spine: incomplete model switch target");
@@ -4659,22 +4986,70 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
   }
 
+  // Basic commits its own checkpoints inside the host transaction. Guard the
+  // awaited dependency itself so ownership loss also stops manual compaction
+  // and recovery retries, without changing the host's transaction lifecycle.
+  regionDependencies() {
+    const dependencies = super.regionDependencies();
+    let owner, session;
+    const assertOwner = () => {
+      if (owner) assertCompactionOwner(this, owner, session);
+    };
+    const { meter } = dependencies;
+    return {
+      ...dependencies,
+      // Basic yields once more before its final synchronous stability check.
+      // Retain the real service receiver and scope the check to this transaction.
+      meter: Object.create(meter, {
+        estimateMessage: { value: meter.estimateMessage.bind(meter) },
+        measure: { value: (...args) => {
+          assertOwner();
+          return meter.measure(...args);
+        } },
+      }),
+      summarize: async (input, agent, signal) => {
+        owner = agent;
+        session = agent.session;
+        assertOwner();
+        try {
+          return await dependencies.summarize(input, agent, signal);
+        } finally {
+          assertOwner();
+        }
+      },
+      recover: (error, agent, ...args) => ownsCompaction(this, agent, session) && dependencies.recover(error, agent, ...args),
+    };
+  }
+
   // Detached host sessions need not emit session/event. A failed flush can
   // still leave the replacement visible, so check the generation in finally.
   async commitOfficialRegion(start, end, agent, signal, options) {
+    // On 0.4 the region wrapper re-enters compactRange with host options.
+    // Count only that inner write, even for direct region callers.
+    if (options === undefined && typeof super.compactRange === "function")
+      return super.compactRegion(start, end, agent, signal);
+    return this.trackNativeReplacement(agent, () => options === undefined
+      ? super.compactRegion(start, end, agent, signal)
+      : super.compactRange(start, end, agent, options, signal));
+  }
+
+  trackNativeReplacement(agent, commit) {
     const { session } = agent;
-    const generation = session.surface.contentGeneration;
-    try {
-      return options === undefined
-        ? await super.compactRegion(start, end, agent, signal)
-        : await super.compactRange(start, end, agent, options, signal);
-    } finally {
-      if (generation !== session.surface.contentGeneration) {
-        const state = this.sessionState.get(session.id);
-        if (state) state.nativeCompactions = (state.nativeCompactions ?? 0) + 1;
-        state?.penro?.onNativeCompacted?.(session);
+    return withPendingNativeCompaction(session, async () => {
+      assertCompactionOwner(this, agent, session);
+      const generation = session.surface.replaceGeneration;
+      const release = guardOfficialCommit(this, agent, session);
+      try {
+        return await commit();
+      } finally {
+        release();
+        if (session.surface.replaceGeneration > generation) {
+          const state = this.sessionState.get(session.id);
+          recordNativeCompaction(state, session);
+          state?.penro?.onNativeCompacted?.(session);
+        }
       }
-    }
+    });
   }
 
   // From 0.4 pressure and manual requests call compactRange directly.
@@ -4699,6 +5074,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   async checkSwitchBudget(agent, header, signal, context, error) {
     const { target } = context;
     const { session } = agent;
+    assertCompactionOwner(this, agent, session);
     const seq = session.seq;
     let info;
     try {
@@ -4711,6 +5087,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     // A concurrent write (including a new compaction lock) invalidates the
     // exhaustion decision while the target capacity is being resolved.
     if (agent.session !== session || session.seq !== seq) throw error;
+    assertCompactionOwner(this, agent, session);
     const contextWindow = info?.context?.contextWindow;
     const reserved = header?.config?.maxTokens ?? info?.defaultMaxTokens ?? 0;
     if (!Number.isInteger(contextWindow) || contextWindow <= 0 ||
@@ -4738,6 +5115,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           delete context.tightening;
         }
         signal.throwIfAborted();
+        assertCompactionOwner(this, agent, session);
         measurement = measure();
       }
     }
@@ -4790,8 +5168,54 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     return this.providerRoute(agent, target);
   }
 
+  // The host resolves policy before it reads model capacity. Scope the
+  // adjusted config to this pressure operation and reuse the exact capacity
+  // that justified it. Other agents and recovery requests keep their budgets.
+  async protectedPressureReceiver(agent, target, signal, state) {
+    const defaults = implicitPressureDefaults(this, target);
+    if (!defaults) return this;
+
+    const { session } = agent;
+    const { provider, model } = target;
+    const llm = this.ctx.llm;
+    const info = await llm.resolveModelInfo(provider, model, signal);
+    signal.throwIfAborted();
+    const current = session.requestHeader()?.config;
+    if (session !== agent.session || !sameRoute(current, target) || current.maxTokens !== target.maxTokens ||
+        !ownsAutomatic(this, agent)) return null;
+    const window = info?.context?.contextWindow;
+    const reserve = target.maxTokens ?? info?.defaultMaxTokens ?? 0;
+    const base = pressureFields(this.config, target, window, reserve);
+    const config = effectivePressureConfig(this, agent, defaults, base, window);
+    if (config !== this.config) {
+      try {
+        this.recordDecision(state, {
+          phase: "official-compaction", trigger: "pressure", result: "adjusted",
+          reason: "protected-replay-headroom", previousThresholdTokens: base.thresholdTokens,
+          previousHeadroomTokens: base.headroomTokens, ...pressureFields(config, target, window, reserve),
+        });
+      } catch { /* Diagnostic failure must not change compaction. */ }
+    }
+    let priced = false;
+    const resolveModelInfo = (p, m, ...args) => {
+      if (!priced && p === provider && m === model) {
+        priced = true;
+        return Promise.resolve(info);
+      }
+      return llm.resolveModelInfo(p, m, ...args);
+    };
+    const scoped = Object.create(llm, { resolveModelInfo: { value: resolveModelInfo } });
+    const original = Symbol.for("cordis.original");
+    return Object.create(this, {
+      [original]: { value: this[original] ?? this },
+      config: { value: config },
+      adjustedPressure: { value: config !== this.config },
+      ctx: { value: Object.create(this.ctx, { llm: { value: scoped } }) },
+    });
+  }
+
   async compactIfNeeded(agent, trigger, signal) {
-    if (this.standDown?.()) return null;
+    if (!ownsAutomatic(this, agent) || this.standDown?.()) return null;
     const state = this.stateFor(agent);
     const session = agent.session;
     const target = trigger === "pressure" ? session.requestHeader?.()?.config : undefined;
@@ -4800,6 +5224,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!signal?.aborted && target && backoff && backoff.generation === generation && Date.now() < backoff.until) {
       const answered = this.answeredRoute == null ? undefined :
         (await this.answeredRoute).stateOf(session);
+      if (!ownsCompaction(this, agent, session)) return null;
       if (!signal?.aborted && Date.now() < backoff.until && state.officialPressureBackoff === backoff &&
           session.surface?.replaceGeneration === generation) {
         const selected = this.summaryRoute(agent, signal, answered);
@@ -4814,7 +5239,16 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (target) this.officialPressureRequests.add(owned.signal);
     this.pinLiveAgent(state, agent);
     try {
-      const result = await super.compactIfNeeded(agent, trigger, owned.signal);
+      const receiver = modelRoute(target)
+        ? await this.protectedPressureReceiver(agent, target, owned.signal, state) : this;
+      if (!receiver || !ownsCompaction(this, agent, session)) return null;
+      const result = await super.compactIfNeeded.call(receiver, agent, trigger, owned.signal);
+      if (result !== null && target) {
+        try {
+          this.recordDecision(state, { phase: "official-compaction", trigger, result: "committed",
+            ...sessionPressureFields(receiver.config, session) });
+        } catch { /* The replacement is already committed. */ }
+      }
       state.reportedPressureConfigError = undefined;
       // Authorize only this exact pre-step after a successful host no-op.
       const check = state.stepCheck;
@@ -4879,12 +5313,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   async compactNow(agent, signal, sourceCommandId) {
-    if (this.standDown?.()) return null;
+    if (!ownsCompaction(this, agent, agent.session)) return null;
     const state = this.sessionState.get(sessionKey(agent));
     this.pinLiveAgent(state, agent);
     const owned = this.ownedSignal(signal);
     try {
-      return await super.compactNow(agent, owned.signal, sourceCommandId);
+      // Prior to 0.4 manual compaction bypasses both region hooks.
+      const commit = () => super.compactNow(agent, owned.signal, sourceCommandId);
+      return await (typeof super.compactRange === "function" ? commit() : this.trackNativeReplacement(agent, commit));
     } finally {
       this.unpinLiveAgent(state);
       owned.dispose?.();
@@ -4919,7 +5355,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   // once, including any usage anchor, and compare both possible appends.
   avoidsGuardedPressure(agent, request, original, preview) {
     if (!this.config.auto || !request) return false;
-    const limit = routePressureLimit(agent, this.config, request);
+    const limit = routePressureLimit(agent, this, request);
     if (!(limit > 0) || !this.appendOnlyGuard(agent)) return false;
     const used = this.ctx.tokenMeter.measure(agent.session).totalTokens;
     return Number.isSafeInteger(used) && used >= 0 && used + original >= limit && used + preview < limit;
@@ -6250,73 +6686,86 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   ensurePruneGuard() {
-    if (this.standDown?.()) return;
-    if (this.pruneGuarded) return;
-    let pruner;
+    if (this.disposed || this.standDown?.()) return;
+    const engine = this[cordisOriginal] ?? this;
+    let service;
     try {
-      pruner = this.ctx.get("toolResultPruner");
+      service = this.ctx.get("toolResultPruner");
     } catch {
       return;
     }
-    if (!pruner?.pruneSession) return;
-    pruner.__spineEngine = this;
-    if (pruner.pruneSession.__spineGuarded) {
-      this.pruneGuarded = true;
-      return;
+    const pruner = service?.[cordisOriginal] ?? service;
+    if (engine.pruneHub) {
+      if (engine.pruneHub.pruner === pruner) return;
+      engine.restorePruneGuard();
     }
-    this.__originalPruneSession = pruner.pruneSession;
-    const original = pruner.pruneSession.bind(pruner);
-    function guarded(session) {
-      const engine = pruner.__spineEngine;
-      try {
-        if (engine.standDown?.()) return;
-        const key = session?.id || DEFAULT_KEY;
-        if ((engine.inflightSessionSaves?.get(key) || 0) > 0) {
-          throw new Error("spine: shadow save in progress; prune deferred");
-        }
-        // Without local checkpoints the host owns pruning. Penro uses its own vault.
-        if (engine.sessionState?.get(key)?.enabled === false || !hybridSettings(engine.liveConfig).localCut) return original(session);
-        engine.captureSession(session);
-        const visibleIds = engine.surfaceToolIds(session);
-        const shadow = shadowDirectory();
-        if (visibleIds.length && existsSync(shadow)) {
-          return withShadowRoot(shadow, () => {
-            const verified = engine.rawVerifiedSet(session);
-            for (const id of visibleIds) {
-              if (!verified.has(id)) continue;
-              const cached = engine.rawSeen.get(engine.rawKey(session, id));
-              if (cached?.ok && cached.path) {
-                if (!recordSessionRawPin(dirname(cached.path), basename(cached.path), shadow)) {
-                  throw new Error("spine: raw protection unavailable");
-                }
-              }
+    if (typeof pruner?.pruneSession !== "function") return;
+    let hub = pruneHubs.get(pruner);
+    if (!hub) {
+      const original = pruner.pruneSession;
+      const engines = new Set();
+      function guarded(session, ...args) {
+        // Headless sessions may have no bound service. In that case every
+        // applicable guard must agree, and the host still prunes only once.
+        let owner;
+        try {
+          const candidates = engines.values();
+          const next = () => {
+            for (let item = candidates.next(); !item.done; item = candidates.next()) {
+              owner = item.value;
+              if (!owner.disposed && owner.ownsSession(session)) return owner.guardPrune(session, next);
             }
-            return runPruneAfterCapture(visibleIds, verified, () => original(session));
-          });
+            return original.call(pruner, session, ...args);
+          };
+          return next();
+        } catch (error) {
+          owner?.ctx.logger?.warn?.(`spine: prune skipped: ${error instanceof Error ? error.message : String(error)}`);
         }
-        return runPruneAfterCapture(visibleIds, engine.rawVerifiedSet(session), () => original(session));
-      } catch (error) {
-        engine.ctx.logger?.warn?.(`spine: prune skipped: ${error instanceof Error ? error.message : String(error)}`);
       }
+      guarded.__spineGuarded = true;
+      hub = { engines, pruner, guarded, original };
+      pruner.pruneSession = guarded;
+      pruneHubs.set(pruner, hub);
     }
-    guarded.__spineGuarded = true;
-    pruner.pruneSession = guarded;
-    this.pruneGuarded = true;
+    hub.engines.add(engine);
+    engine.pruneHub = hub;
+  }
+
+  guardPrune(session, next) {
+    if (this.standDown?.()) return;
+    const key = session?.id || DEFAULT_KEY;
+    if ((this.inflightSessionSaves?.get(key) || 0) > 0) {
+      throw new Error("spine: shadow save in progress; prune deferred");
+    }
+    // Without local checkpoints the host owns pruning. Penro uses its own vault.
+    if (this.sessionState?.get(key)?.enabled === false || !hybridSettings(this.liveConfig).localCut) return next();
+    this.captureSession(session);
+    const visibleIds = this.surfaceToolIds(session);
+    const shadow = shadowDirectory();
+    const verify = () => {
+      const verified = this.rawVerifiedSet(session);
+      return runPruneAfterCapture(visibleIds, verified, () => {
+        for (const id of visibleIds) {
+          const cached = this.rawSeen.get(this.rawKey(session, id));
+          if (cached?.ok && cached.path && !recordSessionRawPin(dirname(cached.path), basename(cached.path), shadow)) {
+            throw new Error("spine: raw protection unavailable");
+          }
+        }
+        return next();
+      });
+    };
+    return visibleIds.length && existsSync(shadow) ? withShadowRoot(shadow, verify) : verify();
   }
 
   restorePruneGuard() {
-    let pruner = null;
-    try {
-      pruner = this.ctx.get("toolResultPruner");
-    } catch {
-      pruner = null;
-    }
-    if (pruner && pruner.__spineEngine === this && this.__originalPruneSession && pruner.pruneSession?.__spineGuarded) {
-      pruner.pruneSession = this.__originalPruneSession;
-      delete pruner.__spineEngine;
-    }
-    this.__originalPruneSession = null;
-    this.pruneGuarded = false;
+    const engine = this[cordisOriginal] ?? this;
+    const hub = engine.pruneHub;
+    if (!hub) return;
+    engine.pruneHub = null;
+    hub.engines.delete(engine);
+    if (hub.engines.size) return;
+    if (hub.pruner.pruneSession === hub.guarded) hub.pruner.pruneSession = hub.original;
+    pruneHubs.delete(hub.pruner);
   }
 
   clearSessionTables() {
@@ -6575,6 +7024,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       const block = { type: "text", text };
       return { summary: [block], provider: "local", model: "spine-extract", rawOutput: [block] };
     }
+    const { session } = agent;
+    assertCompactionOwner(this, agent, session);
     let officialShadowFile = "";
     let officialPendingRegistered = false;
     let officialSaved = false;
@@ -6621,10 +7072,12 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       }
     }
     try {
+      assertCompactionOwner(this, agent, session);
       let officialResult;
       if (process.env.SPINE_THUNDER !== "1") {
         const estimatedInputTokens = this.estimateOfficialSummaryInput(input.messages);
         const windowLimit = await this.officialSummaryWindow(agent, signal);
+        assertCompactionOwner(this, agent, session);
         let slimmed = false;
         const preSlim = () => {
     if (!officialSaved || !shadowBackupExists(officialShadowFile)) {
@@ -6635,11 +7088,12 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         };
         const officialInput = estimatedInputTokens > Math.floor(windowLimit * 0.82) ? preSlim() : input;
         try {
-          officialResult = await this.summarizeOfficial(officialInput, agent, signal);
+          officialResult = await this.summarizeOfficial(officialInput, agent, signal, session);
         } catch (error) {
           signal?.throwIfAborted();
+          assertCompactionOwner(this, agent, session);
           if (slimmed || estimatedInputTokens <= 64_000 || !this.officialSummaryOverflow(error)) throw error;
-          officialResult = await this.summarizeOfficial(preSlim(), agent, signal);
+          officialResult = await this.summarizeOfficial(preSlim(), agent, signal, session);
         }
       } else {
         const joined = input.messages.map(messageText).join("\n\n");
@@ -6651,7 +7105,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           prefixTokens: state.lastPrefixTokens || 0,
         });
         if (mode === "attach") {
-          officialResult = await this.summarizeOfficial(input, agent, signal);
+          officialResult = await this.summarizeOfficial(input, agent, signal, session);
         } else {
           const users = input.messages.filter((message) => (message?.role ?? message?.message?.role) === "user");
           const taskLine = messageText(users.at(-1) || input.messages.at(-1)).slice(0, 500);
@@ -6664,12 +7118,31 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           officialResult = await this.summarizeOfficial({
             ...input,
             messages: [{ role: "user", content: [{ type: "text", text: slim }] }],
-          }, agent, signal);
+          }, agent, signal, session);
         }
       }
-    if (officialSaved && shadowBackupExists(officialShadowFile)) {
+      assertCompactionOwner(this, agent, session);
+      if (officialSaved && shadowBackupExists(officialShadowFile)) {
         state.lastCardPath = officialShadowFile;
         officialCompleted = true;
+        const match = /^official-(\d+-[a-f0-9]{8})\.txt$/.exec(basename(officialShadowFile));
+        if (match && officialResult && Array.isArray(officialResult.summary) && officialResult.summary.length) {
+          const officialTarget = `official:${match[1]}`;
+          const alreadyTagged = officialResult.summary.some((block) => {
+            const text = typeof block === "string" ? block : typeof block?.text === "string" ? block.text : "";
+            return text.includes(`[shadow:${officialTarget}]`);
+          });
+          if (!alreadyTagged) {
+            const pointerText = [
+              `[shadow:${officialTarget}]`,
+              `[Live Compact official backup: verbatim pre-compaction context (including initial task definitions, codebooks, schemas, and constraints) is archived as ${officialTarget}. Call live_compact_context {"action":"read","target":"${officialTarget}","query":"..."} to recover exact original details. Never invent or redefine missing codebooks, schemas, or mappings—read the archive or ask the user/parent agent.]`,
+            ].join("\n");
+            officialResult = {
+              ...officialResult,
+              summary: [...officialResult.summary, { type: "text", text: pointerText }],
+            };
+          }
+        }
       }
       return officialResult;
     } finally {
@@ -6700,9 +7173,19 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
 
   async officialSummaryWindow(agent, signal) {
     signal?.throwIfAborted();
+    const { session } = agent;
+    const fallback = 1_048_576;
+    let answered;
+    if (this.answeredRoute != null) {
+      try {
+        answered = (await this.answeredRoute).stateOf(session);
+      } catch {
+        signal?.throwIfAborted();
+        return fallback;
+      }
+      assertCompactionOwner(this, agent, session);
+    }
     try {
-      const answered = this.answeredRoute == null ? undefined :
-        (await this.answeredRoute).stateOf(agent.session);
       const selected = this.summaryRoute(agent, signal, answered);
       const route = selected ?? summaryTarget(this.config,
         modelRoute(answered) ?? modelRoute(agent.session.requestHeader?.()?.config) ?? modelRoute(agent.options));
@@ -6715,7 +7198,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     } catch (error) {
       signal?.throwIfAborted();
     }
-    return 1_048_576;
+    return fallback;
   }
 
   preSlimOfficialInput(input, state, estimatedInputTokens, windowLimit) {
@@ -6760,43 +7243,73 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     return false;
   }
 
-  async summarizeOfficial(input, agent, signal) {
+  // opt-in：只有配置了 summaryProfile（由 presetEngines 接管写入）才加载对端摘要约定。
+  // 默认未配置时立即得到 null，后续路径与原实现一致。
+  summaryProfile() {
+    if (this.peerSummaryProfile !== undefined) return this.peerSummaryProfile;
+    const { summaryProfile: specifier } = configSnapshot(this.liveConfig);
+    this.peerSummaryProfile = specifier
+      ? loadSummaryProfile(specifier).then((profile) => {
+          if (!profile) this.ctx.logger?.warn?.(`spine: 摘要约定 ${specifier} 不可用，沿用宿主原生摘要指令。`);
+          return profile;
+        }, (error) => {
+          this.ctx.logger?.warn?.(`spine: 摘要约定 ${specifier} 加载失败，沿用宿主原生摘要指令。${error instanceof Error ? error.message : String(error)}`);
+          return null;
+        })
+      : Promise.resolve(null);
+    return this.peerSummaryProfile;
+  }
+
+  async summarizeOfficial(input, agent, signal, session = agent.session) {
+    const assertOwner = () => assertCompactionOwner(this, agent, session);
+    assertOwner();
     this.recordDecision(this.stateFor(agent), { phase: "official-summary", result: "started" });
     signal?.throwIfAborted();
     const answered = this.answeredRoute == null ? undefined :
       (await this.answeredRoute).stateOf(agent.session);
     signal?.throwIfAborted();
+    assertOwner();
     const selected = this.summaryRoute(agent, signal, answered);
     // On a switch we only need failure identity. Ordinary pressure also
     // needs the effective endpoint for the next backoff decision.
     const route = this.pressureContexts.get(signal)?.target ??
       (this.officialPressureRequests.has(signal) ? this.pressureSummaryRoute(agent, selected, answered) : null);
     let result;
+    const profile = await this.summaryProfile();
+    assertOwner();
     try {
+      // Guard both stream entry points even when Basic owns the capacity check.
+      // The instruction hook runs first, then pricing and the final owner check.
+      const checkCapacity = this.adjustedPressure || (selected && this.answeredRoute != null);
+      const ctx = guardedSummaryContext(this.ctx, selected, assertOwner, checkCapacity);
+      const overrides = { ctx: { value: summaryProfileContext(ctx, profile) } };
       if (selected) {
-        // The host reads instance-owned projections, including answeredRoute.
-        // Override only this call. Concurrent agents share the live engine.
         const config = { ...this.config, modelPolicies: [], maxTokens: selected.maxTokens,
           minSummaryTokens: selected.minSummaryTokens,
           summarizationProvider: selected.provider, summarizationModel: selected.model };
-        const ctx = this.answeredRoute == null ? this.ctx : guardedSummaryContext(this.ctx, selected);
-        const receiver = Object.create(this, { config: { value: config }, ctx: { value: ctx } });
-        result = await super.summarize.call(receiver, input, agent, signal);
-      } else {
-        result = await super.summarize(input, agent, signal);
+        overrides.config = { value: config };
       }
+      result = await super.summarize.call(Object.create(this, overrides), input, agent, signal);
+      assertOwner();
     } catch (error) {
-      if (route && error instanceof Error) this.officialSummaryFailures.set(error, route);
+      if (route && error instanceof Error && ownsCompaction(this, agent, session)) {
+        this.officialSummaryFailures.set(error, route);
+      }
       throw error;
     }
-    const blocks = Array.isArray(result?.summary) ? result.summary : [];
-    const usable = blocks.some((block) => {
-      if (typeof block === "string") return block.trim().length > 0;
-      if (!block || typeof block !== "object") return false;
-      if (typeof block.text === "string" && block.text.trim()) return true;
-      return Array.isArray(block.content) && block.content.some((part) => typeof part?.text === "string" && part.text.trim());
-    });
-    if (!usable) {
+    // 沿用对端的输出整理（例如剥掉 <analysis> 只留 <summary>），再做本插件的可用性检查。
+    if (profile?.extract && Array.isArray(result?.summary)) {
+      try {
+        const summary = structuredClone(await profile.extract(hookInput(result.summary)));
+        if (!validHookList(summary, validHookBlock) ||
+            !usableSummary(summary.filter(block => block.type === "text"))) throw new TypeError();
+        result = { ...result, summary };
+      } catch {
+        this.ctx.logger?.warn?.("spine: invalid summary extraction hook, keeping the host summary");
+      }
+      assertOwner();
+    }
+    if (!usableSummary(result?.summary)) {
       this.recordDecision(this.stateFor(agent), { phase: "official-summary", result: "empty" });
       this.ctx.logger?.warn?.("spine: official summarizer returned no usable summary; leaving the span untouched");
       const error = new Error("spine: official summarizer returned no usable summary");

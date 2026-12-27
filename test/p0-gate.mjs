@@ -42,7 +42,7 @@ import {
   writeShadowOwner,
 } from "../shadow.js";
 import { windowsAclCall } from "./helpers/windows-acl.mjs";
-import { DEFAULTS, readSettings } from "../settings.js";
+import { DEFAULTS, configSnapshot, readSettings } from "../settings.js";
 import shellEntry from "../shell.js";
 
 const failures = [];
@@ -491,12 +491,17 @@ function filesUnder(dir) {
 
 function withShadowRoot(fn) {
   const root = mkdtempSync(join(tmpdir(), "spine-p0-"));
+  // These permission checks exercise real files, including partial writes.
+  const sqlite = process.env.SPINE_SQLITE;
+  process.env.SPINE_SQLITE = "0";
   const previous = process.env.SPINE_SHADOW_DIR;
   process.env.SPINE_SHADOW_DIR = root;
 
   try {
     return fn(root);
   } finally {
+    if (sqlite === undefined) delete process.env.SPINE_SQLITE;
+    else process.env.SPINE_SQLITE = sqlite;
     if (previous === undefined) delete process.env.SPINE_SHADOW_DIR;
     else process.env.SPINE_SHADOW_DIR = previous;
 
@@ -846,6 +851,14 @@ check("p0-17 config beats env beats default", () => {
   assert.equal(readSettings({}, {}).pointerTokens, DEFAULTS.chunkMax);
   assert.equal(readSettings({ chunkMax: 40000 }, {}).pointerTokens, 40000);
   assert.equal(readSettings({ chunkMax: 40000, pointerTokens: 7000 }, {}).pointerTokens, 7000);
+});
+
+check("p0-17 optional policy arrays preserve absence and explicit empty resets", () => {
+  const absent = configSnapshot(shellEntry.Config({}));
+  for (const key of ["modelPolicies", "statelessResponsesRoutes", "presetEngines"]) {
+    assert.equal(Object.hasOwn(absent, key), false, key);
+    assert.deepEqual(configSnapshot(shellEntry.Config({ [key]: [] }))[key], [], key);
+  }
 });
 
 if (failures.length) {

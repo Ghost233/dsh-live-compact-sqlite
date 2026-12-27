@@ -12,12 +12,11 @@ import {
   POLICY_PRIORS, computeBashIngressThreshold, measuredPreviewFloorBase, shouldOffloadMeasuredIngress,
 } from "./penro-policy.js";
 import { collectReadTargets, readTargets, ptcDispatches } from "./penro-read-targets.js";
+import { readIngress } from "./penro-ingress-kind.js";
 
 const excluded = new Set([
   "live_compact_context", "edit", "write", "todo_write", "subagent_run", "job_kill", "job_list",
 ]);
-const reads = new Set(["read", "read_file", "view", "fs_read", "str_replace_editor"]);
-const ptcReads = new Set(["read", "read_file", "view", "fs_read"]);
 const MAX_TRACKED_OFFLOADS = 256;
 const stockDiagnostic = /error\b|exception\b|\b(?:fail(?:ed)?|fatal|panic:|traceback|TS\d+|HTTP [45]\d\d)/i;
 const ansi = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
@@ -307,23 +306,6 @@ function shellExitMarker(name, result, text) {
 }
 
 const searches = new Set(["grep", "glob", "fs_search", "ls"]);
-const opsReads = new Set(["ops_inspect_local_file", "ops_read_files", "ops_read_table", "ops_read_docx", "ops_read_pdf"]);
-const extended = new Set([...ptcReads, ...opsReads, "grep", "glob", "mcp__openviking__read", "mcp__openviking__find"]);
-
-function completedReads(events) {
-  const pending = new Map(), seen = new Set();
-  for (const { type, data } of events) {
-    const { name, subCallId: id } = data;
-    if (!extended.has(name) || !id || data.error || data.isError) return false;
-    if (type === "tool/ptc-dispatch-start") {
-      if (seen.has(id)) return false;
-      seen.add(id);
-      pending.set(id, name);
-    } else if (data.isError !== false || pending.get(id) !== name || !pending.delete(id)) return false;
-  }
-  return seen.size > 0 && pending.size === 0;
-}
-
 // A pressure exception may only shorten a new, successful text result. For
 // PTC use the outer result and require evidence of completed searches only.
 function pressureCandidate(exec, result, text, dispatches) {
@@ -358,9 +340,7 @@ export function offload(engine, exec, result, controller, settings) {
   if (paused(controller.state)) return;
   const { name, callId, agent } = exec;
   const dispatches = name === "run_code" ? ptcDispatches(agent?.session, callId) : [];
-  const read = reads.has(name) || (settings.extendedReads
-    ? result.isError === false && (opsReads.has(name) || completedReads(dispatches))
-    : dispatches.length > 0 && dispatches.every(event => ptcReads.has(event.data.name)));
+  const read = readIngress(exec, result, dispatches, settings.extendedReads);
   if (
     controller.sealed(exec) ||
     !settings.ingressOffload ||

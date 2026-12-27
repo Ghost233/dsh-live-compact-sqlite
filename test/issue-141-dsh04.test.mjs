@@ -21,7 +21,7 @@ const both = schemaFor("compactionRetries", "maxOverflowRetries");
 test("tighter switch range bypasses pressure re-entry and resets native state once", async (t) => {
   const signal = new AbortController().signal;
   const context = { target: { provider: "fixture", model: "next" } };
-  const surface = { nodes: [1, 2], contentGeneration: 0 };
+  const surface = { nodes: [1, 2], contentGeneration: 0, replaceGeneration: 0 };
   const session = {
     id: "switch", seq: 3, surface,
     eventAt: (seq) => ({ seq, type: "user/message", data: { source: { kind: "user" } } }),
@@ -47,6 +47,7 @@ test("tighter switch range bypasses pressure re-entry and resets native state on
     assert.equal(engine.pressureContexts.get(signal).target, context.target);
     assert.equal(context.retained, undefined, "must not select or guard the tighter span a second time");
     surface.contentGeneration++;
+    surface.replaceGeneration++;
     return "committed";
   });
   const result = await engine.checkSwitchBudget({ session }, {}, signal, context, new Error("above threshold"));

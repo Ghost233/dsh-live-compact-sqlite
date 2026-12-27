@@ -4,9 +4,24 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendDecision, clearSessionCutPending, discardUnpublishedCut, listPluginShadows, listShadowEntries, rotateShadow, saveShadowTransaction } from "../shadow.js";
-import { archiveBatch } from "../penro-vault.js";
+import { archiveBatch, readArchive } from "../penro-vault.js";
 import { markSqliteStoreReady, openSqliteStore, closeAllSqliteStores } from "../sqlite-store.js";
 import { activateArchives, archiveUsage, archiveRead, archiveStat, archivePut } from "../sqlite-archive.js";
+
+test("official checkpoint recall reads SQLite and rejects an unverified marker", t => {
+  const {dir, save} = setup(t);
+  const id = "1798280000000-a1b2c3d4";
+  const name = `official-${id}.txt`;
+  assert.ok(save(name, "# spine-session current\nSQLite evidence\n").ok);
+  assert.equal(existsSync(join(dir, name)), false);
+  const target = `official:${id}`;
+  const events = [{type:"compaction/summary", data:{summary:[{type:"text", text:`[shadow:${target}]`}]}}];
+  const session = {id:"current", snapshotEvents: () => events};
+  const recall = () => readArchive(session, {target, query:"evidence"}, s => s.length);
+  assert.equal(recall().lines[0].text, "SQLite evidence");
+  events.length = 0;
+  assert.throws(recall, /Unknown or unavailable session archive/);
+});
 
 function setup(t) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "spine-sql-rotation-")));

@@ -90,7 +90,7 @@
 ### Worker 生命周期复核（尚未发布）
 
 - `ec39c5a` 修复不可序列化 payload 的 `postMessage` 异常清理遗漏、旧 worker 迟到退出误删 replacement，以及空闲 worker 意外 exit 0 后残留死 entry。不可序列化 payload 的独立进程回归先复现 5 秒超时，修复后自然退出；可控 Worker 测试直接驱动实际 `index.js`，覆盖三个生命周期边界。
-- GPT-6.1 SOL MAX 已复核实际 diff 并独立读回完整门禁：523/523。DSH 0.2.2-rc.1 / Cordis 4.1.0 的隔离 peer graph 同样通过 settings 20/20 和完整门禁 523/523。
+- 评审方 已复核实际 diff 并独立读回完整门禁：523/523。DSH 0.2.2-rc.1 / Cordis 4.1.0 的隔离 peer graph 同样通过 settings 20/20 和完整门禁 523/523。
 - Windows run `42847877710` 已完成，Windows 2022 x64 与 Windows 11 ARM 两个 job 均 success，原始 JSON 已分别读回。候选 tarball SHA256 为 `0675e7c317f874ea181de275f9a732d145c925f0ea5282560e784821a58c66a4`，85,220 bytes。只有真实子进程 exit 0、无 signal 后才接受 external summary；崩溃测试核对 self-kill 前 PID/lock 证据。
 - #34 受控场景：两边 29-turn 均 PASS，9,430-event 的 finishReturnMs 为 x64 8.49 / ARM 6.38，catchupMs 为 542.57 / 777.10，maxGapMs 为 273 / 397；86/86 raw、cursor 9430、retryable 0。
 - #27 受控场景：两边 11,078 文件、8 次 full scan、worker 与 320 次外部 mutation 均 PASS；worker 主线程 maxGapMs 为 x64 15 / ARM 11，external 阶段为 12 / 16，0 invalid file、无正常事务锁泄露。SIGKILL ready/lock 证据及崩溃后 full-scan/re-save 均 PASS。同步扫描对照的 maxGapMs 306 / 267 不应冒充生产 worker 指标。
@@ -114,7 +114,7 @@
 
 - `c4a5e3f`：受管 worker 与父线程通过共享原子状态传播 Windows ACL 熔断；回收和重建不会清除熔断。选中 raw 重新授权时必须保持首次确认的路径、字节数和 SHA256，变化后保留负缓存，不自动重新认证。
 - `206981a`：修复 #33 的失败诊断裁剪和 oversized pointer 路径。完整诊断放不进预算就保留原段；结构化 JSON 额外字段也参加完整性校验。成功和状态未知输出沿用原策略。
-- GPT-6.1 SOL MAX 已给出本轮代码安全复核 PASS；主门禁 551/551、离线 live-fill 214/214。隔离的 DSH 0.2.2-rc.1 / Cordis 4.1.0 同样通过 settings 20/20 和完整门禁 551/551。
+- 评审方 已给出本轮代码安全复核 PASS；主门禁 551/551、离线 live-fill 214/214。隔离的 DSH 0.2.2-rc.1 / Cordis 4.1.0 同样通过 settings 20/20 和完整门禁 551/551。
 - 上面的旧 Windows run 不覆盖这两个新提交；必须用包含它们的最终候选重新运行 x64/ARM 并读回同一 tarball SHA256，才可进入发布。公开 #27/#34 不因代码复核或受控验收自动关闭。
 
 ## 1.1.5 最终受控 Windows 验收
@@ -123,7 +123,7 @@
 
 9,430-event：finishReturnMs 为 5.42 / 5.53，catchupMs 为 446.19 / 828.46，maxGapMs 为 228 / 417；两边 raw 86/86、cursor 9430、retryable 0。223-file 恢复为 17 / 52ms，全部 hash 通过。11k worker 主线程 maxGapMs 为 14 / 16，external 为 11 / 11；29 轮、58 次捕获、重启边界与强杀恢复均通过。
 
-每边各 1 条 checkout/setup-node 内部 Node 20 弃用 warning，0 error annotation；不能写成零 annotation。完整指标和日志哈希见 [release-1.1.5-verification.json](release-1.1.5-verification.json)。GPT-6.1 SOL MAX 独立读回后解除发布前验证 HOLD；#27/#34 继续保留原用户现场复测边界，语义索引仍未实现。
+每边各 1 条 checkout/setup-node 内部 Node 20 弃用 warning，0 error annotation；不能写成零 annotation。完整指标和日志哈希见 [release-1.1.5-verification.json](release-1.1.5-verification.json)。评审方 独立读回后解除发布前验证 HOLD；#27/#34 继续保留原用户现场复测边界，语义索引仍未实现。
 
 ## 1.1.5 发布与独立读回
 

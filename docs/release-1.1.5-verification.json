@@ -11,7 +11,7 @@
     "sha256": "d9fc653b9de85c4de641d5baca02a0f8fe7dee77c39f944a32f1178eb636466b",
     "files": 19
   },
-  "reviewModel": "GPT-6.1 SOL MAX",
+  "reviewModel": "redacted",
   "gates": {
     "node": {
       "pass": 551,
