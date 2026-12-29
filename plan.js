@@ -346,6 +346,11 @@ export function callJobId(raw) {
   return String(args.job_id || args.jobId || "");
 }
 
+function callTarget(raw) {
+  const args = parseToolArguments(raw);
+  return String(args.target || args.agent || args.name || args.sessionId || args.id || "");
+}
+
 // Compatibility fallback for old sessions without job events. Match DSH’s
 // complete start response or terminal promotion marker, not arbitrary prose.
 const jobTools = new Set(["bash", "pwsh", "shell", "terminal_send"]);
@@ -374,6 +379,7 @@ function describedCall(name, raw, turn) {
     command: callCommand(name, raw),
     filePath: callFilePath(raw),
     jobId: callJobId(raw),
+    target: callTarget(raw),
     turn,
   };
 }
@@ -399,6 +405,27 @@ export function indexToolCalls(events) {
 export function collectJobs(events) {
   const calls = new Map();
   const jobs = new Map();
+  const subagentsByName = new Map();
+  const subagentKey = (childId) => `subagent:${childId}`;
+  const isSubagentTool = (name) => name === "subagent" || name === "subagent_run";
+  const pendingSubagentCalls = [];
+  const reopenSubagent = (target, callId) => {
+    const trimmed = String(target || "").trim();
+    if (!trimmed) return;
+    const childId = subagentsByName.get(trimmed) || trimmed;
+    const key = subagentKey(childId);
+    const prev = jobs.get(key);
+    if (!prev || prev.open) return;
+    if (prev.mode && prev.mode !== "continuable") return;
+    jobs.set(key, {
+      ...prev,
+      open: true,
+      toolCallId: callId || prev.toolCallId,
+      endTurn: undefined,
+      endSeq: undefined,
+      status: undefined,
+    });
+  };
   // Prefer real lifecycle events regardless of delivery order. A settlement
   // alone can still use a matching legacy start to recover its original turn.
   const registered = new Map(), recordedCalls = new Map();
@@ -416,6 +443,65 @@ export function collectJobs(events) {
     const data = event?.data || {};
     if (Number.isInteger(data.turn)) turn = data.turn;
     const eventTurn = turn;
+    if (event?.type === "turn/start" || event?.type === "step/end") {
+      pendingSubagentCalls.length = 0;
+    } else if (event?.type === "tool/call" && isSubagentTool(data.name) && data.callId) {
+      pendingSubagentCalls.push(data.callId);
+    } else if (event?.type === "tool/ptc-dispatch-start" && isSubagentTool(data.name)) {
+      const id = data.rootCallId || data.parentCallId || data.subCallId || "";
+      if (id) pendingSubagentCalls.push(id);
+    } else if (event?.type === "tool/ptc-dispatch") {
+      if (isSubagentTool(data.name)) {
+        const id = data.rootCallId || data.parentCallId || data.subCallId || "";
+        const idx = id ? pendingSubagentCalls.lastIndexOf(id) : pendingSubagentCalls.length - 1;
+        if (idx >= 0) pendingSubagentCalls.splice(idx, 1);
+      } else if (data.name === "send_message" && !data.isError && !data.error) {
+        reopenSubagent(callTarget(data.arguments), data.rootCallId || data.parentCallId || data.subCallId || "");
+      }
+      continue;
+    }
+    if (event?.type === "subagent/catalog" && data.childId) {
+      const key = subagentKey(data.childId);
+      const prev = jobs.get(key);
+      const name = String(data.name || prev?.name || "").trim();
+      if (name) subagentsByName.set(name, data.childId);
+      const callId = pendingSubagentCalls.at(-1) || prev?.toolCallId || "";
+      jobs.set(key, {
+        jobId: data.childId,
+        kind: "subagent",
+        name,
+        mode: data.mode || prev?.mode || "",
+        label: data.label || prev?.label || "",
+        command: data.label || name || data.childId,
+        toolCallId: callId,
+        startTurn: prev?.startTurn ?? eventTurn,
+        startSeq: prev ? prev.startSeq : event.seq,
+        open: prev ? prev.open : true,
+        ...(prev?.endTurn !== undefined ? { endTurn: prev.endTurn, endSeq: prev.endSeq, status: prev.status } : {}),
+      });
+      continue;
+    }
+    if (event?.type === "user/message" && data.source?.kind === "subagent-settled" && data.source?.senderSessionId) {
+      const childId = data.source.senderSessionId;
+      const key = subagentKey(childId);
+      const prev = jobs.get(key);
+      jobs.set(key, {
+        jobId: childId,
+        kind: "subagent",
+        name: prev?.name || "",
+        mode: prev?.mode || "",
+        label: prev?.label || "",
+        command: prev?.command || childId,
+        toolCallId: prev?.toolCallId || "",
+        startTurn: prev?.startTurn ?? eventTurn,
+        startSeq: prev ? prev.startSeq : event.seq,
+        open: false,
+        endTurn: eventTurn,
+        endSeq: event.seq,
+        status: data.source.stopReason || "completed",
+      });
+      continue;
+    }
     if (event?.type === "job/registered" && data.jobId && !jobs.has(data.jobId)) {
       const call = calls.get(data.toolCall?.callId);
       jobs.set(data.jobId, {
@@ -448,6 +534,13 @@ export function collectJobs(events) {
     const call = calls.get(message.toolCallId);
     const text = messageText(message);
     const failed = message.isError || data.isError || data.error;
+    if (message.toolCallId) {
+      const idx = pendingSubagentCalls.lastIndexOf(message.toolCallId);
+      if (idx >= 0) pendingSubagentCalls.splice(idx, 1);
+    }
+    if (call?.name === "send_message" && !failed && !isToolFailure(text, false)) {
+      reopenSubagent(call.target, message.toolCallId);
+    }
     const expected = recordedCalls.get(message.toolCallId);
     const started = !failed && backgroundJobId(text, call?.name);
     const registration = registered.get(started);
@@ -486,6 +579,18 @@ export function jobCardLines(jobs, range = null) {
     if (!job?.jobId) continue;
     const cmd = String(job.command || job.label || job.kind || "job").split("\n")[0].slice(0, 80);
     const cite = job.toolCallId ? ` [${job.toolCallId}]` : "";
+    if (job.kind === "subagent") {
+      const identity = job.name && job.name !== job.jobId ? `${job.name} (${job.jobId})` : job.jobId;
+      const desc = job.label ? ` \`${String(job.label).split("\n")[0].slice(0, 80)}\`` : "";
+      if (job.open) {
+        lines.push(`子代理 ${identity} 第 ${job.startTurn ?? "?"} 轮启动${desc} 切时仍在运行，请勿重复拉起（可用 list_agents 查看状态）${cite}`);
+        continue;
+      }
+      if (range && !inside(job.startTurn, job.startSeq) && !inside(job.endTurn, job.endSeq)) continue;
+      const status = job.status ? `（${job.status}）` : "";
+      lines.push(`子代理 ${identity} 第 ${job.startTurn ?? "?"} 轮启动，第 ${job.endTurn ?? "?"} 轮结束${status}${cite}`);
+      continue;
+    }
     if (job.open) {
       lines.push(`后台任务 ${job.jobId} 第 ${job.startTurn ?? "?"} 轮启动 \`${cmd}\` 切时未结束，之后的文件以磁盘为准${cite}`);
       continue;
