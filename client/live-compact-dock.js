@@ -317,6 +317,14 @@ function registerLiveCompactPill(ctx, require, scope) {
 
   // Detail reads are user-driven snapshots, separate from the ordinary poll.
   // Failure must never bounce the poll between the header and the full log.
+  // Unconsumed response bodies hold their fetch stream (and its shared-memory pipe) open in the page.
+  async function discardBody(response) {
+    try {
+      if (response.body) await response.body.cancel();
+      else if (typeof response.text === "function") await response.text();
+    } catch { /* An aborted or already-consumed body needs no further cleanup. */ }
+  }
+
   function useInspection(id, selector, revision, deny) {
     const [snapshot, setSnapshot] = useState(null);
     useEffect(() => {
@@ -331,9 +339,12 @@ function registerLiveCompactPill(ctx, require, scope) {
             credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" },
             ...(abort && { signal: abort.signal }),
           });
-          if (!active) return;
-          if (response.status === 401 || response.status === 403) return deny();
-          const value = response.ok && await response.json();
+          if (!response.ok || !active) {
+            await discardBody(response);
+            if (active && (response.status === 401 || response.status === 403)) return deny();
+            return finish({});
+          }
+          const value = await response.json();
           if (!active) return;
           if (sameStatus(value, id) && value.showStatusPill === false) return deny(value);
           finish(sameStatus(value, id) ? value : {});
@@ -491,6 +502,7 @@ function registerLiveCompactPill(ctx, require, scope) {
           ...(request.controller ? { signal: request.controller.signal } : {}),
         });
         if (!response.ok) {
+          await discardBody(response);
           if (current() && [401, 403].includes(response.status)) {
             denied.current = id;
             setData(null);
