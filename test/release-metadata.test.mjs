@@ -146,6 +146,16 @@ test("the clean-install lock declares the real regression modules and matches re
 test("public installation examples match this release and omit private fixture routes (#16, #17)", () => {
   const readme = read("README.md");
   const upstreamVersion = read("CHANGELOG.md").match(/^## .*?(\d+\.\d+\.\d+)/m)[1];
+  const client = read("client.js");
+  assert.ok(client.includes(`const packageVersion = "${manifest.version}", upstreamVersion = "${upstreamVersion}";`));
+  assert.equal(client.split("v${upstreamVersion}").length - 1, 2, "Chinese and English upstream badges");
+  assert.equal(client.split("Live Compact SQLite v${packageVersion}").length - 1, 2, "Chinese and English loaded labels");
+  assert.ok(readme.startsWith(`## ${manifest.version} · 上游 v${upstreamVersion}`));
+  assert.ok(readme.includes(`当前同步上游 **${upstreamVersion}**`));
+  assert.ok(readme.includes("当前 **`" + manifest.version + "`** 基于上游 `" + upstreamVersion + "`"));
+  const asset = `/releases/download/v${manifest.version}/dsh-live-compact-${manifest.version}.tgz`;
+  assert.equal(readme.split(asset).length - 1, 2);
+  assert.ok(readme.includes("按下方上游官方说明安装 `dsh-live-compact@" + upstreamVersion + "`"));
   const currentRow = readme.split("\n").find((line) => line.startsWith("| **DSH Live Compact**"));
   assert.ok(currentRow?.includes("`v" + upstreamVersion + "`"), "current version table");
   assert.ok(currentRow.includes("dsh-live-compact@" + upstreamVersion));

@@ -3398,15 +3398,23 @@ export function appendDecision(dir, record = {}, { protectPaths = [], rotationIO
       const lastRotation = decisionRotationAt.get(rotationKey) || 0;
       const cap = shadowMaxBytes();
       if (archiveReady(rotationKey)) {
-        if (!isShadowRootOwned() || !pathDefinitelyAbsent(path)) return false;
-        const rotation = rotateShadowLocked({
-          ...rotationIO, incomingBytes, protectPath: path, protectPaths,
-          sessionKey: record.sid || record.sessionId || "default", cap,
+        const blocked = (reason, used = null) => decisionBlocked(rotationKey, now, incomingBytes, {
+          reason, used, cap, oversize: incomingBytes > cap,
         });
-        if (!rotation.ok || rotation.oversize) return false;
-        verifyRotationScope();
-        decisionAppend(rotationKey, body, { maxUsage: cap });
-        return true;
+        if (!pathDefinitelyAbsent(path)) return blocked("decision-file-conflict");
+        try {
+          const rotation = rotateShadowLocked({
+            ...rotationIO, incomingBytes, allowOversize: false, protectPath: path, protectPaths,
+            sessionKey: record.sid || record.sessionId || "default", cap,
+          }, rotationScope.reclaimClaim);
+          if (!rotation.ok || rotation.oversize) return decisionBlocked(rotationKey, now, incomingBytes, rotation);
+          verifyRotationScope();
+          decisionAppend(rotationKey, body, { maxUsage: cap });
+          decisionBlockedAt.delete(rotationKey);
+          return true;
+        } catch {
+          return blocked("sqlite-decision-write-failed");
+        }
       }
       let knownUsage = decisionUsageBytes.get(rotationKey);
       let rootMtime = null;
@@ -5247,11 +5255,21 @@ function retiredSibling(file, current, alive) {
     const pid = ownerPid(dir);
     if (!pid || pid > 0x7fffffff || pid === process.pid || alive(pid) !== false ||
         (alive !== processAlive && processAlive(pid))) return;
-    const body = lstatSync(file.path, { bigint: true });
-    if (!body.isFile() || body.nlink !== 1n || !accessIdentity(body) || body.size !== BigInt(file.size) ||
-        !pathDefinitelyAbsent(file.path + ".pending") || isLiveInProcessPendingBackup(file.path) ||
+    let identity;
+    if (file.sqlArchive) {
+      // Virtual rows have no inode. Recheck content identity under the recovery claim.
+      if (!pathDefinitelyAbsent(file.path)) return;
+      const row = archiveStat(file.path);
+      if (!row?.sha256 || row.size !== file.size || row.mtimeMs !== file.mtimeMs) return;
+      identity = [row.sha256, row.mtimeMs];
+    } else {
+      const body = lstatSync(file.path, { bigint: true });
+      if (!body.isFile() || body.nlink !== 1n || !accessIdentity(body) || body.size !== BigInt(file.size)) return;
+      identity = [accessIdentity(body), body.ctimeNs];
+    }
+    if (!pathDefinitelyAbsent(file.path + ".pending") || isLiveInProcessPendingBackup(file.path) ||
         ownerPid(dir) !== pid || shadowFileIdentity(owner) !== ownerId || participantLive(dir, alive)) return;
-    return [accessIdentity(folder), ownerId, pid, accessIdentity(body), body.ctimeNs].join("/");
+    return [accessIdentity(folder), ownerId, pid, ...identity].join("/");
   } catch { return; }
 }
 
@@ -5261,7 +5279,7 @@ function rotateShadowLocked({
   protectCurrentRawPinBusId, keepLegacyCuts = false, access = {},
   unlink = unlinkSync, alive = processAlive, readdir = readdirSync, stat = statSync,
   now = () => performance.now(),
-}) {
+}, decisionClaim) {
   const { root, identity, exclusive } = rotationScope;
   const low = Math.floor(cap * 0.8);
   const oversize = incomingBytes > cap;
@@ -5275,7 +5293,9 @@ function rotateShadowLocked({
     return { ok: false, deleted: 0, freed: 0, used: 0, cap, oversize, failed: true, reason: "scan-incomplete" };
   }
   if (managed) {
-    if (!isShadowRootOwned() || ![bytes, incomingBytes, cap].every(Number.isSafeInteger) ||
+    // Only decision appends may use the serialized recovery claim. Never promote it to root ownership.
+    const recoveredDecision = decisionClaim && decisionClaim === rotationScope.reclaimClaim && !allowOversize;
+    if ((!isShadowRootOwned() && !recoveredDecision) || ![bytes, incomingBytes, cap].every(Number.isSafeInteger) ||
         bytes < 0 || incomingBytes < 0 || cap <= 0) {
       return { ok: false, deleted: 0, freed: 0, used: bytes, cap, oversize, failed: true, reason: "invalid-measurement" };
     }
@@ -5398,7 +5418,7 @@ function rotateShadowLocked({
   // deletion. In particular a protected raw must never subsidize a cut.
   function eligible(file) {
     if (file.live && file.sessionKey !== current) return;
-    if (sharedOverlap && (file.sql || file.sqlArchive)) return;
+    if (sharedOverlap && (file.sql || (file.sqlArchive && file.legacy))) return;
     if (sharedOverlap && file.name === DECISIONS_NAME) return;
     if (sharedOverlap && !file.legacy) {
       // Only pressure, never an oversize exception, justifies this path.
@@ -5529,7 +5549,7 @@ function rotateShadowLocked({
       // protection checks in archiveCandidates; never publish a half-delete.
       const partner = ordered[cursor + 1];
       const pair = partner && follows.get(partner) === file;
-      if (pair && (!partner.sqlArchive || isLiveInProcessPendingBackup(partner.path))) continue;
+      if (pair && (!partner.sqlArchive || !eligible(partner))) continue;
       verifyRotationScope();
       if (pair) {
         archiveDeleteMany([file.path, partner.path]);

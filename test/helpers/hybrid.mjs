@@ -19,11 +19,22 @@ import { validateV4 } from "../../repair-v4.js";
 export async function setup(t, config = {}, restored, shadow, toolConfig, pluginPackages) {
   const root = fs.mkdtempSync(join(tmpdir(), "hybrid-"));
   const ctx = new Context();
+  let closeSqlite;
   t.after(async () => {
     await ctx.fiber.dispose();
+    closeSqlite?.();
     fs.rmSync(root, { force: true, recursive: true });
   });
   process.env.SPINE_SHADOW_DIR = shadow ?? join(root, "shadow");
+  if (!shadow && process.env.SPINE_TEST_SQLITE_ACTIVE === "1" && process.env.SPINE_SQLITE !== "0") {
+    const store = await import("../../sqlite-store.js");
+    const arc = await import("../../sqlite-archive.js");
+    const dst = process.env.SPINE_SHADOW_DIR;
+    store.markSqliteStoreReady(dst);
+    arc.activateArchives(dst);
+    arc.finishArchiveMigration(dst);
+    closeSqlite = store.closeAllSqliteStores;
+  }
   ctx.logger = { info() {}, debug() {}, warn: console.warn, error: console.error };
   const id = restored?.header.id ?? "s" + randomUUID();
   let session;

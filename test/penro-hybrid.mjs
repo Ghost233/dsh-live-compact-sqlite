@@ -12,7 +12,46 @@ import Engine, { isCheckpoint } from "../index.js";
 import { setup, persist, outerCall } from "./helpers/hybrid.mjs";
 import { DECISIONS_NAME, readCutStats, sessionDir, shadowAccessFuseBuffer, shadowDirectory } from "../shadow.js";
 import { rawName } from "../raw.js";
-import { isSqliteRawPath, sqliteDeleteRaw, sqliteReadRawByPath } from "../sqlite-store.js";
+import { archiveDelete, archiveList, archiveRead, archiveReady } from "../sqlite-archive.js";
+import { isSqliteRawPath, openSqliteStore, sqliteCanonicalDir, sqliteDeleteRaw, sqliteReadRawByPath } from "../sqlite-store.js";
+
+function archiveNames(dir) {
+  return archiveReady(shadowDirectory())
+    ? archiveList(dir).map((entry) => entry.name)
+    : fs.readdirSync(dir);
+}
+
+function readArchiveText(dir, name) {
+  const path = join(dir, name);
+  return archiveReady(shadowDirectory())
+    ? archiveRead(path).toString("utf8")
+    : fs.readFileSync(path, "utf8");
+}
+
+function corruptArchive(dir, name) {
+  if (archiveReady(shadowDirectory())) {
+    const db = openSqliteStore(shadowDirectory(), { create: false });
+    assert.equal(
+      db.prepare("UPDATE archives SET body = zeroblob(length(body)) WHERE dir = ? AND name = ?")
+        .run(sqliteCanonicalDir(dir), name).changes,
+      1,
+    );
+  } else {
+    fs.appendFileSync(join(dir, name), "!");
+  }
+}
+
+function deleteArchive(dir, name) {
+  const path = join(dir, name);
+  if (archiveReady(shadowDirectory())) assert.ok(archiveDelete(path));
+  else fs.unlinkSync(path);
+}
+
+function readDecisionRows(root = shadowDirectory()) {
+  const path = join(root, DECISIONS_NAME);
+  const text = archiveReady(root) ? archiveRead(path).toString("utf8") : fs.readFileSync(path, "utf8");
+  return text.trim().split("\n").map(JSON.parse);
+}
 
 function fileBackend(t) {
   const previous = process.env.SPINE_SQLITE;
@@ -362,13 +401,13 @@ test("hybrid: ingress is reversible, session scoped, and fails open", async (t) 
   }
   const root = shadowDirectory(),
     dir = sessionDir(root, x.session.id);
-  const raw = fs
-    .readdirSync(dir)
-    .filter((s) => s.endsWith(".raw"))
-    .map((s) => join(dir, s))
-    .find((s) => fs.readFileSync(s, "utf8") === huge);
-  assert.ok(raw);
-  if (process.platform !== "win32") {
+  const rawNameMatch = archiveNames(dir).find((s) => s.endsWith(".raw") && readArchiveText(dir, s) === huge);
+  assert.ok(rawNameMatch);
+  if (archiveReady(root)) {
+    corruptArchive(dir, rawNameMatch);
+    await assert.rejects(read("ingress:job"));
+  } else if (process.platform !== "win32") {
+    const raw = join(dir, rawNameMatch);
     assert.equal(fs.statSync(raw).mode & 0o777, 0o600);
     assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
     fs.renameSync(raw, raw + ".orig");
@@ -527,11 +566,11 @@ test("V4: inherited archives require the exact seeded event and stop at the fork
   await assert.rejects(read(id + "#S" + Number.MAX_SAFE_INTEGER + "0"));
   await assert.rejects(reused.context({ action: "read", target: id }), /Inherited archive unavailable/);
   const dir = sessionDir(shadowDirectory(), x.session.id);
-  const file = fs.readdirSync(dir).find((s) => s.startsWith("ingress-") && s.endsWith(".raw") && fs.readFileSync(join(dir, s), "utf8") === huge);
+  const file = archiveNames(dir).find((s) => s.startsWith("ingress-") && s.endsWith(".raw") && readArchiveText(dir, s) === huge);
   assert.ok(file);
-  fs.appendFileSync(join(dir, file), "!");
+  corruptArchive(dir, file);
   await assert.rejects(read(`ingress:${id}`), /Inherited archive unavailable/);
-  fs.unlinkSync(join(dir, file.replace(/.raw$/, ".json")));
+  deleteArchive(dir, file.replace(/.raw$/, ".json"));
   await assert.rejects(read(id), /Inherited archive unavailable/);
 });
 
@@ -721,8 +760,7 @@ test("#207: an inherited official checkpoint reads only its verified source arch
     await assert.rejects(read(child), /Inherited archive unavailable/);
   }
   child.engine.hostService = source;
-  const file = join(sessionDir(shadowDirectory(), x.session.id), target.replace(":", "-") + ".txt");
-  fs.unlinkSync(file);
+  deleteArchive(sessionDir(shadowDirectory(), x.session.id), target.replace(":", "-") + ".txt");
   await assert.rejects(read(child), /Inherited archive unavailable/);
 });
 
@@ -798,8 +836,8 @@ for (const cut of [true, false]) test(`default linked evidence: exact ${cut ? "c
     mismatched.mock.restore();
   }
   const dir = sessionDir(shadowDirectory(), x.session.id);
-  const file = fs.readdirSync(dir).find(n => n.startsWith("ingress-") && n.endsWith(".raw"));
-  fs.appendFileSync(join(dir, file), "!");
+  const file = archiveNames(dir).find(n => n.startsWith("ingress-") && n.endsWith(".raw"));
+  corruptArchive(dir, file);
   assert.equal((await read()).evidence, undefined, "verify the original on every request");
 });
 
@@ -1458,7 +1496,7 @@ test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
     const save = t.mock.method(x.engine, "saveShadowBodyAsync");
     const done = await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
     assert.equal(done, true);
-    const rows = fs.readFileSync(join(shadowDirectory(), "spine-decisions.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+    const rows = readDecisionRows();
     return { x, state, before, rows, writes: save.mock.callCount(), cuts: rows.filter((r) => r.result === "committed") };
   }
 
@@ -1705,11 +1743,7 @@ test("a rewind can refold inherited summaries without opening parent archives", 
 
 function assertTiming(x, folds) {
   const events = x.session.snapshotEvents();
-  const decisions = fs
-    .readFileSync(join(shadowDirectory(), "spine-decisions.jsonl"), "utf8")
-    .trim()
-    .split("\n")
-    .map((s) => JSON.parse(s));
+  const decisions = readDecisionRows();
   const committed = decisions.filter((d) => d.phase === "cut" && d.result === "committed");
   const starts = events.filter((e) => e.type === "compaction/start");
   const ends = events.filter((e) => e.type === "compaction/end");
@@ -2394,11 +2428,8 @@ test("hybrid: exact long-line pagination, SHA tampering and bounded stats", asyn
   const next = await x.context({ action: "read", target, offset: page.nextOffset, column: page.nextColumn });
   assert.equal(next.lines[0].text, line.slice(page.nextColumn, page.nextColumn + next.lines[0].text.length));
   const dir = sessionDir(shadowDirectory(), x.session.id);
-  const file = join(
-    dir,
-    fs.readdirSync(dir).find((n) => n.endsWith(".raw")),
-  );
-  fs.appendFileSync(file, "!");
+  const file = archiveNames(dir).find((n) => n.endsWith(".raw"));
+  corruptArchive(dir, file);
   await assert.rejects(x.context({ action: "read", target }));
   const { execFileSync } = await import("node:child_process");
   const stats = (...flags) =>
@@ -2554,8 +2585,8 @@ test("table revisions: missing archive or a racing edit cannot publish a stale d
   const full = encodeRows(revisionRows("240.500"));
   await revisionResult(x, "base", encodeRows(revisionRows("-0")), tableV(1));
   const dir = sessionDir(shadowDirectory(), x.session.id);
-  const raw = fs.readdirSync(dir).find(n => n.startsWith("ingress-") && n.endsWith(".raw"));
-  fs.appendFileSync(join(dir, raw), "!");
+  const raw = archiveNames(dir).find(n => n.startsWith("ingress-") && n.endsWith(".raw"));
+  corruptArchive(dir, raw);
   const second = await revisionResult(x, "second", full, tableV(2, { base: { revision: 1, callId: "base" } }));
   assert.match(second.view, /unverified/i);
   assert.doesNotMatch(second.view, /Table delta/);
@@ -3723,7 +3754,17 @@ test("Shadow reclaims both members even if one file meets the low-water target (
   fs.unlinkSync(join(sessionDir(root, session.id), "owner"));
   const files = listShadowEntries(root);
   assert.equal(files.length, 2);
-  fs.utimesSync(files.find((f) => f.name.endsWith(".raw")).path, 1, 1);
+  const oldest = files.find((f) => f.name.endsWith(".raw"));
+  if (archiveReady(root)) {
+    const db = openSqliteStore(root, { create: false });
+    assert.equal(
+      db.prepare("UPDATE archives SET mtime_ms = ? WHERE dir = ? AND name = ?")
+        .run(1000, sqliteCanonicalDir(sessionDir(root, session.id)), oldest.name).changes,
+      1,
+    );
+  } else {
+    fs.utimesSync(oldest.path, 1, 1);
+  }
   const result = rotateShadow({ dir: root, sessionKey: "new", cap: 100000, incomingBytes: 30000 });
   assert.equal(result.ok, true);
   assert.deepEqual(listShadowEntries(root), []);
@@ -3938,6 +3979,7 @@ test("Shadow batch reserves all later UTF-8 bytes before the first eviction (#11
 });
 
 test("Shadow batch rolls back the first pair on a later write failure", async (t) => {
+  fileBackend(t);
   const { archiveBatch, loadArchive } = await import("../penro-vault.js");
   const x = await setup(t);
   const items = ["a", "b"].map(id => ({ target: "ingress:" + id, text: "body " + id }));

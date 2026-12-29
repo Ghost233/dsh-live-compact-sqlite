@@ -55,9 +55,13 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run test:sqlite
+          npm run test:metadata133
+          node --test test/client-settings.test.mjs
 
-      - name: 运行当前新版本 DSH 0.3.0-rc.4 兼容与持久化检查
+      - name: 检查 DSH 0.3.0-rc.4 兼容与持久化
         run: python3 test/ci.py 0.3.0-rc.4
+      - name: 检查 DSH 0.4.0-rc.1 及 SQLite 归档接管
+        run: python3 test/ci.py 0.4.0-rc.1
 
       - name: 打包发布产物
         id: pack
@@ -79,6 +83,9 @@ jobs:
             echo "基于上游 [Tranquillitatis-Lab/dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) 1.3.5，感谢 MerkyorLynn 及上游贡献者。"
             echo ""
             echo "这是针对我个人项目「同一 Host 多个超长会话、历史 pin 日志小文件反复全扫导致 Host 卡顿」的存储优化分支：工具原文、元数据、保护记录和补录游标存入 SQLite，个人增强功能默认关闭。这是个人使用场景的个案优化，不能代表上游在一般场景存在问题。"
+            echo ""
+            echo "### 10.4.4 SQLite 决策日志保护和 JSON 诊断修复"
+            echo "超限决策不再误删备份，恢复写入时仅回收经过验证的退役会话归档，写入受阻时限频告警。修正 JSON 诊断中的大整数和美元符号，并统一显示个人版本和上游基线。"
             echo ""
             echo "### 10.4.3 异步归档和压力预算修复"
             echo "同步上游 v1.3.5，支持 SQLite 异步归档校验、分叉增量回读、JSON 原值采样和数值表修订对比。RC.1 的 96K 预算特例已通过复测。"

@@ -101,6 +101,11 @@ def check(root, version):
     run(root, str(cli), "stats", "--json")
     run(package, "node", "--test", "test/public-exports.test.mjs")
     run(package, NPM, "run", "test:penro")
+    if version == "0.4.0-rc.1":
+        print("Verify SQLite archive takeover on the packaged plugin", flush=True)
+        subprocess.run(["node", "--test", "test/penro-hybrid.mjs", "test/fork-host04.test.mjs",
+                        "test/precise-preview.test.mjs", "test/precise-query.test.mjs"],
+                       cwd=package, check=True, env={**os.environ, "SPINE_TEST_SQLITE_ACTIVE": "1", "SPINE_SQLITE": "1"})
     run(package, NPM, "run", "test:release124")
     run(package, NPM, "run", "test:release131")
     run(package, NPM, "run", "test:release133")

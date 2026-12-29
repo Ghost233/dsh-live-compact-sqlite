@@ -65,15 +65,106 @@ function touchesVault(name, args) {
   return false;
 }
 
-function jsonFailure(value) {
-  if (!value || typeof value !== "object") return;
+function skipJsonWs(text, i) {
+  while (i < text.length) {
+    const ch = text.charCodeAt(i);
+    if (ch !== 32 && ch !== 9 && ch !== 10 && ch !== 13) break;
+    i++;
+  }
+  return i;
+}
+
+function scanJsonStringEnd(text, start) {
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text.charCodeAt(i);
+    if (ch === 34) return i + 1;
+    i += ch === 92 ? 2 : 1;
+  }
+  return -1;
+}
+
+function scanJsonValueEnd(text, start) {
+  let i = skipJsonWs(text, start);
+  const ch = text.charCodeAt(i);
+  if (ch === 34) return scanJsonStringEnd(text, i);
+  if (ch !== 123 && ch !== 91) {
+    while (i < text.length) {
+      const c = text.charCodeAt(i);
+      if (c === 44 || c === 125 || c === 93 || c === 32 || c === 9 || c === 10 || c === 13) break;
+      i++;
+    }
+    return i;
+  }
+  let depth = 0;
+  while (i < text.length) {
+    const c = text.charCodeAt(i);
+    if (c === 34) {
+      i = scanJsonStringEnd(text, i);
+      if (i < 0) return -1;
+      continue;
+    }
+    if (c === 123 || c === 91) depth++;
+    else if (c === 125 || c === 93) {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+    i++;
+  }
+  return -1;
+}
+
+function isPositiveJsonNumber(raw) {
+  return typeof raw === "string" && !raw.startsWith("-") && /[1-9]/.test(raw.split(/[eE]/, 1)[0]);
+}
+
+// JSON.parse already validated the input. Walk source spans only for records
+// that can produce a diagnostic. A repeated key makes the observation ambiguous.
+function jsonDiagnostic(text, start, value) {
+  if (!value || text[start] !== "{") return;
   const error = value.error ?? value.failure ?? (Array.isArray(value.errors) ? value.errors[0] : undefined);
-  if (typeof error === "string" && error.trim() && !/^(?:0|false|none|null)$/i.test(error.trim())) return error;
-  if (typeof error?.message === "string" && error.message.trim()) return error.message;
   const severe = typeof value.level === "string" && /^(?:error|fatal|critical)$/i.test(value.level);
-  if (severe || (Number.isFinite(value.failed) && value.failed > 0)) {
+  if (!error && !severe && typeof value.failed !== "number") return;
+  const key = value.error != null ? "error" : value.failure != null ? "failure" : "errors";
+  let failed, errorStart, count = 0;
+  for (const member of jsonMembers(text, start)) {
+    count++;
+    if (member.key === "failed" && typeof value.failed === "number") failed = text.slice(member.start, member.end);
+    if (member.key === key) errorStart = member.start;
+  }
+  if (count !== Object.keys(value).length) return;
+  if (typeof error === "string" && error.trim() && !/^(?:0|false|none|null)$/i.test(error.trim())) return error;
+  if (error && typeof error === "object" && !Array.isArray(error)) {
+    if (key === "errors") errorStart = skipJsonWs(text, errorStart + 1);
+    let fields = 0;
+    for (const member of jsonMembers(text, errorStart)) fields++;
+    if (fields !== Object.keys(error).length) return;
+    if (typeof error.message === "string" && error.message.trim()) return error.message;
+  }
+  if (severe || isPositiveJsonNumber(failed)) {
     if (typeof value.message === "string" && value.message) return value.message;
-    return severe ? `level=${value.level}` : `failed=${value.failed}`;
+    if (severe) return `level=${value.level}`;
+    // Do not shorten a number into another valid number at the snippet limit.
+    if (failed.length <= 193) return `failed=${failed}`;
+  }
+}
+
+function* jsonMembers(text, start) {
+  const object = text[start] === "{";
+  let i = skipJsonWs(text, start + 1);
+  while (i < text.length && text[i] !== "}" && text[i] !== "]") {
+    let key;
+    if (object) {
+      const end = scanJsonStringEnd(text, i);
+      key = JSON.parse(text.slice(i, end));
+      i = skipJsonWs(text, skipJsonWs(text, end) + 1);
+    }
+    const end = scanJsonValueEnd(text, i);
+    if (end <= i) return;
+    yield { key, start: i, end };
+    i = skipJsonWs(text, end);
+    if (text[i] !== ",") return;
+    i = skipJsonWs(text, i + 1);
   }
 }
 
@@ -82,8 +173,7 @@ function structured(text, lines, settings, estimate, highlight) {
   const enhanced = settings.adaptivePreview || settings.precisePreview || settings.multiDiagnostics;
   const maxExamples = settings.multiDiagnostics ? 3 : 1;
   const diagnostics = new Map();
-  const collect = (value, position) => {
-    const failure = jsonFailure(value);
+  const collect = (failure, position) => {
     if (!failure || diagnostics.size >= maxExamples) return;
     const snippet = sliceSafe(failure, 0, 200);
     if (!diagnostics.has(snippet)) diagnostics.set(snippet, position);
@@ -97,12 +187,17 @@ function structured(text, lines, settings, estimate, highlight) {
     if (table && table.length <= 1000 && estimate(table) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS / 2) return table;
     if (Array.isArray(obj)) {
       if (enhanced) {
-        for (let i = 0; i < obj.length && diagnostics.size < maxExamples; i++) collect(obj[i], `index ${i}`);
+        let index = 0;
+        for (const { start } of jsonMembers(text, skipJsonWs(text, 0))) {
+          collect(jsonDiagnostic(text, start, obj[index]), `index ${index}`);
+          if (diagnostics.size >= maxExamples) break;
+          index++;
+        }
       }
-      if (estimate) return jsonArrayEdges(text, obj.length).replace("\n", suffix() + "\n");
+      if (estimate || enhanced) return jsonArrayEdges(text, obj.length).replace("\n", () => suffix() + "\n");
       return `JSON array (${obj.length})${suffix()}\nFirst: ${sample(obj[0])}\nLast: ${sample(obj.at(-1))}`;
     }
-    if (enhanced) collect(obj, "root");
+    if (enhanced) collect(jsonDiagnostic(text, skipJsonWs(text, 0), obj), "root");
     return `JSON object keys: ${keys(obj)}${suffix()}\nSample: ${estimate ? jsonSample(text.trimStart(), 1000) : sliceSafe(text.trimStart(), 0, 1000)}`;
   } catch {}
   const records = lines.filter((s) => s.trim());
@@ -123,10 +218,10 @@ function structured(text, lines, settings, estimate, highlight) {
         if (!line) continue;
         if (!line.startsWith("{") || !line.endsWith("}")) return;
         if (diagnostics.size === maxExamples || attempts <= 0 || line.length > remaining ||
-            !/"(?:error|errors|failure|failed)"\s*:\s*(?!\s|false|null|0\b|\[\s*\]|"")|"level"\s*:\s*"(?:error|fatal|critical)"/i.test(line)) continue;
+            !line.includes("\\u") && !/"(?:error|errors|failure|failed)"\s*:\s*(?!\s|false|null|0(?:\.0+)?(?:[eE][+-]?\d+)?(?=\s*[,}])|\[\s*\]|"")|"level"\s*:\s*"(?:error|fatal|critical)"/i.test(line)) continue;
         attempts--;
         remaining -= line.length;
-        collect(JSON.parse(line), `line ${index + 1}`);
+        collect(jsonDiagnostic(line, 0, JSON.parse(line)), `line ${index + 1}`);
       }
     }
     const sampled = enhanced && records.length > 32 ? " [sampled]" : "";

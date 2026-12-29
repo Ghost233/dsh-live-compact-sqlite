@@ -982,9 +982,10 @@ window.__ModuleLoader__.load({
         [`${name}Label`, values[index][0]], [`${name}Hint`, values[index][1]],
       ])));
     }
+    const packageVersion = "10.4.4", upstreamVersion = "1.3.5";
     const zh = dictionary("zh", {
       capTitle: "共享归档容量", capCurrent: "当前生效", capDefault: "内置默认", capEnv: "环境变量", capOverride: "已保存设置", notSet: "未设置", capRefresh: "刷新", capLoading: "正在读取…", capFailed: "无法读取生效值，请刷新重试。",
-      upstreamSectionTag: "原版 Live Compact 设置（上游 v1.3.3）",
+      upstreamSectionTag: `原版 Live Compact 设置（上游 v${upstreamVersion}）`,
       forkDividerBadge: "▼ 以下为个人 SQLite 分支扩展（与上方原版完全隔离） ▼",
       forkTitle: "个人分支扩展 · Live Compact SQLite",
       forkTag: "个人分支独有 · 非上游原版",
@@ -994,7 +995,7 @@ window.__ModuleLoader__.load({
       precisePreviewShort: "精准入站预览",
       preciseQueryShort: "长行按列回读",
       latest: "latest", "paper-v1": "paper-v1", experimental: "experimental",
-      loaded: "🟢 Live Compact v1.3.2 已加载",
+      loaded: `🟢 Live Compact SQLite v${packageVersion} 已加载`,
       currentMode: "当前模式预览", modeHybrid: "三层融合模式（入站归档 + 本地小切 + 阶段折叠）", modePenro: "Pure Penro 模式（入站归档 + 阶段折叠）", modeIngress: "仅入站归档模式", modeCustom: "自定义模式",
       appendReady: "GPT-6.2+ append-only 已就绪", appendOn: "GPT-6.2+ append-only 已强制开启", appendOff: "GPT-6.2+ append-only 已关闭", preSlim: "官方大压缩路径：自动 pre-slim 已开启",
       previewHint: "保存后请重载预设，已有会话可能仍沿用原配置。", reviewHint: "查看压缩审查报告：",
@@ -1021,7 +1022,7 @@ window.__ModuleLoader__.load({
     });
     const en = dictionary("en", {
       capTitle: "Shared archive capacity", capCurrent: "Effective", capDefault: "Built-in default", capEnv: "Environment", capOverride: "Saved override", notSet: "Not set", capRefresh: "Refresh", capLoading: "Loading…", capFailed: "Unable to read capacity. Try refreshing.",
-      upstreamSectionTag: "Upstream Live Compact settings (v1.3.3)",
+      upstreamSectionTag: `Upstream Live Compact settings (v${upstreamVersion})`,
       forkDividerBadge: "▼ Personal SQLite Fork Extensions (Isolated From Upstream Above) ▼",
       forkTitle: "Personal Fork Extensions · Live Compact SQLite",
       forkTag: "Fork-only · Not upstream",
@@ -1031,7 +1032,7 @@ window.__ModuleLoader__.load({
       precisePreviewShort: "Precise preview",
       preciseQueryShort: "Anchored query",
       latest: "latest", "paper-v1": "paper-v1", experimental: "experimental",
-      loaded: "🟢 Live Compact v1.3.2 loaded",
+      loaded: `🟢 Live Compact SQLite v${packageVersion} loaded`,
       currentMode: "Current mode preview", modeHybrid: "3-layer fusion mode (ingress archival + local cuts + stage folding)", modePenro: "Pure Penro Loop mode (ingress archival + stage folding)", modeIngress: "Ingress-only mode", modeCustom: "Custom mode",
       appendReady: "GPT-6.2+ append-only ready", appendOn: "GPT-6.2+ append-only forced on", appendOff: "GPT-6.2+ append-only disabled", preSlim: "Official summary path: auto pre-slim enabled",
       previewHint: "Reload presets after saving. Existing sessions may still use their previous settings.", reviewHint: "Review compaction statistics:",

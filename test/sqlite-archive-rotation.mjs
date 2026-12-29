@@ -233,3 +233,69 @@ test("a rejected SQLite retraction cannot leave a single orphan or mask the veri
   assert.equal(n, 2);
   assert.equal(archiveUsage(root), bytes);
 });
+
+function decisionFixture(t, recovery = false) {
+  const ctx = setup(t);
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  process.env.SPINE_SHADOW_MAX_BYTES = "2048";
+  t.after(() => {
+    if (previous === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+  });
+  const lock = join(ctx.root, ".spine-rotation.lock");
+  if (recovery) writeFileSync(lock, JSON.stringify({ v: 1, pid: 999999999, id: "c".repeat(48) }) + "\n");
+  const alerts = () => readFileSync(join(ctx.root, "spine-maintenance.jsonl"), "utf8").trim().split("\n").map(JSON.parse);
+  const append = (message, options) => appendDecision(ctx.root, { sid: "current", message }, options);
+  return { ...ctx, lock, alerts, append };
+}
+
+test("oversized decisions never evict SQLite backups and warnings are rate limited", t => {
+  const { save, append, alerts, root } = decisionFixture(t);
+  const { file } = save("cut-1-aaaaaaaa.txt", "x".repeat(2000));
+  for (let i = 0; i < 2; i++) assert.equal(append("界".repeat(1000)), false);
+  assert.equal(archiveUsage(root), 2000);
+  assert.equal(archiveRead(file).length, 2000);
+  assert.deepEqual(alerts().map(a => [a.event, a.reason, a.used, a.cap]),
+    [["decision-write-blocked", "oversize", 2000, 2048]]);
+});
+
+test("recovered SQLite decision writes resume without replacing the dead holder fence", t => {
+  const { root, lock, append } = decisionFixture(t, true);
+  const fence = readFileSync(lock);
+  for (let i = 0; i < 3; i++) assert.equal(append(i), true);
+  assert.deepEqual(readFileSync(lock), fence);
+  const log = archiveRead(join(root, "spine-decisions.jsonl")).toString();
+  assert.deepEqual(log.trim().split("\n").map(line => JSON.parse(line).message), [0, 1, 2]);
+});
+
+for (const owner of ["dead", "live", "missing", "current", "protected", "pending"]) {
+  test(`recovered SQLite decisions only reclaim verified retired siblings: ${owner}`, t => {
+    const { root, append, alerts } = decisionFixture(t, true);
+    const dir = join(root, owner === "current" ? "current" : "sibling");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "cut-1-aaaaaaaa.txt");
+    archivePut(file, "x".repeat(2000));
+    if (owner !== "missing") writeFileSync(join(dir, "owner"), String(owner === "live" ? process.pid : 999999999));
+    if (owner === "pending") writeFileSync(file + ".pending", "pending");
+    const ok = append("a".repeat(120), { protectPaths: owner === "protected" ? [file] : [] });
+    assert.equal(ok, owner === "dead");
+    assert.equal(!!archiveStat(file), !ok);
+    if (!ok) assert.equal(alerts()[0].used, 2000);
+  });
+}
+
+test("recovered SQLite decisions preserve both ingress rows when either is protected", t => {
+  const { root, append } = decisionFixture(t, true);
+  const dir = join(root, "sibling");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "owner"), "999999999");
+  const prefix = join(dir, "ingress-" + "a".repeat(64));
+  archivePut(prefix + ".raw", "x".repeat(2000));
+  archivePut(prefix + ".json", "{}");
+  for (const suffix of [".raw", ".json"]) {
+    assert.equal(append("x".repeat(120), { protectPaths: [prefix + suffix] }), false);
+    assert.equal(archiveUsage(root), 2002);
+  }
+  assert.equal(append("x".repeat(120)), true);
+  for (const suffix of [".raw", ".json"]) assert.equal(archiveStat(prefix + suffix), null);
+});

@@ -620,15 +620,19 @@ function textContent(node) {
 
 test("the leading status banner and every field are localized", () => {
   const ui = harness();
+  const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const base = readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8").match(/^## v([0-9.]+)/m)[1];
   for (const [locale, loaded, mode, ready, slim] of [
-    ["zh", /🟢 Live Compact v1\.3\.2 已加载/, /当前模式预览: 三层融合/, /GPT-6\.2\+ append-only 已就绪/, /自动 pre-slim 已开启/],
-    ["en", /🟢 Live Compact v1\.3\.2 loaded/, /Current mode preview: 3-layer fusion/, /GPT-6\.2\+ append-only ready/, /auto pre-slim enabled/],
+    ["zh", "已加载", /当前模式预览: 三层融合/, /GPT-6\.2\+ append-only 已就绪/, /自动 pre-slim 已开启/],
+    ["en", "loaded", /Current mode preview: 3-layer fusion/, /GPT-6\.2\+ append-only ready/, /auto pre-slim enabled/],
   ]) {
     const page = ui.render("page", locale);
     assert.equal(page.children[0].props.id, "live-compact-status");
     assert.equal(page.children[0].props.role, "status");
     const banner = textContent(page.children[0]);
-    for (const expected of [loaded, mode, ready, slim, /npx dsh-live-compact stats --review/]) assert.match(banner, expected);
+    assert.ok(banner.includes(`🟢 Live Compact SQLite v${version} ${loaded}`));
+    assert.ok(textContent(page).includes(locale === "zh" ? `上游 v${base}` : `settings (v${base})`));
+    for (const expected of [mode, ready, slim, /npx dsh-live-compact stats --review/]) assert.match(banner, expected);
     assert.match(ui.render("summary", locale), mode);
   }
   for (const field of ui.fields("en")) {
@@ -1365,12 +1369,14 @@ test("legacy aliases and empty preset lists stay untouched until explicitly edit
 
 test("building the dock preserves bundle line endings and blank lines", async (t) => {
   const fixture = [
-    "before", "    // BEGIN GENERATED DOCK — npm run build:client",
+    '    const packageVersion = "10.4.9", upstreamVersion = "1.3.7";', "    // BEGIN GENERATED DOCK — npm run build:client",
     "    first", "", "    last", "    // END GENERATED DOCK", "after", "",
   ];
   const root = mkdtempSync(join(tmpdir(), "dock-build-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "client"));
+  writeFileSync(join(root, "package.json"), JSON.stringify({ version: "10.4.9" }));
+  writeFileSync(join(root, "CHANGELOG.md"), "## v1.3.7 (fixture)\n");
   const build = join(root, "client/build.mjs");
   copyFileSync(new URL("../client/build.mjs", import.meta.url), build);
   const target = join(root, "client.js");
@@ -1378,7 +1384,7 @@ test("building the dock preserves bundle line endings and blank lines", async (t
   for (const eol of ["\n", "\r\n"]) {
     for (const sourceEol of ["\n", "\r\n"]) {
       const expected = fixture.join(eol);
-      writeFileSync(target, expected.replace("    first", "    stale"));
+      writeFileSync(target, expected.replace("    first", "    stale").replace("10.4.9", "10.4.1").replace("1.3.7", "1.3.0"));
       writeFileSync(join(root, "client/live-compact-dock.js"), ["first", "", "last", ""].join(sourceEol));
       for (let i = 0; i < 2; i++) {
         await import(pathToFileURL(build).href + "?run=" + ++run);

@@ -1,3 +1,7 @@
+## 10.4.4 · 上游 v1.3.5
+
+修复 SQLite 决策日志超限时误回收备份的问题。恢复轮转锁后，决策写入只允许回收经核实已退出的其他会话归档，受阻时记录限频告警。JSON 诊断保留数字原值和美元符号。中英文设置页分别展示个人版与上游版本。
+
 ## 10.4.3 · 同步上游 v1.3.5
 
 个人 SQLite 版从 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases) 安装。下文 npm 示例对应上游原版。保留个人设置分区和九项开关，官方摘要备份支持从 SQLite 回读。上游已默认识别 OPS 读取，扩展只读保护还会核对 PTC 子调用的配对与成功状态。
@@ -113,7 +117,7 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 
 > **个人分支 · dsh-live-compact-sqlite**
 >
-> 本仓库 Fork 自 [Tranquillitatis-Lab / dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)，初始基线为上游 1.2.0（提交 `95caa83`），当前已合并同步上游 **1.3.0**（提交 `7d8e09b`）。感谢 **MerkyorLynn** 与所有上游贡献者——Live Compact“边做边压、保留前缀、原文可回读”的设计非常契合我的使用习惯，本分支无意替代上游，只为解决我个人项目中的特定卡顿。
+> 本仓库 Fork 自 [Tranquillitatis-Lab / dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)，初始基线为上游 1.2.0（提交 `95caa83`），当前同步上游 **1.3.5**（提交 `fef1c7b`）。感谢 **MerkyorLynn** 与所有上游贡献者——Live Compact“边做边压、保留前缀、原文可回读”的设计非常契合我的使用习惯，本分支无意替代上游，只为解决我个人项目中的特定卡顿。
 >
 > **为什么做这个分支（个人项目个案，非上游普遍缺陷）**
 >
@@ -132,11 +136,11 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 >
 > **个人版安装与版本**
 >
-> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.3.4`** 基于上游 `1.3.0`，支持离线接管归档与决策日志，使用事务计量容量，保留原有压缩策略），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
+> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.4.4`** 基于上游 `1.3.5`，支持离线接管归档与决策日志，使用事务计量容量，保留原有压缩策略），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
 >
-> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.3.4/dsh-live-compact-10.3.4.tgz
+> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.4.4/dsh-live-compact-10.4.4.tgz
 > - **Station 桌面端**：下载 `.tgz` 在插件设置中离线安装，或在插件管理中将 `dsh-live-compact` 依赖指定为上述 URL。
-> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.3.4/dsh-live-compact-10.3.4.tgz`
+> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.4.4/dsh-live-compact-10.4.4.tgz`
 >
 > 安装后无需任何配置，默认使用 SQLite。
 >
@@ -149,7 +153,7 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 >    ```
 >    （若使用默认位置，macOS/Linux 归档根目录通常为 `~/.dsh/compaction-spine/shadow`，安装了插件依赖后也可直接从安装包目录运行该脚本。）
 > 3. 备份原 `shadow` 目录（连同其中的 `backups/` 个人备份包），将导出目录的内容放回原 `shadow` 位置（或通过 `SPINE_SHADOW_DIR` 指定导出目录）。
-> 4. 卸载个人版，按下方上游官方说明安装 `dsh-live-compact@1.3.0`。切换后请核对旧卡片回读、补录游标与容量轮转。
+> 4. 卸载个人版，按下方上游官方说明安装 `dsh-live-compact@1.3.5`。切换后请核对旧卡片回读、补录游标与容量轮转。
 >
 > ---
 >

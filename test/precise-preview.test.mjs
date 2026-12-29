@@ -348,3 +348,81 @@ test("adaptive diagnostic receipt points at the original failure instead of a br
   const page = await x.context({action:"read",target:"ingress:hint",offset:489,limit:3});
   assert.equal(page.lines[1].text, "Error: short read");
 });
+
+test("JSON diagnostics preserve numeric lexemes, literal replacement tokens and duplicate-key safety", async t => {
+  const flags = { precisePreview: true, adaptivePreview: true, multiDiagnostics: true, mixedPreview: true };
+  const pad = "x".repeat(230000);
+  const x = await setup(t, flags);
+  x.begin();
+
+  const cases = [
+    ["num", '"failed":9007199254740993', "failed=9007199254740993"],
+    ["escaped-num", '"\\u0066ailed":9007199254740993', "failed=9007199254740993"],
+    ["long-num", `"failed":${"9".repeat(210)}`, null],
+    ["trail", '"failed":1.50', "failed=1.50"],
+    ["huge", '"failed":1e309', "failed=1e309"],
+    ["tiny", '"failed":1e-400', "failed=1e-400"],
+    ["frac", '"failed":0.5', "failed=0.5"],
+    ["money", '"error":"got $& instead of $1 ($$ $` $\')"', "got $& instead of $1 ($$ $` $\')"],
+    ["dup", '"error":"fake", "error":"real"', null],
+    ["dup-esc", '"error":"fake", "\\u0065rror":"real"', null],
+    ["dup-failed", '"failed":0, "failed":9007199254740993', null],
+    ["dup-other", '"a":1, "a":2, "failed":9007199254740993', null],
+    ["dup-nested", '"error":{"message":"fake","message":"real"},"failed":1', null],
+    ["dup-errors", '"errors":[{"message":"fake","message":"real"}],"failed":1', null],
+    ["dup-proto", '"__proto__":1, "__proto__":2, "error":"boom"', null],
+    ["proto-ok", '"__proto__":1, "error":"boom"', "boom"],
+    ["zero", '"failed":0', null],
+    ["neg-zero", '"failed":-0', null],
+    ["zero-frac", '"failed":0.0', null],
+    ["neg", '"failed":-1', null],
+    ["fallback", '"error":null, "failure":"used"', "used"],
+    ["no-fallback", '"error":false, "failure":"ignored"', null],
+    ["zero-error-fall", '"error":"0", "failed":9007199254740993', "failed=9007199254740993"],
+  ];
+
+  for (const [id, field, expected] of cases) {
+    const arr = `[{${field},"msg":"${pad}"},{"ok":true}]`;
+    const arrView = (await ingress(x, `arr-${id}`, arr)).content[0].text;
+    if (expected === null) assert.doesNotMatch(arrView, /\[diagnostic @/, `array ${id}`);
+    else assert.ok(arrView.includes(`[diagnostic @ index 0] ${expected}\nFirst: {`), `array ${id}: ${arrView.slice(0, 180)}`);
+
+    const obj = `{${field},"msg":"${pad}"}`;
+    const objView = (await ingress(x, `obj-${id}`, obj)).content[0].text;
+    if (expected === null) assert.doesNotMatch(objView, /\[diagnostic @/, `object ${id}`);
+    else assert.ok(objView.includes(`[diagnostic @ root] ${expected}\nSample: {`), `object ${id}: ${objView.slice(0, 180)}`);
+
+    const nd = `{"ok":true}\n{${field},"msg":"${pad}"}\n{"ok":true}`;
+    const ndView = (await ingress(x, `nd-${id}`, nd)).content[0].text;
+    if (expected === null) assert.doesNotMatch(ndView, /\[diagnostic @/, `ndjson ${id}`);
+    else assert.ok(ndView.includes(`[diagnostic @ line 2] ${expected}\nFirst: {`), `ndjson ${id}: ${ndView.slice(0, 180)}`);
+  }
+
+  const escapedKeyArr = `[{"\\u0066ailed":9007199254740993,"msg":"${pad}"},{"ok":true}]`;
+  assert.ok((await ingress(x, "arr-esc-key", escapedKeyArr)).content[0].text.includes("[diagnostic @ index 0] failed=9007199254740993\nFirst: {"));
+
+  const skipDupArr = `[{"error":"fake","error":"real"},{"failed":9007199254740993,"msg":"${pad}"}]`;
+  const skipDupArrView = (await ingress(x, "arr-skip-dup", skipDupArr)).content[0].text;
+  assert.doesNotMatch(skipDupArrView, /@ index 0\]/);
+  assert.ok(skipDupArrView.includes("[diagnostic @ index 1] failed=9007199254740993\nFirst: {"));
+
+  const skipDupNd = `{"ok":true}\n{"error":"fake","error":"real"}\n{"failed":9007199254740993,"msg":"${pad}"}`;
+  const skipDupNdView = (await ingress(x, "nd-skip-dup", skipDupNd)).content[0].text;
+  assert.doesNotMatch(skipDupNdView, /@ line 2\]/);
+  assert.ok(skipDupNdView.includes("[diagnostic @ line 3] failed=9007199254740993\nFirst: {"));
+
+  const errorsObj = `[{"errors":[{"message":"nested fail"}],"msg":"${pad}"},{"ok":true}]`;
+  assert.ok((await ingress(x, "arr-errors-obj", errorsObj)).content[0].text.includes("[diagnostic @ index 0] nested fail\nFirst: {"));
+
+  // Stock previewBody path (no estimate) also uses exact lexical diagnostics.
+  assert.match(previewBody('[{"failed":9007199254740993},{"ok":true}]', [], false, { precisePreview: true }), /\[diagnostic @ index 0\] failed=9007199254740993/);
+  assert.doesNotMatch(previewBody('[{"error":"fake","error":"real"}]', [], false, { precisePreview: true }), /\[diagnostic @/);
+
+  // Disabled flags keep upstream behavior without diagnostics.
+  const off = await setup(t, { precisePreview: false, adaptivePreview: false, multiDiagnostics: false, mixedPreview: false });
+  off.begin();
+  const offRaw = `[{"failed":9007199254740993,"msg":"${pad}"},{"ok":true}]`;
+  const offView = (await ingress(off, "off-num", offRaw)).content[0].text;
+  assert.doesNotMatch(offView, /\[diagnostic @/);
+  assert.ok(offView.includes('First: {"failed":9007199254740993'));
+});
