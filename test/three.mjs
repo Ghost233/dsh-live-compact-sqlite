@@ -219,8 +219,18 @@ runPruneAfterCapture(["good"], new Set(["good"]), () => {
 });
 assert.equal(fullWrites, 1);
 rmSync(`${trusted.path}.meta.json`);
-const missingMeta = captureToolResult({ dir: trust, toolCallId: "id-trust", text: "ORIGINAL", turn: 1, name: "bash" });
+const tampered = captureToolResult({ dir: trust, toolCallId: "id-trust", text: "ORIGINAL", turn: 1, name: "bash" });
+assert.equal(tampered.ok, false);
+assert.equal(tampered.reason, "duplicate-tool-call-id");
+assert.equal(readFileSync(trusted.path, "utf8"), "TAMPERED");
+assert.equal(existsSync(`${trusted.path}.meta.json`), false);
+const intact = { dir: trust, toolCallId: "id-intact", text: "ORIGINAL", turn: 1, name: "bash" };
+const beforeRecovery = captureToolResult(intact);
+assert.equal(beforeRecovery.ok, true);
+rmSync(`${beforeRecovery.path}.meta.json`);
+const missingMeta = captureToolResult(intact);
 assert.equal(missingMeta.ok, true);
+assert.equal(verifiedRaw(missingMeta).text, intact.text);
 assert.equal(existsSync(`${missingMeta.path}.meta.json`), true);
 const restored = restoreToolText(
   { role: "tool", toolCallId: "call-raw", content: "head\n\n[... tool result middle pruned ...]\n\ntail" },
@@ -250,14 +260,15 @@ assert.deepEqual(chooseKeptSpan(rounds, () => 1000, 32000), { start: 0, end: 5 }
 
 assert.equal(isPluginShadowName("raw-0123456789abcdef.txt"), true);
 assert.equal(isPluginShadowName("raw-0123456789abcdef.txt.meta.json"), false);
-const dead = join(root, "session-dead");
+const rotation = join(root, "rotation");
+const dead = join(rotation, "session-dead");
 mkdirSync(dead, { recursive: true });
 writeFileSync(join(dead, "raw-0123456789abcdef.txt"), "x".repeat(80));
 writeFileSync(join(dead, "raw-0123456789abcdef.txt.meta.json"), "{}");
 const rotated = rotateShadow({
-  dir: root,
+  dir: rotation,
   incomingBytes: 10,
-  protectPath: join(root, "session-mine", "cut-1-aaaaaaaa.txt"),
+  protectPath: join(rotation, "session-mine", "cut-1-aaaaaaaa.txt"),
   sessionKey: "session-mine",
   cap: 20,
 });
@@ -267,23 +278,28 @@ assert.equal(existsSync(join(dead, "raw-0123456789abcdef.txt.meta.json")), false
 const keptRaw = join(dead, "raw-aaaaaaaaaaaaaaaa.txt");
 writeFileSync(keptRaw, "keep-this-raw");
 writeFileSync(join(dead, "raw-bbbbbbbbbbbbbbbb.txt"), "drop-this-raw");
-rotateShadow({
-  dir: root,
+const protectedRotation = {
+  dir: rotation,
   incomingBytes: 10,
-  protectPath: join(root, "session-mine", "cut-2-bbbbbbbb.txt"),
+  protectPath: join(rotation, "session-mine", "cut-2-bbbbbbbb.txt"),
   protectPaths: [keptRaw],
   sessionKey: "session-mine",
-  cap: 20,
-});
+};
+// Rotation must be feasible before any unprotected backups are discarded.
+const required = Buffer.byteLength("keep-this-raw") + protectedRotation.incomingBytes;
+assert.equal(rotateShadow({ ...protectedRotation, cap: required - 1 }).ok, false);
+assert.equal(existsSync(keptRaw), true);
+assert.equal(existsSync(join(dead, "raw-bbbbbbbbbbbbbbbb.txt")), true);
+assert.equal(rotateShadow({ ...protectedRotation, cap: required }).ok, true);
 assert.equal(existsSync(keptRaw), true);
 assert.equal(existsSync(join(dead, "raw-bbbbbbbbbbbbbbbb.txt")), false);
 
 const index = readFileSync(new URL("../index.js", import.meta.url), "utf8");
-assert.equal(index.includes("if (!decision.cut) return null"), true);
-assert.equal(index.includes("runPruneAfterCapture"), true);
-const guarded = index.slice(index.indexOf("function guarded"));
-assert.equal(guarded.includes("engine.captureSession(session)"), true);
-assert.equal(guarded.indexOf("engine.captureSession(session)") < guarded.indexOf("runPruneAfterCapture"), true);
+assert.equal(index.includes('if (!decision.cut) return skip("active-job")'), true);
+assert.equal(index.includes("owner.guardPrune(session, next)"), true);
+const guarded = index.slice(index.indexOf("  guardPrune(session, next) {"), index.indexOf("  restorePruneGuard() {"));
+assert.equal(guarded.includes("this.captureSession(session)"), true);
+assert.equal(guarded.indexOf("this.captureSession(session)") < guarded.indexOf("runPruneAfterCapture"), true);
 assert.equal(index.includes("toolCallId: event?.data?.message?.toolCallId"), true);
 assert.equal(index.includes("rawExcerptText"), true);
 assert.equal(index.includes("withoutFullBackupClaim"), true);

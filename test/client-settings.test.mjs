@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 
 // Optional local integration run against the matching host's unmodified model.
@@ -1358,4 +1361,29 @@ test("legacy aliases and empty preset lists stay untouched until explicitly edit
   assert.equal(ui.snapshot().user.penroPreset, "vnext");
   assert.deepEqual(ui.snapshot().user.takeoverPresets, []);
   ui.dispose();
+});
+
+test("building the dock preserves bundle line endings and blank lines", async (t) => {
+  const fixture = [
+    "before", "    // BEGIN GENERATED DOCK — npm run build:client",
+    "    first", "", "    last", "    // END GENERATED DOCK", "after", "",
+  ];
+  const root = mkdtempSync(join(tmpdir(), "dock-build-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "client"));
+  const build = join(root, "client/build.mjs");
+  copyFileSync(new URL("../client/build.mjs", import.meta.url), build);
+  const target = join(root, "client.js");
+  let run = 0;
+  for (const eol of ["\n", "\r\n"]) {
+    for (const sourceEol of ["\n", "\r\n"]) {
+      const expected = fixture.join(eol);
+      writeFileSync(target, expected.replace("    first", "    stale"));
+      writeFileSync(join(root, "client/live-compact-dock.js"), ["first", "", "last", ""].join(sourceEol));
+      for (let i = 0; i < 2; i++) {
+        await import(pathToFileURL(build).href + "?run=" + ++run);
+        assert.equal(readFileSync(target, "utf8"), expected);
+      }
+    }
+  }
 });

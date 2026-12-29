@@ -41,3 +41,22 @@ for (const trigger of ["pressure", "context-overflow"]) {
     assert.ok(sqliteReadRawByPath(record.path, {includeText:true}).text === text);
   });
 }
+
+test("worker publishes a SQLite ingress pair and reads the exact source", async t => {
+  const x = await setup(t);
+  const root = process.env.SPINE_SHADOW_DIR;
+  markSqliteStoreReady(root);
+  activateArchives(root);
+  finishArchiveMigration(root);
+  t.after(closeAllSqliteStores);
+  x.begin();
+  const exec = { agent: x.agent, name: "bash", arguments: { command: "pwd" }, callId: "workerdb", signal: x.signal };
+  const text = "original text\n".repeat(18000);
+  const result = { content: [{ type: "text", text }], isError: false };
+  const run = () => x.tools.ctx.waterfall("tools/post-execute", exec, result, async () => ({ kind: "accept" }));
+  assert.match((await run()).content[0].text, /shadow:ingress:workerdb/);
+  assert.equal((await run()).content, undefined);
+  assert.equal(openSqliteStore(root).prepare("SELECT count(*) AS n FROM archives").get().n, 2);
+  const page = await x.context({ action: "read", target: "ingress:workerdb#L12001" });
+  assert.equal(page.lines[0].text, "original text");
+});

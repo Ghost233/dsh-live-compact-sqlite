@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24">
+  <title>Live Compact</title>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="2">
+    <path d="M2 16l10 5.5L22 16" stroke="#2563eb"/>
+    <path d="M2 12l10 5.5L22 12" stroke="#0284c7"/>
+    <path d="M12 2.5 22 8l-10 5.5L2 8z" fill="#14b8a6" stroke="#0d9488"/>
+  </g>
+</svg>

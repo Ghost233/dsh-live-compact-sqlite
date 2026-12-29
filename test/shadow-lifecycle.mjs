@@ -10,6 +10,7 @@ import { contentHash, pointerFor, PRUNE_MARKER, rawName } from "../raw.js";
 import { sessionDir } from "../shadow.js";
 import { fixture, runtime } from "./helpers/runtime.mjs";
 import { windowsAclCall } from "./helpers/windows-acl.mjs";
+import { withRecoveryClock } from "./helpers/recovery-clock.mjs";
 
 test("capture cursor never writes through a parent replaced while opening the temporary file", { skip: process.platform === "win32" }, (t) => {
   const h = runtime(t);
@@ -172,11 +173,14 @@ test("restart restores visible raw references before guarded prune and a real lo
   const { engine, ctx } = h.engine();
   assert.equal(engine.rawSeen.size, 0);
   engine.ensurePruneGuard();
-  assert.doesNotThrow(() => ctx.toolResultPruner.pruneSession(f.session));
-  assert.equal(h.pruneCalls, 1);
-  assert.equal(engine.rawSeen.get(engine.rawKey(f.session, "long"))?.ok, true);
-  assert.equal(engine.rawSeen.get(engine.rawKey(f.session, "long")).sha256, original.sha256);
-  await engine.finishTurn(f.agent());
+  // Keep the shared ancestor stable through both cold prune and cut revalidation.
+  await withRecoveryClock(t, sessionDir(h.root, f.session.id), "long", 0, async () => {
+    assert.doesNotThrow(() => ctx.toolResultPruner.pruneSession(f.session));
+    assert.equal(h.pruneCalls, 1);
+    assert.equal(engine.rawSeen.get(engine.rawKey(f.session, "long"))?.ok, true);
+    assert.equal(engine.rawSeen.get(engine.rawKey(f.session, "long")).sha256, original.sha256);
+    await engine.finishTurn(f.agent());
+  });
   assert.equal(f.summaries().length, 1);
   assert.deepEqual(f.summaries()[0].data.shadowedSeqs, f.longRound);
   const cuts = readdirSync(sessionDir(h.root, f.session.id)).filter((name) => name.startsWith("cut-") && name.endsWith(".txt"));

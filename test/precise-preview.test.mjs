@@ -309,11 +309,12 @@ test("structured samples keep original error positions and distinguish clean rec
 test("enhanced preview points back to the exact archived ANSI and emoji boundary", async t => {
   const x = await setup(t, { precisePreview: true });
   x.begin();
-  const text = "\x1b[31m" + "a".repeat(1499) + "😀" + "x".repeat(210000) + "\x1b[0m";
+  const text = "\x1b[31m" + "a".repeat(479) + "😀" + "x".repeat(210000) + "\x1b[0m";
+  // The 650-token cap selects the compact 480-column excerpt.
   const preview = (await ingress(x, "gap", text)).content[0].text;
   const gap = /omitted \[L1:C(\d+), L1:C(\d+)\)/.exec(preview);
   assert.ok(gap);
-  assert.equal(Number(gap[2]), text.length - 1754);
+  assert.equal(Number(gap[2]), text.length - 564);
   const page = await x.context({ action: "read", target: "ingress:gap", offset: 1, column: Number(gap[1]) });
   assert.ok(page.lines[0].text.startsWith("😀"));
   assert.equal(page.lines[0].text, text.slice(Number(gap[1]), page.nextColumn));

@@ -5,7 +5,9 @@ import { hybridSettings } from "./settings.js";
 import { isBridgeCallId, MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
 import { registerLiveCompactDock } from "./penro-dock.js";
-import { offload } from "./penro-ingress.js";
+import { priceNotice, revisionPlan } from "./penro-revisions.js";
+import { prefixInspector } from "./penro-subagents.js";
+import { pendingIngressMetrics, prepareOffload } from "./penro-ingress.js";
 import { captureLegacyKind } from "./penro-ingress-kind.js";
 
 const registries = new WeakMap(),
@@ -83,9 +85,27 @@ export function owns(engine, agent) {
   return ownsProvider(engine, agent, activeCompaction(agent));
 }
 
+// Session IDs survive reopen. Check the objects without touching stateFor(),
+// which is also the host's authoritative rebind operation.
+export function attachedTo(state, session) {
+  return (!state?.statsPrefix || state.statsPrefix.session.deref() === session) &&
+    (!state?.penro?.session || state.penro.session.deref() === session);
+}
+
+export function currentAgent(engine, agent, pairing) {
+  const session = agent?.session;
+  if (!session?.id) return false;
+  const state = engine.sessionState?.get(session.id);
+  if (!attachedTo(state, session)) return false;
+  const live = pairing.liveAgent(state);
+  if (live && original(live) !== original(agent)) return false;
+  const registered = engine.hostService?.("agents")?.get?.(session.id);
+  return !registered || original(registered) === original(agent);
+}
+
 function register(tools, engines, pairing) {
   function owner(agent) {
-    for (const engine of engines) if (owns(engine, agent)) return engine;
+    for (const engine of engines) if (currentAgent(engine, agent, pairing) && owns(engine, agent)) return engine;
   }
   const unregister = tools.register({
     name: "live_compact_context",
@@ -98,6 +118,15 @@ function register(tools, engines, pairing) {
     async execute(args, exec) {
       const engine = owner(exec.agent);
       if (!engine) throw Error("No active Live Compact session");
+      const session = exec.agent.session;
+      // Reads and folds can synchronously rotate the same root as a sibling
+      // session's metrics. Wait here, never after accepting a preview.
+      let metrics;
+      while ((metrics = pendingIngressMetrics())) {
+        await metrics;
+        if (owner(exec.agent) !== engine || exec.agent.session !== session)
+          throw Error("No active Live Compact session");
+      }
       const controller = sessionController(engine, exec.agent, pairing);
       return JSON.stringify(await controller.execute(args, exec));
     },
@@ -134,13 +163,39 @@ function register(tools, engines, pairing) {
       }
       if (decision?.kind !== "accept" || "value" in decision || "content" in decision) return decision;
       try {
-        const replacement = offload(
-          engine,
-          exec,
-          result,
-          sessionController(engine, exec.agent, pairing),
-          hybridSettings(engine.liveConfig),
-        );
+        const { agent } = exec, { session } = agent;
+        const controller = sessionController(engine, agent, pairing);
+        const compute = (notice, read) => prepareOffload(engine, exec, result, controller, hybridSettings(engine.liveConfig), notice, read);
+        // An intact table may fit the window but still need a dependency
+        // warning. Price declared revisions with their fallback from the
+        // start. Ordinary observations need no history scan until offload.
+        const modern = controller.policy.settings.preset !== "paper-v1";
+        const declared = modern && result.meta?.liveCompact?.table !== undefined;
+        const initial = declared && revisionPlan(exec, result);
+        let plan = compute(initial?.fallback && { text: initial.fallback, compared: false });
+        if (!plan) return decision;
+        const snapshot = session.seq;
+        const revision = declared ? initial : modern && revisionPlan(exec, result);
+        if (revision?.request) {
+          let notice;
+          try {
+            notice = await engine.tableChange(agent, revision.request, plan.archive.body);
+          } catch { /* Missing, stale or unreadable bases can only yield a snapshot. */ }
+          if (agent.session !== session || session.seq !== snapshot || !plan.current() || owner(agent) !== engine) return decision;
+          const hint = priceNotice(notice, controller.estimate, revision.fallback);
+          if (hint && hint !== revision.fallback) plan = compute({ text: hint, compared: true }, plan.read);
+          if (!plan) return decision;
+        }
+        const receipt = await engine.saveIngressAsync(exec.agent, plan.archive);
+        const current = () => owner(exec.agent) === engine && hybridSettings(engine.liveConfig).ingressOffload &&
+          (!revision || (agent.session === session && session.seq === snapshot)) &&
+          plan.current() && receipt.current();
+        if (!receipt || !current()) return decision;
+        // Staging may yield. No pending trial, charge or worker write until
+        // the final check, and no await between that check and publication.
+        const commit = await receipt.record(plan.details);
+        if (typeof commit !== "function" || !current()) return decision;
+        const replacement = plan.publish(commit);
         return replacement ? { ...decision, ...replacement } : decision;
       } catch (error) {
         engine.ctx.logger?.warn?.(
@@ -183,10 +238,10 @@ function wrap(llm, engines, pairing, markers) {
       for (const engine of engines) {
         const state = engine.sessionState.get(options.sessionId);
         const agent = pairing.liveAgent(state);
-        if (!agent || !owns(engine, agent)) continue;
+        if (!currentAgent(engine, agent, pairing) || !owns(engine, agent)) continue;
+        let controller;
         try {
-          const controller = sessionController(engine, agent, pairing);
-          controller.l3SinceAttach.requests++;
+          controller = sessionController(engine, agent, pairing);
           if (paused(state) || engine.appendOnlyGuard(agent, options) || !hybridSettings(engine.liveConfig).stageFold) {
             controller.invalidateGrant();
             controller.configure(agent, options);
@@ -204,6 +259,9 @@ function wrap(llm, engines, pairing, markers) {
           }
         } catch (error) {
           engine.ctx.logger?.warn?.("Live Compact notice unavailable: " + error.message);
+        } finally {
+          // configure() may have rebound the controller and reset its counters.
+          if (controller) controller.l3SinceAttach.requests++;
         }
         break;
       }
@@ -288,7 +346,17 @@ const hint = "status | preset latest|paper-v1|experimental|inherit | freeze | un
 // A service can be shared by multiple preset revisions. Never use the first
 // engine's config, or accept a web session ID as an archive directory.
 function controlsFor(engines, pairing) {
-  function run(sessionId, request, invokingAgent) {
+  const inspect = prefixInspector(pairing.firstStepKind);
+  const visible = engine => engines.has(engine) && !engine.disposed && !engine.standDown() &&
+    hybridSettings(engine.liveConfig).showStatusPill;
+  const isChild = (header, id) => header?.origin === "subagent" && header.id === id &&
+    typeof header.parentSession === "string" && !!header.parentSession && header.parentSession !== id;
+  function residentChild(engine, id) {
+    const agent = engine.hostService("agents")?.get?.(id);
+    const session = agent ? agent.session : engine.hostService("sessions")?.get?.(id);
+    if (session?.id === id && isChild(session.header, id)) return session;
+  }
+  function run(sessionId, request, invokingAgent, details = false) {
     if (!sessionId) return null;
     let resident = false, unmanaged = false;
     for (const engine of engines) {
@@ -299,6 +367,7 @@ function controlsFor(engines, pairing) {
       if (!agent) continue;
       resident = true;
       if (agent.session?.id !== sessionId) continue;
+      if (invokingAgent && !currentAgent(engine, agent, pairing)) continue;
       if (!owns(engine, agent)) {
         const active = activeCompaction(agent);
         // Missing or unstable lookups cannot establish a competing owner.
@@ -308,7 +377,21 @@ function controlsFor(engines, pairing) {
       }
       const controller = sessionController(engine, agent, pairing);
       if (request) changeControls(controller.state, agent, request.action, request.preset);
-      return controlStatus(engine, agent, controller, { dock: !invokingAgent });
+      const session = agent.session;
+      const result = controlStatus(engine, agent, controller, { dock: !invokingAgent });
+      if (details !== "1") return result;
+      return result.then(async status => {
+        if (!status?.childCount || status.showStatusPill === false) return status;
+        const prefix = controller.state.statsPrefix;
+        const catalog = prefix?.children;
+        if (!catalog || prefix.session.deref() !== session) return null;
+        const children = await inspect.children(engine, sessionId, catalog);
+        if (!engines.has(engine) || agent.session !== session || controller.state.statsPrefix !== prefix ||
+            (typeof registry?.get === "function" && registry.get(sessionId) !== agent) || !owns(engine, agent) ||
+            engine.sessionState.get(sessionId) !== controller.state ||
+            !hybridSettings(engine.liveConfig).showStatusPill) return null;
+        return { ...status, childCount: children.length, children };
+      });
     }
     if (unmanaged && !request && !invokingAgent) {
       return { sessionId, managed: false, showStatusPill: false, reason: "other-compaction-engine" };
@@ -316,23 +399,53 @@ function controlsFor(engines, pairing) {
     return resident ? null : undefined;
   }
   return {
-    async getStatus(id) {
-      const live = run(id);
-      if (live !== undefined) return live;
-      // DSH can show a stored conversation without mounting its Agent. Do not
-      // resume it, open an event reader or derive an archive path from a web ID.
+    async getStatus(id, details = false) {
+      const currentStatus = () => run(id, null, null, details);
+      const live = currentStatus();
+      if (live || !id) return live;
+      // A still-bound child can belong to a different preset revision. Its
+      // event receipts are readable by the owner, but controls must stay with
+      // the owning controller. No stateFor(), wake-up or parent substitution.
       for (const engine of engines) {
-        if (engine.disposed || engine.standDown() || !hybridSettings(engine.liveConfig).showStatusPill) continue;
+        if (!visible(engine)) continue;
+        const session = residentChild(engine, id);
+        if (!session) continue;
+        const { parentSession, createdAt } = session.header;
+        const card = { sessionId: id, storedChild: true, cold: true, inspectStored: true };
+        if (!details) return card;
+        const enabled = hybridSettings(engine.liveConfig).firstStepPrefix;
+        const history = await inspect.resident(engine, session, enabled).catch(() => null);
+        if (!visible(engine) || residentChild(engine, id) !== session ||
+            session.header.parentSession !== parentSession || session.header.createdAt !== createdAt) return null;
+        const active = currentStatus();
+        if (active) return active;
+        return history ? { ...card, ...history, readOnly: true } : { ...card, historyUnavailable: true };
+      }
+      if (live === null) return null;
+      // Collapsed pills use metadata only. An explicit expansion can read a
+      // bounded snapshot from the host, without ever activating a stored Agent.
+      for (const engine of engines) {
+        if (!visible(engine)) continue;
         const storage = engine.hostService("sessionPersistence");
         if (typeof storage?.stat !== "function") continue;
         const stored = await storage.stat(id);
-        const current = run(id);
+        const current = currentStatus();
         if (current !== undefined) return current;
         const header = stored?.header;
-        if (!engines.has(engine) || engine.disposed || engine.standDown() ||
-            !hybridSettings(engine.liveConfig).showStatusPill || header?.id !== id || header.cwd === undefined ||
-            header.origin === "subagent" || stored.formatStatus === "migration-required") return null;
-        return { sessionId: id, cold: true };
+        if (!visible(engine) || header?.id !== id || header.cwd === undefined ||
+            stored.formatStatus === "migration-required") return null;
+        const child = header.origin === "subagent";
+        if (child && !isChild(header, id)) return null;
+        const enabled = hybridSettings(engine.liveConfig).firstStepPrefix;
+        const cold = { sessionId: id, cold: true, ...(child && { storedChild: true }) };
+        if ((!child && !enabled) || typeof storage.open !== "function") return cold;
+        cold.inspectStored = true;
+        if (!details) return cold;
+        const history = await inspect.history(engine, storage, stored, enabled, details === "1").catch(() => null);
+        const active = currentStatus();
+        if (active !== undefined) return active;
+        if (!visible(engine)) return null;
+        return history ? { ...cold, ...history, readOnly: true } : { ...cold, historyUnavailable: true };
       }
       return null;
     },

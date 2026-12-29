@@ -22,7 +22,7 @@ test("#162 bridge families use cloud economics without a URL, respecting explici
 });
 
 test("#162 Gemini aliases use family estimates only when host pricing is absent", () => {
-  for (const id of ["gemini-helium", "gemini-pro-orchestrator-neon", "gemini-4-pro-preview", "gemini-4-flash-001"]) {
+  for (const id of ["gemini-helium", "gemini-pro-orchestrator-neon", "gemini-4-pro-001", "gemini-4-flash-001"]) {
     const rates = resolvePriceRates("bridge/" + id);
     assert.deepEqual(rates, resolvePriceRates(id.includes("flash") ? "gemini-2.5-flash" : "gemini-2.5-pro"));
     assert.deepEqual(resolvePriceRates(id, null, { input: 4, cacheRead: 2, output: 7 }), [4, 2, 7]);

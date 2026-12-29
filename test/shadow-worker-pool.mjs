@@ -7,16 +7,17 @@ import { fileURLToPath } from "node:url";
 
 const cloneFailure = process.argv.includes("--clone-failure");
 if (!cloneFailure) {
-  const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--clone-failure"], {
-    encoding: "utf8", timeout: 5000, windowsHide: true,
-  });
-  assert.equal(child.error, undefined, "rejected payload must not strand a worker");
+  // Allow the lifecycle deadline to report its phase, but fail before the 30 s worker timeout.
+  const options = { encoding: "utf8", timeout: process.platform === "win32" ? 20_000 : 10_000, windowsHide: true };
+  const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--clone-failure"], options);
+  assert.equal(child.error, undefined,
+    `rejected payload must not strand a worker: ${child.error?.message}\n${child.stderr ?? ""}`);
   assert.equal(child.status, 0, child.stderr);
   assert.match(child.stdout, /pass shadow worker clone failure/);
-  const lifecycle = spawnSync(process.execPath, [join(fileURLToPath(new URL(".", import.meta.url)), "fixtures/shadow-pool-lifecycle.mjs")], {
-    encoding: "utf8", timeout: 5000, windowsHide: true,
-  });
-  assert.equal(lifecycle.error, undefined, "worker lifecycle must settle");
+  const fixture = fileURLToPath(new URL("./fixtures/shadow-pool-lifecycle.mjs", import.meta.url));
+  const lifecycle = spawnSync(process.execPath, [fixture], options);
+  assert.equal(lifecycle.error, undefined,
+    `worker lifecycle must settle: ${lifecycle.error?.message}\n${lifecycle.stderr ?? ""}`);
   assert.equal(lifecycle.status, 0, lifecycle.stderr);
   assert.match(lifecycle.stdout, /pass shadow pool lifecycle/);
 }

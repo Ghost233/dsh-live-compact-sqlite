@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createAssistantMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
 import { CommandRuntime } from "@deepseek-ai/dsh-commands";
 import { test } from "node:test";
 import fs from "node:fs";
@@ -6,8 +7,8 @@ import { join } from "node:path";
 import Engine from "../index.js";
 import { owns } from "../penro-host.js";
 import { outerCall, persist, setup } from "./helpers/hybrid.mjs";
-import { bindStats, recordLocalCut, restoreStats } from "../penro-history.js";
-import { readControls, changeControls, observePrompt } from "../penro-controls.js";
+import { bindStats, firstStepStatus, observeNativeStep, recordLocalCut, restoreStats } from "../penro-history.js";
+import { readControls, changeControls, controlStatus, observePrompt } from "../penro-controls.js";
 import { hybridSettings, engineConfig } from "../settings.js";
 import { resolveEngine } from "../plan.js";
 
@@ -103,6 +104,80 @@ test("history is bounded to the session prefix and merged once while live usage 
   bindStats(state, reopened);
   assert.ok(await restoreStats(state, reopened, {}));
   assert.deepEqual([state.cacheReads, state.promptTokens, state.peakTokens], [450, 500, 500]);
+});
+
+test("first-step cache joins a split admission once, never crossing a failed step or a rewritten surface", async () => {
+  const at = { turn: 1, step: 1 };
+  const user = kind => ({ type: "user/message", data: { kind }, surfaceOp: "append" });
+  const start = [{ type: "turn/start", data: at }, { type: "step/start", data: at },
+    user("agent-instructions"), user("skill-catalog")];
+  const task = user("task");
+  const reply = { type: "assistant/message", surfaceOp: "append",
+    data: { ...at, usage: { inputTokens: 60, cacheReadTokens: 120, cacheWriteTokens: 20 } } };
+  const retry = { type: "assistant/attempt", data: { ...at, usage: { inputTokens: 1, cacheReadTokens: 999 } } };
+  const replace = { ...user("compact-checkpoint"), surfaceOp: { op: "replace", startSeq: 2, endSeq: 4 } };
+  const expected = { state: "observed", instructions: true, skills: true, cacheReadTokens: 120, measuredPromptTokens: 200 };
+  const unknown = { state: "unavailable" };
+  for (const [middle, result] of [
+    [[task, retry, reply], expected],
+    [[task, retry, replace, reply], unknown],
+    [[task, { ...reply, data: { ...reply.data, interrupted: true } }], unknown],
+    [[reply], unknown], // A later task cannot complete an earlier response.
+    [[task], unknown],
+  ]) {
+    const events = [...start, ...middle, { type: "step/end", data: at }, task,
+      { ...reply, data: { ...reply.data, step: 2 } }].map((e, seq) => ({ ...e, seq }));
+    for (let split = 0; split <= events.length; split++) {
+      const session = { id: "split", header: { isSeeded: false }, seq: split, inheritedEventCount: 0,
+        readEvents: async (from, to) => events.slice(from, to) };
+      const state = { key: session.id };
+      bindStats(state, session, data => data.kind);
+      const loading = restoreStats(state, session, {});
+      for (const event of events.slice(split)) {
+        session.seq++;
+        observePrompt(state, event, session);
+      }
+      assert.ok(await loading);
+      assert.deepEqual(firstStepStatus(state), result, "history boundary " + split);
+    }
+  }
+});
+
+test("first-step cache keeps real misses, missing counters, callback gaps and different session objects distinct", () => {
+  const state = { key: "s" };
+  const fresh = () => {
+    const session = { id: state.key, header: { isSeeded: false }, inheritedEventCount: 0, seq: 0 };
+    bindStats(state, session, data => data.kind);
+    return session;
+  };
+  const emit = (s, type, data) => observePrompt(state, { seq: s.seq++, type, data, surfaceOp: "append" }, s);
+  const send = (s, usage) => {
+    emit(s, "user/message", { kind: "agent-instructions" });
+    emit(s, "user/message", { kind: "task" });
+    emit(s, "assistant/message", { turn: 1, step: 1, usage });
+    return firstStepStatus(state);
+  };
+  const old = fresh();
+  assert.equal(send(old, { inputTokens: 120, cacheReadTokens: 0 }).cacheReadTokens, 0);
+  const current = fresh();
+  send(old, { inputTokens: 1, cacheReadTokens: 2 });
+  assert.equal(firstStepStatus(state).state, "pending");
+  current.seq++; // A missed callback while another engine owned the session.
+  assert.equal(firstStepStatus(state).state, "unavailable");
+  assert.equal(send(current, { inputTokens: 1, cacheReadTokens: 2 }).state, "unavailable");
+  for (const [isSeeded, inheritedEventCount] of [[true, 0], [false, 7]]) {
+    const session = { id: state.key, header: { isSeeded }, inheritedEventCount, seq: inheritedEventCount };
+    bindStats(state, session, data => data.kind);
+    assert.equal(send(session, { inputTokens: 1, cacheReadTokens: 2 }).state, "unavailable");
+  }
+  for (const usage of [undefined, { inputTokens: 100 }, { cacheReadTokens: 70 },
+    { inputTokens: 10, cacheReadTokens: 40, cacheWriteTokens: -5 },
+    { inputTokens: Number.MAX_SAFE_INTEGER, cacheReadTokens: 1 }]) {
+    const status = send(fresh(), usage);
+    assert.equal(status.state, "observed");
+    assert.equal(status.measuredPromptTokens, null);
+    assert.equal(status.cacheReadTokens, null);
+  }
 });
 
 test("cut totals stay separate for reopened sessions with the same ID during history recovery", async () => {
@@ -336,6 +411,188 @@ test("stored sessions keep a read-only dock without waking an agent or replaying
   assert.equal((await request()).body.cold, true);
   assert.equal((await request("disable")).statusCode, 404);
   assert.equal(x.engine.stateFor(x.agent).enabled, true);
+});
+
+test("owner dock inspects direct children on demand, verifies both ends, and never activates a stored agent", async t => {
+  const x = await setup(t, { firstStepPrefix: true });
+  const { request } = await dock(x);
+  const user = source => ({ type: "user/message", surfaceOp: "append", data: {
+    role: "user", id: "sample", content: [{ type: "text", text: "private" }], source,
+  } });
+  const session = (id, cacheReadTokens, extra = {}) => {
+    const header = { id, createdAt: 12, cwd: process.cwd(), isSeeded: false,
+      ...(id === "parent" ? {} : { parentSession: "parent", origin: "subagent" }), ...extra };
+    const events = [
+      user({ kind: "skill-catalog", form: "catalog", entries: [{ name: "example", description: "private" }] }),
+      user(id === "parent" ? { kind: "user" } : { kind: "agent-message", form: "relay", senderSessionId: "parent" }),
+      { type: "assistant/message", surfaceOp: "append", data: { turn: 1, step: 1, usage: { inputTokens: 20, cacheReadTokens } } },
+    ].map((e, seq) => ({ ...e, seq }));
+    return { id, header, events, revision: "r1", seq: events.length, inheritedEventCount: 0,
+      readEvents: async (from, to) => events.slice(from, to) };
+  };
+  const parent = session("parent", 0), child = session("c1", 80), live = session("c2", 0);
+  const stored = new Map([parent, child, session("foreign", 999, { parentSession: "elsewhere" }),
+    session("fork", 999, { isSeeded: true }), session("reused", 999, { createdAt: 23 }), session("missing", undefined),
+    session("broken", 999)].map(s => [s.id, s]));
+  function add(childId, mode = "continuable") {
+    parent.events.push({ seq: parent.events.length, type: "subagent/catalog",
+      data: { version: 3, childId, childCreatedAt: 12, mode, name: "agent" + parent.events.length, label: "private" } });
+  }
+  for (const id of ["c1", "c2", "c1", "foreign", "fork", "reused", "broken", "missing", "../other"]) add(id);
+  add("external", "external");
+  let opens = 0, closes = 0, lookups = 0;
+  const storage = {
+    stat: async id => { lookups++; return stored.get(id); },
+    open: async (id, access) => {
+      const item = stored.get(id);
+      assert.equal(access, "read");
+      opens++;
+      return { header: item.header, inheritedEventCount: 0, read: async (from, length) => {
+        if (id === "broken") throw Error("private");
+        return { events: item.events.slice(from, from + length) };
+      }, close: async () => { closes++; } };
+    },
+  };
+  const host = x.engine.hostService.bind(x.engine);
+  x.engine.hostService = key => key === "sessionPersistence" ? storage :
+    key === "agents" ? new Map() : key === "sessions" ? new Map([["c2", live]]) : host(key);
+  const get = (id, principal) => request(null, null, id, principal);
+  assert.equal((await get("parent&details=1", { kind: "guest" })).statusCode, 403);
+  assert.equal((await get("parent&details=0")).statusCode, 400);
+  assert.equal((await get("parent&details=1&details=1")).statusCode, 400);
+  assert.equal(lookups, 0);
+  assert.equal((await get("c1")).body.storedChild, true);
+  assert.equal((await get("parent")).body.inspectStored, true);
+  assert.equal(opens, 0);
+  const summary = (await get("parent&details=history")).body;
+  assert.equal(summary.childCount, 7);
+  assert.equal(summary.children, undefined);
+  assert.equal(opens, 1, "opening the parent alone does not touch its children");
+  const view = (await get("parent&details=1")).body;
+  assert.equal(view.readOnly, true);
+  assert.equal(view.childCount, 7);
+  assert.equal(view.firstStepPrefix.cacheReadTokens, 0);
+  assert.equal(view.measuredPromptTokens, 20);
+  assert.deepEqual(view.children.map(r => r.state), ["observed", "observed", "unavailable", "inherited",
+    "unavailable", "unavailable", "observed"]);
+  assert.deepEqual(view.children.map(r => r.cacheReadTokens), [80, 0, undefined, undefined, undefined, undefined, null]);
+  assert.doesNotMatch(JSON.stringify(view), /private|elsewhere|c1|999/);
+  assert.equal(opens, 5);
+  const single = (await get("c1&details=1")).body;
+  assert.equal(single.readOnly, true);
+  assert.equal(single.childCount, undefined);
+  assert.equal(single.firstStepPrefix.cacheReadTokens, 80);
+  child.events[2].data.usage.cacheReadTokens = 30;
+  child.revision = "r2";
+  assert.equal((await get("parent&details=1")).body.children[0].cacheReadTokens, 30);
+  child.events.length = 4097;
+  child.revision = "r3";
+  const long = (await get("c1&details=1")).body;
+  assert.equal(long.partial, true);
+  assert.equal(long.firstStepPrefix.cacheReadTokens, 30);
+  assert.equal(long.measuredPromptTokens, undefined);
+  assert.equal(long.savedTokens, undefined);
+  assert.equal(long.folds, undefined);
+  const registered = (await get("parent&details=history")).body;
+  assert.equal(registered.children, undefined);
+
+  x.engine.liveConfig = { firstStepPrefix: true, showStatusPill: false };
+  assert.equal((await get("parent&details=1")).statusCode, 404);
+  assert.equal((await get("c1&details=1")).statusCode, 404);
+  x.engine.liveConfig = { firstStepPrefix: true };
+  assert.equal(opens, closes);
+  assert.equal((await request("freeze", null, "c1")).statusCode, 404);
+  assert.equal(x.engine.sessionState.has("c1"), false);
+});
+
+test("a large stable catalog does not force repeated opens or hide a changed child", async () => {
+  const { prefixInspector } = await import("../penro-subagents.js");
+  const inspector = prefixInspector(() => "task");
+  const list = new Map(Array.from({ length: 160 }, (_, i) => [String(i), { id: String(i), createdAt: i }]));
+  let opened = 0, closed = 0, active = 0, changed = false;
+  const header = id => ({ id, origin: "subagent", parentSession: "p", createdAt: Number(id), isSeeded: false });
+  const store = {
+    async stat(id) { return { header: header(id), revision: id === "8" && changed ? "new" : "same" }; },
+    async open(id, access) {
+      assert.equal(access, "read");
+      opened++;
+      assert.ok(++active <= 3);
+      return { header: header(id), inheritedEventCount: 0,
+        async read() { return { events: [] }; }, async close() { active--; closed++; } };
+    },
+  };
+  const engine = { hostService: key => key === "sessionPersistence" ? store : undefined };
+  const read = async () => {
+    const rows = await inspector.children(engine, "p", list);
+    assert.ok(rows.length === 160 && rows.every(row => row.state === "pending"));
+    assert.equal(closed, opened);
+  };
+  await read();
+  await read();
+  assert.equal(opened, 160);
+  changed = true;
+  await read();
+  assert.equal(opened, 161);
+});
+
+test("a resident child outside this preset exposes only its own bounded, read-only receipts", async t => {
+  const x = await setup(t, { firstStepPrefix: true });
+  const { request } = await dock(x);
+  const id = "child-cold-preset";
+  const header = { id, origin: "subagent", parentSession: x.session.id, createdAt: 15,
+    isSeeded: false, cwd: process.cwd() };
+  const events = [
+    { type: "user/message", data: { role: "user", id: "catalog", content: [{ type: "text", text: "private" }],
+      source: { kind: "skill-catalog", form: "catalog",
+      entries: [{ name: "example", description: "private" }] } } },
+    { type: "user/message", data: { role: "user", id: "task", content: [{ type: "text", text: "private" }],
+      source: { kind: "agent-message", form: "relay", senderSessionId: x.session.id } } },
+    { type: "assistant/message", data: { turn: 1, step: 1, usage: { inputTokens: 20, cacheReadTokens: 80 } } },
+  ].map((event, seq) => ({ ...event, seq, surfaceOp: "append" }));
+  let reads = 0, end, wait;
+  const session = { id, header, seq: events.length, inheritedEventCount: 0,
+    async readEvents(from, to) { reads++; end = to; await wait; return events.slice(from, to); } };
+  const agents = new Map([[id, { session, ctx: { get: () => ({}) } }]]);
+  const sessions = new Map([[id, session]]);
+  const host = x.engine.hostService.bind(x.engine);
+  x.engine.hostService = key => key === "agents" ? agents : key === "sessions" ? sessions :
+    key === "sessionPersistence" ? undefined : host(key);
+  const get = () => request(null, null, id + "&details=1");
+  assert.equal((await request(null, null, id, { kind: "guest" })).statusCode, 403);
+  assert.equal((await request("freeze", null, id)).statusCode, 404);
+  assert.equal((await request(null, null, id)).body.inspectStored, true);
+  assert.equal(reads, 0);
+  const view = (await get()).body;
+  assert.equal(view.sessionId, id);
+  assert.equal(view.readOnly, true);
+  assert.equal(view.firstStepPrefix.cacheReadTokens, 80);
+  assert.equal(view.measuredPromptTokens, 100);
+  assert.equal(view.childCount, undefined);
+  assert.doesNotMatch(JSON.stringify(view), /private|senderSessionId|parentSession|cwd/);
+  assert.equal((await get()).body.cacheReadTokens, 80);
+  assert.equal(reads, 1);
+  assert.equal(x.engine.sessionState.has(id), false);
+  agents.delete(id); // Session can remain resident longer than its Agent.
+  while (events.length < 257) events.push({ seq: events.length, type: "turn/end" });
+  session.seq = 5000;
+  const partial = (await get()).body;
+  assert.equal(partial.partial, true);
+  assert.equal(partial.firstStepPrefix.cacheReadTokens, 80);
+  assert.ok(end <= 257);
+  assert.equal(partial.measuredPromptTokens, undefined);
+  session.seq = 4;
+  let finish;
+  wait = new Promise(resolve => { finish = resolve; });
+  const delay = get();
+  sessions.set(id, { ...session, header: { ...header, createdAt: 16 } });
+  finish();
+  assert.equal((await delay).statusCode, 404);
+  sessions.set(id, session);
+  x.engine.liveConfig = { showStatusPill: false };
+  assert.equal((await get()).statusCode, 404);
+  x.engine.liveConfig = { firstStepPrefix: true };
+  header.parentSession = id;
+  assert.equal((await get()).statusCode, 404);
 });
 
 test("a live takeover wins a pending storage lookup, without taking controls from another engine", async t => {
@@ -589,4 +846,139 @@ test("freezing during capture catch-up leaves no waiting flag or scheduled retry
   assert.ok(!state.retryScheduled);
   changeControls(state, x.agent, "unfreeze");
   assert.equal(state.frozen, false);
+});
+
+test("the first completed request after either native summary survives every replay boundary", async () => {
+  const events = [];
+  function append(type, data, options) {
+    events.push({ seq: events.length, type, data, ...options });
+  }
+  const reply = (read, interrupted = false) => append("assistant/message", {
+    interrupted, usage: { inputTokens: 9, cacheWriteTokens: 1, cacheReadTokens: read },
+  }, { surfaceOp: "append" });
+  const checkpoint = (kind, provider = "host", mismatch = false) => {
+    const id = "c-" + events.length;
+    append("compaction/start", { compactionId: id });
+    append("compaction/summary", { compactionId: id, provider, model: provider === "local" ? "spine-extract" : "llm",
+      shadowedSeqs: [0], shadowedRange: { start: 0, end: 0 }, usage: { inputTokens: 2, cacheReadTokens: 999 } });
+    append("user/message", { source: { kind, compactionId: mismatch ? "wrong" : id } },
+      { surfaceOp: { op: "replace", startSeq: 0, endSeq: 0 }, sourceEventSeqs: [events.length - 2, events.length - 1, 0] });
+  };
+  const verify = async (expected, count) => {
+    for (let split = 0; split <= events.length; split++) {
+      const session = { id: "split", seq: split, inheritedEventCount: 0, eventAt: n => events[n],
+        readEvents: async (from, to) => events.slice(from, to) };
+      const state = { key: session.id };
+      bindStats(state, session);
+      const restoring = restoreStats(state, session, { estimateMessage: () => 1 });
+      for (const event of events.slice(split)) {
+        session.seq++;
+        observeNativeStep(state, session, event);
+      }
+      assert.ok(await restoring);
+      assert.deepEqual(state.statsPrefix.afterCompact, expected, "binding at event " + split);
+      if (split === events.length) assert.equal(state.nativeCompactions, count);
+    }
+  };
+  append("user/message", {}, { surfaceOp: "append" });
+  checkpoint("compact-checkpoint");
+  reply(0);
+  await verify({ state: "observed", cacheReadTokens: 0, measuredPromptTokens: 10 }, 1);
+  checkpoint("spine-checkpoint");
+  reply(120, true);
+  await verify({ state: "pending" }, 2);
+  reply(90);
+  checkpoint("spine-checkpoint", "local");
+  reply(1);
+  checkpoint("spine-checkpoint", "host", true);
+  reply(2);
+  await verify({ state: "observed", cacheReadTokens: 90, measuredPromptTokens: 100 }, 2);
+  checkpoint("compact-checkpoint");
+  reply(undefined);
+  reply(50);
+  await verify({ state: "observed", cacheReadTokens: null, measuredPromptTokens: null }, 3);
+});
+
+test("afterCompact recovers the first completed reply missed during stand-down", t => checkNativeGap(t, "reply"));
+test("afterCompact immediately recovers a missed reply through turn/end", t => checkNativeGap(t, "turn"));
+test("afterCompact immediately replaces 90% after a missed checkpoint through turn/end", t => checkNativeGap(t, "checkpoint"));
+
+async function checkNativeGap(t, gap) {
+  const x = await setup(t, { localCut: false, firstStepPrefix: true });
+  const publish = (type, data, options) => x.ctx.emit("session/event", x.session, x.append(type, data, options));
+  const reply = (step, cacheReadTokens) => publish("assistant/message", {
+    turn: 1, step, stream: [], usage: { inputTokens: 10, cacheReadTokens },
+    message: createAssistantMessage({ source: x.agent.options, content: [{ type: "text", text: "ok" }] }),
+  }, { surfaceOp: "append" });
+  const status = async () => {
+    x.notice();
+    return (await controlStatus(x.engine, x.agent, x.controller(), { dock: true })).afterCompact;
+  };
+  publish("user/message", createUserMessage({
+    source: { kind: "user" }, content: [{ type: "text", text: "task" }],
+  }), { surfaceOp: "append" });
+  const checkpoint = start => {
+    const seq = x.session.seq, compactionId = "native-" + seq;
+    publish("compaction/start", { compactionId });
+    publish("compaction/summary", { compactionId, provider: "host", model: "llm",
+      shadowedSeqs: [start], shadowedRange: { start, end: start } });
+    publish("user/message", createUserMessage({
+      source: { kind: "compact-checkpoint", compactionId }, content: [{ type: "text", text: "summary" }],
+    }), { surfaceOp: { op: "replace", startSeq: start, endSeq: start }, sourceEventSeqs: [seq, seq + 1, start] });
+    return seq + 2;
+  };
+  const summary = checkpoint(0);
+  assert.deepEqual(await status(), { state: "pending" });
+  publish("step/start", { turn: 1, step: 1 });
+  if (gap === "checkpoint") {
+    reply(1, 90);
+    publish("step/end", { turn: 1, step: 1 });
+    assert.deepEqual(await status(), { state: "observed", cacheReadTokens: 90, measuredPromptTokens: 100 });
+  }
+  const down = t.mock.method(x.engine, "standDown", () => true);
+  if (gap === "checkpoint") {
+    checkpoint(summary);
+    publish("step/start", { turn: 1, step: 2 });
+  }
+  const step = gap === "checkpoint" ? 2 : 1;
+  reply(step, 0);
+  if (gap === "reply") down.mock.restore();
+  publish("step/end", { turn: 1, step });
+  if (gap === "reply") {
+    publish("step/start", { turn: 1, step: 2 });
+    reply(2, 90);
+  } else {
+    publish("turn/end", { turn: 1, reason: { kind: "completed" } });
+    down.mock.restore();
+  }
+  const live = await status();
+  x.engine.dropSessionState(x.session.id);
+  x.engine.stateFor(x.agent);
+  const replayed = await status();
+  assert.deepEqual(replayed, { state: "observed", cacheReadTokens: 0, measuredPromptTokens: 10 });
+  assert.deepEqual(live, replayed);
+}
+
+test("afterCompact defers long gaps and never substitutes a reply across an unreadable event", async () => {
+  const events = Array.from({ length: 2050 }, (_, seq) => ({ seq, type: "step/end" }));
+  const reply = (seq, read) => ({ seq, type: "assistant/message", surfaceOp: "append",
+    data: { usage: { inputTokens: 10, cacheReadTokens: read } } });
+  events[1025] = reply(1025, 0);
+  events[2049] = reply(2049, 90);
+  let reads = 0, missing = true;
+  const session = { id: "gap", seq: 0, eventAt(seq) {
+    reads++;
+    return missing && seq === 1025 ? undefined : events[seq];
+  } };
+  const state = { key: session.id };
+  bindStats(state, session);
+  state.statsPrefix.afterCompact = { state: "pending" };
+  session.seq = events.length;
+  observeNativeStep(state, session, events.at(-1));
+  assert.equal(reads, 0, "a long ownership gap must not stall the event callback");
+  assert.equal(await restoreStats(state, session, {}), false);
+  assert.deepEqual(state.statsPrefix.afterCompact, { state: "pending" });
+  missing = false;
+  assert.equal(await restoreStats(state, session, {}), true);
+  assert.deepEqual(state.statsPrefix.afterCompact, { state: "observed", cacheReadTokens: 0, measuredPromptTokens: 10 });
 });

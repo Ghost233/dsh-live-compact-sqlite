@@ -144,6 +144,26 @@ test("Desktop falls back to flat app.asar root manifest when dsh/ is absent and 
   `), ["host:dsh-compaction-basic", "host:dsh-compaction", "host:dsh-llm", "host:schemastery"]);
 });
 
+test("pressure accounting follows the same desktop Basic peer as the engine", (t) => {
+  const { bundled, profile, probe } = desktopFixture(t);
+  const manifest = (root, version) => {
+    const dir = join(root, "node_modules", "@deepseek-ai", "dsh-compaction-basic");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "package.json"), JSON.stringify({
+      type: "module", version, exports: { ".": "./index.js", "./package.json": "./package.json" },
+    }));
+  };
+  manifest(profile, "0.4.0-alpha.1");
+  manifest(bundled, "0.4.0-rc.1");
+  const check = "return adapter.usesWindowPressure();";
+  assert.equal(probe(check), true);
+  assert.equal(probe(check, false), false);
+  manifest(profile, "0.4.0-rc.1");
+  manifest(bundled, "0.4.0-alpha.1");
+  assert.equal(probe(check), false);
+  assert.equal(probe(check, false), true);
+});
+
 test("Desktop prefers official app.asar/dsh/package.json when both layouts exist (#83)", (t) => {
   const { resources, probe } = desktopFixture(t, "official");
   const asar = join(resources, "app.asar");

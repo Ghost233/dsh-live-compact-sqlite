@@ -19,7 +19,7 @@ async function ptc(t) {
   return x;
 }
 
-async function runCode(x, code) {
+async function runCode(x, code, { continueTurn = false } = {}) {
   const { append, tools, agent, signal } = x;
   const log = { turn: 2, step: 1 };
   const args = { code, description: "Review prior work" };
@@ -41,6 +41,7 @@ async function runCode(x, code) {
     result = batch.results[0].result;
   }
   append("step/end", log);
+  if (continueTurn) return result;
   x.end();
   x.begin("Confirm the outcome");
   const next = { turn: 3, step: 1 };
@@ -101,13 +102,31 @@ for (const action of ["fold", "replace"]) test("PTC run_code " + action + " reta
   await reopen();
 });
 
-test("PTC rejects a fold after find in the same program", async (t) => {
-  const x = await ptc(t);
-  const result = await runCode(x, 'await tools.live_compact_context({action:"find",queries:["artifact"]});' + fold(x, "fold"));
-  assert.equal(result.isError, true);
-  assert.match(result.content[0].text, /Fold must be called alone/);
-  assert.equal(x.session.snapshotEvents().some(e => e.type === "compaction/prune"), false);
-});
+for (const action of ["fold", "replace"]) {
+  for (const failed of [false, true]) for (const observed of [true, false]) {
+    const search = failed ? "caught failed find" : "find";
+    test(`PTC ${search} then rejected ${action} settles once (${observed ? "observed" : "detached"})`, async t => {
+      const x = await ptc(t);
+      const start = x.session.seq, c = x.controller();
+      const find = failed ? 'try { await tools.live_compact_context({action:"find",queries:[" "]}) } catch {} ' :
+        'await tools.live_compact_context({action:"find",queries:["artifact"]});';
+      const code = find + fold(x, action);
+      const result = await runCode(x, code, { continueTurn: true });
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /Fold must be called alone/);
+      const events = x.session.snapshotEvents().slice(start);
+      assert.deepEqual(events.filter(e => e.type === "tool/ptc-dispatch").map(e => e.data.isError), [failed, true]);
+      assert.equal(events.some(e => e.type === "compaction/prune"), false);
+      assert.equal(c.grant, null);
+      if (observed) for (const event of events) c.observe(event, x.session);
+      for (let i = 0; i < 2; i++) {
+        assert.equal(x.notice({ contextWindow: 12000 }).messages.length, 0);
+        assert.equal(c.grant, null);
+        assert.deepEqual([c.ignoreStreak, c.urgentCooldown, c.noticeCooldown], [1, 5, 9]);
+      }
+    });
+  }
+}
 
 test("PTC seals the program before later side effects or context access", async (t) => {
   const x = await ptc(t);
@@ -167,5 +186,66 @@ for (const [source, mixed] of ["kind", "meta", "operation"].flatMap(source => [[
     // DSH 0.2.0 never invokes output.presentationMeta. No signal means ordinary pricing.
     if (mixed || (source !== "kind" && !publishedMeta)) assert.match(result.content[0].text, /shadow:ingress:outer/);
     else assert.ok(result.content[0].text.includes(text), "pure reader should be delivered intact");
+  });
+}
+
+test("an urgent bypass cannot replace history before run_code expands its final output", async t => {
+  const x = await setup(t, { ingressOffload: false, localCut: false }, undefined, undefined, { mode: "ptc" });
+  x.begin();
+  const source = x.round("source", "important prior artifact\n".repeat(500));
+  x.end();
+  x.begin();
+  // The request was issued with a direct tool. A program transport becomes
+  // available before execution, so checking only notice generation is unsafe.
+  await x.context({ action: "find", queries: ["artifact"] });
+  const c = x.controller();
+  c.postFoldUntil = 8;
+  c.exchangeTokens = 100;
+  const urgent = { contextWindow: 3000 };
+  assert.equal(x.notice(urgent).messages.length, 1);
+  assert.equal(c.grant.bypass, true);
+  const program = 'let outcome; try { outcome = ' + fold(x, "fold") +
+    ' } catch (error) { outcome = String(error) }' +
+    ' const detail = outcome + "diagnostic detail ".repeat(1200);' +
+    ' if (typeof inspect === "function") inspect(detail); else console.log(detail);';
+  await mountPtc(x.ctx, x.root, x.session);
+  const result = await runCode(x, program, { continueTurn: true });
+  const output = result.content.map(b => b.text).join("");
+  assert.match(output, /requires a direct live_compact_context call/);
+  assert.ok(output.length > 16000, "the real program must expand its visible receipt");
+  assert.ok(x.session.surface.nodes.includes(source.seq));
+  assert.equal(x.session.snapshotEvents().some(e => e.type === "compaction/prune"), false);
+  assert.equal(c.state.stageFoldCount ?? 0, 0);
+  assert.equal(c.exchangeTokens, 100);
+  assert.equal(x.notice({ ...urgent, tools: x.modelTools() }).messages.length, 0);
+  assert.equal(c.grant, null);
+});
+
+for (const order of ["bash first", "bash last", "caught failure", "find only"]) {
+  test(`PTC search follow-up checks every completed dispatch: ${order}`, async t => {
+    const x = await ptc(t);
+    x.tools.register({
+      name: "bash", host: "independent", description: "Return fixture status",
+      parameters: { type: "object", properties: {} }, isConcurrencySafe: () => false,
+      output: { schema: { type: "string" }, render: (_, text) => [{ type: "text", text }] },
+      async execute() { return "ok"; },
+    });
+    const find = 'await tools.live_compact_context({action:"find",queries:["artifact"]});';
+    const bash = 'await tools.bash({});';
+    const fail = 'try { await tools.live_compact_context({action:"find",queries:[" "]}) } catch {}';
+    const code = order === "bash first" ? bash + find : order === "bash last" ? find + bash :
+      order === "caught failure" ? find + fail : find;
+    const start = x.session.seq, c = x.controller();
+    const result = await runCode(x, code, { continueTurn: true });
+    assert.equal(result.isError, false, JSON.stringify(result.content).slice(0, 300));
+    const events = x.session.snapshotEvents().slice(start);
+    const dispatches = events.filter(e => e.type === "tool/ptc-dispatch");
+    assert.equal(dispatches.length, order === "find only" ? 1 : 2);
+    assert.equal(dispatches.some(e => e.data.isError), order === "caught failure");
+    for (const event of events) c.observe(event, x.session);
+    assert.equal(x.notice({ contextWindow: 12000 }).messages.length, 0);
+    assert.equal(c.ignoreStreak, 1);
+    if (order === "find only") assert.equal(c.grant?.retry, true);
+    else assert.equal(c.grant, null);
   });
 }

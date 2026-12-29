@@ -10,7 +10,8 @@ const end = text.indexOf(endMarker);
 if (start < 0 || end <= start || start !== text.lastIndexOf(beginMarker) || end !== text.lastIndexOf(endMarker)) {
   throw Error("Expected one ordered pair of client dock boundaries");
 }
-const generated = beginMarker + "\n" +
-  source.split("\n").map(line => line ? "    " + line : "").join("\n") + "\n";
+const eol = text.startsWith("\r\n", start + beginMarker.length) ? "\r\n" : "\n";
+const lines = source.split(/\r?\n/).map(line => line ? "    " + line : "");
+const generated = [beginMarker, ...lines, ""].join(eol);
 const next = text.slice(0, start) + generated + text.slice(end);
 if (next !== text) writeFileSync(bundle, next);

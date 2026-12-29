@@ -100,14 +100,14 @@ function visibleIndex(session) {
   return rows.join("\n") || "No visible Live Compact checkpoints.";
 }
 
-function readPrivate(root, dir, path) {
+function readPrivate(root, dir, path, cap = Infinity) {
   for (const folder of [root, dir]) {
     if (!fs.lstatSync(folder).isDirectory()) denied();
     tightenShadow(folder, "dir");
   }
   const parent = directoryIdentity(dir);
   const entry = fs.lstatSync(path);
-  if (!entry.isFile() || entry.nlink !== 1 || entry.size > shadowMaxBytes()) denied();
+  if (!entry.isFile() || entry.nlink !== 1 || entry.size > Math.min(cap, shadowMaxBytes())) denied();
   tightenShadow(path, "file");
   const fd = fs.openSync(
     path,
@@ -129,8 +129,8 @@ function readPrivate(root, dir, path) {
 // backend is consulted. Once archiveReady is true the database is authoritative;
 // a missing row is treated as an unavailable archive, never as permission to
 // fall back to stale files.
-function readArchiveBody(root, dir, path) {
-  if (!archiveReady(root)) return readPrivate(root, dir, path);
+function readArchiveBody(root, dir, path, cap = Infinity) {
+  if (!archiveReady(root)) return readPrivate(root, dir, path, cap);
   // Archive rows address a virtual path. Keep the directory trust checks for
   // any materialized folders, but allow a session folder that exists only in
   // the database; a symlink or non-directory at either level is always denied.
@@ -142,7 +142,7 @@ function readArchiveBody(root, dir, path) {
   }
   const info = archiveStat(path);
   if (!info || typeof info.isFile !== "function" || !info.isFile() ||
-      !Number.isSafeInteger(info.size) || info.size < 0 || info.size > shadowMaxBytes()) denied();
+      !Number.isSafeInteger(info.size) || info.size < 0 || info.size > Math.min(cap, shadowMaxBytes())) denied();
   const body = archiveRead(path);
   if (body === null || !Buffer.isBuffer(body) || body.length !== info.size || body.length > shadowMaxBytes()) denied();
   return body.toString("utf8");
@@ -159,11 +159,24 @@ export function archive(engine, agent, target, text, extra = {}) {
 }
 
 export function archiveBatch(engine, agent, items, verify) {
+  return commitArchiveBatch(agent.session, items, () => engine.shadowProtection(engine.stateFor(agent), agent.session), verify);
+}
+
+// A repeated tool ID cannot replace the archive referenced by its first result.
+export function archiveIngress(session, { target, body, extra }, getProtection) {
+  try {
+    return commitArchiveBatch(session, [{ target, text: body, extra }], getProtection)[0];
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+}
+
+function commitArchiveBatch(session, items, getProtection, verify) {
   const cap = shadowMaxBytes();
   const writes = new Map();
   let remaining = 0;
   const destinations = items.map(({ target, text, extra }) => {
-    const { root, dir, sid, file, meta } = location(agent.session, target);
+    const { root, dir, sid, file, meta } = location(session, target);
     if (typeof text !== "string" || !text.isWellFormed() || writes.has(file) || writes.has(meta)) denied();
     const bytes = Buffer.byteLength(text);
     const record = JSON.stringify({ ...extra, sid, target, sha256: digest(text), bytes });
@@ -176,7 +189,7 @@ export function archiveBatch(engine, agent, items, verify) {
   });
   if (!destinations.length) return [];
   const { root, dir, sid } = destinations[0];
-  const protection = engine.shadowProtection(engine.stateFor(agent), agent.session);
+  const protection = getProtection();
   ensureShadowDir(root);
   ensureShadowDir(dir);
   return withShadowRoot(root, () => {
@@ -243,9 +256,9 @@ export function archiveBatch(engine, agent, items, verify) {
 // or any part of its log after the fork. This marker is not a tool argument.
 const inheritedEvent = Symbol("inherited event");
 
-export function loadArchive(session, target) {
+export function loadArchive(session, target, cap) {
   const { root, dir, sid, file, meta } = location(session, target);
-  const record = JSON.parse(readArchiveBody(root, dir, meta));
+  const record = JSON.parse(readArchiveBody(root, dir, meta, cap));
   if (record.sid !== sid || record.target !== target) denied();
   const event = session[inheritedEvent];
   if (event && target.startsWith("ingress:")) {
@@ -255,9 +268,34 @@ export function loadArchive(session, target) {
     if (!Number.isSafeInteger(record.resultFrom) || record.resultFrom < 0 || record.resultFrom > event.seq ||
         record.previewSha256 !== digest(preview)) denied();
   }
-  const text = readArchiveBody(root, dir, file);
+  const text = readArchiveBody(root, dir, file, cap);
   if (record.bytes !== Buffer.byteLength(text) || record.sha256 !== digest(text)) denied();
   return { record, text };
+}
+
+// Pass only the binding to the worker, never a Session or a candidate body.
+// A later result quoting an earlier preview cannot reuse its proof.
+export function ingressProof(session, event) {
+  const message = event.data.message;
+  const id = message.toolCallId;
+  let from = Math.max(0, event.seq - 64);
+  for (let i = event.seq - 1; i >= from; i--) {
+    const previous = session.eventAt(i);
+    if (previous?.seq !== i) denied();
+    if (previous.type === "tool/result" && previous.data.message.toolCallId === id) {
+      from = i + 1;
+      break;
+    }
+  }
+  const preview = message.content.filter(b => b.type === "text").map(b => b.text).join("\n");
+  return { target: "ingress:" + id, seq: event.seq, from, previewSha256: digest(preview) };
+}
+
+export function loadBoundIngress(sid, proof, budget) {
+  const { text, record } = loadArchive({ id: sid }, proof.target, budget);
+  if (!Number.isSafeInteger(record.resultFrom) || record.resultFrom < proof.from ||
+      record.resultFrom > proof.seq || record.previewSha256 !== proof.previewSha256) denied();
+  return { text, bytes: record.bytes };
 }
 
 function lookup(session, target, resultSeq) {
@@ -341,6 +379,20 @@ function lookup(session, target, resultSeq) {
   if (!raw.ok || raw.text !== original) denied();
   if (session[inheritedEvent] && original.includes(`[shadow:${ingress}]\n[Live Compact ingress preview:`)) denied();
   return { text: raw.text, source: "raw:" + event.seq };
+}
+
+// query is a line filter. Do not seek the normal page to the match: existing
+// readers concatenate lines using nextOffset/nextColumn. Add a separate,
+// bounded source slice on the first page of a clipped matching line.
+function matchWindow(line, number, query) {
+  const matchColumn = line.indexOf(query);
+  let column = Math.max(0, matchColumn - 128);
+  let end = Math.min(line.length, matchColumn + query.length + 192);
+  // All archive columns are zero-based UTF-16 offsets.
+  if (column && /[\uDC00-\uDFFF]/.test(line[column])) column--;
+  if (end < line.length && /[\uD800-\uDBFF]/.test(line[end - 1])) end++;
+  return { line: number, column, matchColumn, text: line.slice(column, end),
+    more: line.indexOf(query, matchColumn + 1) >= 0 };
 }
 
 // Plain reads still report the full line count, but only retain one page plus
@@ -443,10 +495,27 @@ export function readArchive(session, args, estimate, origin, onContent, options 
           result.lines.pop();
           break;
         }
-        while (!fits() && row.text.length) row.text = row.text.slice(0, Math.floor(row.text.length / 2));
-        if (!row.text.isWellFormed()) row.text = row.text.slice(0, -1);
+        const trimPage = () => {
+          while (row.text) {
+            if (!row.text.isWellFormed()) row.text = row.text.slice(0, -1);
+            result.nextColumn = start + row.text.length;
+            if (fits()) break;
+            row.text = row.text.slice(0, Math.floor(row.text.length / 2));
+          }
+        };
+        trimPage();
         if (!row.text) denied();
-        result.nextColumn = start + row.text.length;
+        if (query && !start && !row.text.includes(query)) {
+          const original = row.text;
+          result.hit = matchWindow(line, row.line, query);
+          trimPage();
+          if (!row.text) {
+            // A hint must never prevent ordinary paging.
+            delete result.hit;
+            row.text = original;
+            result.nextColumn = original.length;
+          }
+        }
         break;
       }
     }
@@ -550,6 +619,7 @@ export function readArchive(session, args, estimate, origin, onContent, options 
         const next = find(line.slice(start));
         if (next >= 0) result.nextMatchColumn = start + next;
       }
+
     }
   }
 }

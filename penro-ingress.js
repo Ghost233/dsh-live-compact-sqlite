@@ -4,8 +4,10 @@ import { createHash } from "node:crypto";
 import { resolve, sep } from "node:path";
 import { realpathSync } from "node:fs";
 import { paused } from "./penro-controls.js";
-import { archive } from "./penro-vault.js";
+import { archiveIngress } from "./penro-vault.js";
+import { numericTable, tableBudget, incomplete, terminalStatus } from "./penro-tables.js";
 import { validArchiveId } from "./penro-ids.js";
+import { jsonArrayEdges, jsonSample, tablePreview } from "./penro-structure-view.js";
 import { shadowDirectory } from "./shadow.js";
 import { backgroundJobReceipt, exitCodeOf } from "./plan.js";
 import {
@@ -75,7 +77,7 @@ function jsonFailure(value) {
   }
 }
 
-function structured(text, lines, settings) {
+function structured(text, lines, settings, estimate, highlight) {
   if (!/^\s*[[{]/.test(text)) return;
   const enhanced = settings.adaptivePreview || settings.precisePreview || settings.multiDiagnostics;
   const maxExamples = settings.multiDiagnostics ? 3 : 1;
@@ -91,14 +93,17 @@ function structured(text, lines, settings) {
   const keys = (v) => sliceSafe(Object.keys(v).slice(0, 32).join(", "), 0, 500);
   try {
     const obj = JSON.parse(text);
+    const table = highlight && tablePreview(text, obj);
+    if (table && table.length <= 1000 && estimate(table) <= POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS / 2) return table;
     if (Array.isArray(obj)) {
       if (enhanced) {
         for (let i = 0; i < obj.length && diagnostics.size < maxExamples; i++) collect(obj[i], `index ${i}`);
       }
+      if (estimate) return jsonArrayEdges(text, obj.length).replace("\n", suffix() + "\n");
       return `JSON array (${obj.length})${suffix()}\nFirst: ${sample(obj[0])}\nLast: ${sample(obj.at(-1))}`;
     }
     if (enhanced) collect(obj, "root");
-    return `JSON object keys: ${keys(obj)}${suffix()}\nSample: ${sliceSafe(text.trimStart(), 0, 1000)}`;
+    return `JSON object keys: ${keys(obj)}${suffix()}\nSample: ${estimate ? jsonSample(text.trimStart(), 1000) : sliceSafe(text.trimStart(), 0, 1000)}`;
   } catch {}
   const records = lines.filter((s) => s.trim());
   if (records.length < 2) return;
@@ -125,7 +130,7 @@ function structured(text, lines, settings) {
       }
     }
     const sampled = enhanced && records.length > 32 ? " [sampled]" : "";
-    return `NDJSON (${records.length} records) keys: ${keys(first)}${sampled}${suffix()}\nFirst: ${sliceSafe(records[0], 0, 700)}\nLast: ${sliceSafe(records.at(-1), 0, 700)}`;
+    return `NDJSON (${records.length} records) keys: ${keys(first)}${sampled}${suffix()}\nFirst: ${estimate ? jsonSample(records[0], 700) : sliceSafe(records[0], 0, 700)}\nLast: ${estimate ? jsonSample(records.at(-1), 700) : sliceSafe(records.at(-1), 0, 700)}`;
   } catch {}
 }
 
@@ -144,6 +149,31 @@ function stockExcerpt(lines, headLimit) {
     tail,
   );
   return parts.join("\n");
+}
+
+// Locate the diagnostic once. A narrower excerpt keeps the match itself
+// while giving up both context around it and bytes at the log edges.
+function logExcerpt(lines) {
+  const head = lines.slice(0, 30).join("\n").slice(0, 1500);
+  const tail = lines.slice(-35).join("\n").slice(-1750);
+  const error = lines.findIndex(line => stockDiagnostic.test(line));
+  const at = error >= 0 ? lines[error].search(stockDiagnostic) : -1;
+  const omitted = lines.length > 65 ? `[omitted lines 31–${lines.length - 35}, edges may be clipped]` : "[middle omitted]";
+  return (width = 1500) => {
+    const parts = [head.slice(0, width)];
+    if (error >= 0) {
+      const before = Math.min(150, Math.floor(width / 3));
+      const after = Math.min(450, Math.max(48, width));
+      parts.push(`[first error @ line ${error + 1}] ${lines[error].slice(Math.max(0, at - before), at + after)}`);
+    }
+    return [...parts, omitted, tail.slice(-Math.ceil(width * 7 / 6))].join("\n");
+  };
+}
+
+function shellInterrupted(result) {
+  const { value } = result;
+  return result.isError || result.error || value?.error || value?.timedOut || value?.stopped != null ||
+    value?.aborted || value?.signal || value?.sandbox?.denied;
 }
 
 // Only parse complete, bounded records. Keep coordinates in the original output.
@@ -300,8 +330,7 @@ function shellExitMarker(name, result, text) {
   if (value?.kind && value.kind !== "foreground") return "";
   const code = value?.kind === "foreground" ? value.exitCode : exitCodeOf(text);
   if (!Number.isSafeInteger(code)) return "";
-  if (code === 0 && (value?.timedOut || value?.stopped != null || value?.aborted || value?.signal || value?.sandbox?.denied))
-    return "";
+  if (code === 0 && shellInterrupted(result)) return "";
   return `\n[exit code: ${code}]`;
 }
 
@@ -336,11 +365,28 @@ export function previewBody(text, lines, isError, settings, scale = 1, hint) {
   return outline ? outline + "\n" + body : body;
 }
 
+// The managed FIFO is shared by all sessions using the same shadow root.
+// Its latest write also fences all earlier writes on that worker.
+const metricsByRoot = new Map();
+export function pendingIngressMetrics() {
+  return metricsByRoot.get(shadowDirectory());
+}
+
+// Direct callers retain the synchronous contract. The tools hook dispatches the same plan to its worker.
 export function offload(engine, exec, result, controller, settings) {
+  if (pendingIngressMetrics()) return; // A synchronous caller cannot wait for root rotation.
+  const plan = prepareOffload(engine, exec, result, controller, settings);
+  if (!plan) return;
+  const { agent } = exec;
+  if (archiveIngress(agent.session, plan.archive, () => engine.shadowProtection(controller.state, agent.session)))
+    return plan.publish();
+}
+
+export function prepareOffload(engine, exec, result, controller, settings, revisionNotice, previousRead) {
   if (paused(controller.state)) return;
   const { name, callId, agent } = exec;
   const dispatches = name === "run_code" ? ptcDispatches(agent?.session, callId) : [];
-  const read = readIngress(exec, result, dispatches, settings.extendedReads);
+  const read = previousRead ?? readIngress(exec, result, dispatches, settings.extendedReads);
   if (
     controller.sealed(exec) ||
     !settings.ingressOffload ||
@@ -358,40 +404,75 @@ export function offload(engine, exec, result, controller, settings) {
   const policy = controller.policy;
   const cw = controller.cacheWriteMultiplier ?? 1;
   const readCap = POLICY_PRIORS.DEFAULT_READ_HARD_CAP;
+  const large = text.length > 200000;
+  const request = controller.state?.guardedRequest;
+  // The prepared route can lead the logged tool call. When its usage
+  // anchor was reset, price the guarded result against the actual session
+  // without feeding the logged route's cost back into fold pressure.
+  const latest = controller.latest || (request && !read && !large
+    ? engine.ctx.tokenMeter.measure(agent.session).totalTokens : 0);
   const base = read
     ? readCap
     : computeBashIngressThreshold(
-        controller.rates, cw, controller.latest, policy.getCarrySteps(),
+        controller.rates, cw, latest, policy.getCarrySteps(),
         POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS, policy.getOffloadPrior(), readCap,
       );
   const dynamicThreshold = result.isError ? Math.max(POLICY_PRIORS.ERROR_INGRESS_FLOOR_TOKENS, base) : base;
   const threshold = settings.ingressMinTokens > 0 ? Math.max(dynamicThreshold, settings.ingressMinTokens) : dynamicThreshold;
-  const large = text.length > 200000;
-  const request = controller.state?.guardedRequest;
   const candidate = request && !large && !read && policy.settings.preset === "latest" &&
     pressureCandidate(exec, result, text, dispatches);
   const floor = candidate
     ? Math.min(threshold, Math.max(settings.ingressMinTokens || 0, 2 * POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS))
     : threshold;
   if (!large && Buffer.byteLength(text) * 2 < floor) return;
-  const total = controller.estimate(text);
+  const modern = policy.settings.preset !== "paper-v1";
+  const priceBlocks = content => {
+    if (content.length === 1 && content[0].type === "text") return controller.estimate(content[0].text);
+    const cost = engine.ctx.tokenMeter.estimateMessage({ role: "user", content });
+    if (!Number.isSafeInteger(cost) || cost < 1) throw Error("Invalid content price");
+    return cost;
+  };
+  const total = modern ? priceBlocks(result.content) : controller.estimate(text);
   if (!large && total <= floor) return;
   const lines = text.split("\n");
   const receipt = !result.isError && (!result.value?.kind || result.value.kind === "promoted")
     ? backgroundJobReceipt(text, name) : undefined;
-  const marker = receipt ? "\n" + receipt.marker : shellExitMarker(name, result, text);
   // Reuse Penro’s deduplicated feedback. More rereads buy more context; a
   // higher cache write price reduces only the optional half of the excerpt.
   const prior = settings.adaptivePreview ? policy.getOffloadPrior() : 0;
   const scale = settings.adaptivePreview
     ? 0.5 + 0.5 * Math.sqrt(prior / POLICY_PRIORS.OFFLOAD_Q_MAX / Math.max(1, cw)) : 1;
   const hint = {};
-  let body = previewBody(text, lines, result.isError, settings, scale, hint);
-  // Keep the terminal status last, even when the tail was clipped or summarized.
-  if (marker) {
-    const trimmed = body.trimEnd();
-    if (trimmed.endsWith(marker)) body = trimmed.slice(0, -marker.length).replace(/\r$/, "");
-  }
+  const shell = ["bash", "pwsh", "shell"].includes(name);
+  const interrupted = shell && shellInterrupted(result);
+  const terminal = modern && shell && !receipt && (!result.value?.kind || result.value.kind === "foreground") &&
+    terminalStatus(text);
+  // Strip even an untrusted printed success from the sample. A timeout or
+  // error must never turn into a successful footer or numeric evidence.
+  const marker = receipt ? "\n" + receipt.marker : shellExitMarker(name, result, text) ||
+    (terminal && (!interrupted || terminal.code !== 0) ? "\n" + terminal.marker : "");
+  // Lexical sampling is safe for an unsuccessful command. Only a successful
+  // observation may supply numeric evidence or a revision comparison.
+  const eligible = modern && !result.isError && !interrupted && (!marker || marker === "\n[exit code: 0]") &&
+    (!terminal || terminal.code === 0);
+  const raw = terminal ? terminal.body : text;
+  const rawLines = raw === text ? lines : raw.split("\n");
+  const sample = modern
+    ? (!result.isError || terminal) && structured(raw, rawLines, settings, controller.estimate, eligible)
+    : !result.isError && structured(text, lines, settings);
+  const withoutStatus = text => marker && text.trimEnd().endsWith(marker)
+    ? text.trimEnd().slice(0, -marker.length).replace(/\r$/, "") : text;
+  const enhanced = settings.mixedPreview || settings.precisePreview || settings.adaptivePreview || settings.multiDiagnostics;
+  const excerpt = !sample && (enhanced
+    ? (width = modern && settings.adaptivePreview ? 480 : 1500) => previewBody(raw, rawLines, true, settings, scale * width / 1500, hint)
+    : logExcerpt(rawLines));
+  let body = withoutStatus(sample || excerpt());
+  const notice = eligible && revisionNotice?.text;
+  // A verified comparison stands alone. An unverified predecessor warning
+  // belongs with the current snapshot, never a value from a previous call.
+  if (notice) body = revisionNotice.compared ? notice : notice + "\n" + body;
+  // Price what will actually enter history, including the pointer, status,
+  // and savings digits. Optional samples yield to complete coverage.
   const target = "ingress:" + callId;
   const range = settings.adaptivePreview && hint.line ? {offset: Math.max(1, hint.line - 1), limit: 3} : {offset: 1, limit: 120};
   const example = JSON.stringify({action: "read", target, ...range});
@@ -399,39 +480,127 @@ export function offload(engine, exec, result, controller, settings) {
   const guidance = settings.adaptivePreview
     ? `If evidence is missing, use live_compact_context ${hint.line ? example + " near the diagnostic or " : ""}${lookup} for a literal search. Only read searches this archive.`
     : `call live_compact_context ${example} or ${lookup} for omitted lines.`;
-  const frame = (saved) =>
-    `${body}\n[shadow:${target}]\n[Live Compact ingress preview: ${lines.length} lines / ~${total} tokens (${saved} saved). Verbatim output archived as ${target} — ${guidance}]${marker}`;
-  const preview = frame(total - controller.estimate(frame(total)));
-  const cost = controller.estimate(preview);
-  const bodyTokens = controller.estimate(body + marker);
+  const other = result.content.filter(b => b.type !== "text");
+  const price = (summary, rows = "") => {
+    if (marker && rows) {
+      summary += "\n" + rows;
+      rows = "";
+    }
+    const frame = saved =>
+      `${summary}\n[shadow:${target}]\n[Live Compact ingress preview: ${lines.length} lines / ~${total} tokens (${saved} saved). Verbatim output archived as ${target} — ${guidance}]${marker}`;
+    const blocksFor = text => [{ type: "text", text }, ...(rows ? [{ type: "text", text: rows }] : []), ...other];
+    const measure = text => modern ? priceBlocks(blocksFor(text)) : controller.estimate(text);
+    // The displayed savings can change the price of the frame itself.
+    // Preserve paper's original two measurements. Modern frames must agree
+    // with their emitted block cost, including across a digit boundary.
+    let saved = total - measure(frame(total));
+    for (let pass = 0; pass < 2; pass++) {
+      const preview = frame(saved);
+      const content = blocksFor(preview);
+      const cost = modern ? priceBlocks(content) : controller.estimate(preview);
+      if (!modern || saved === total - cost) {
+        const rendered = rows ? preview + "\n" + rows : preview;
+        return { content, cost, rendered, bodyTokens: () => measure(summary + marker) };
+      }
+      saved = total - cost;
+    }
+    return { cost: Infinity }; // Unstable price: try the next smaller preview.
+  };
+  const budget = POLICY_PRIORS.DEFAULT_PREVIEW_TOKENS;
+  let selected, gap;
+  if (eligible && !large) {
+    const table = numericTable(raw);
+    if (table?.complete) {
+      // Try the full combination first, then shed redundant samples before
+      // sacrificing the comparison. Never truncate a range or a literal.
+      const summaries = [];
+      if (sample && sample.includes(table.first) && sample.includes(table.last))
+        summaries.push(notice ? notice + "\n" + sample : sample);
+      // Provenance is mandatory even when the optional sample is dropped.
+      summaries.push(notice || "Structured tool result");
+      for (const summary of summaries) {
+        const full = price(summary, table.text);
+        if (full.cost <= budget) { selected = full; break; }
+      }
+    }
+    if (table && !selected) {
+      // A bare original would also discard the warning on a large window.
+      if (!notice && !candidate && total <= tableBudget(controller.contextWindow) &&
+          engine.tableFits?.(agent, controller, total)) return;
+      gap = incomplete;
+    }
+  } else if (eligible && large && sample) {
+    gap = "[incomplete large result: read the original before using omitted rows]";
+  }
+  selected ??= price(gap ? body + "\n" + gap : body);
+  if (modern && selected.cost > budget) {
+    // Keep the first diagnostic and terminal status when clipping log edges.
+    // Never cut a structured literal or drop a mandatory provenance warning.
+    if (excerpt && !notice && !gap) {
+      // The ID occurs four times and the block overhead is meter-specific.
+      // Try the usual compact size first, then fit the full emitted frame.
+      const clipped = width => price(withoutStatus(excerpt(width)).toWellFormed());
+      selected = clipped(480);
+      if (selected.cost > budget) {
+        let lo = 1, hi = 479;
+        while (lo <= hi) {
+          const width = Math.floor((lo + hi) / 2);
+          const trial = clipped(width);
+          if (trial.cost <= budget) {
+            selected = trial;
+            lo = width + 1;
+          } else hi = width - 1;
+        }
+      }
+    } else {
+      selected = price([notice, gap || "[partial result: read the original]"].filter(Boolean).join("\n"));
+    }
+    if (selected.cost > budget) return;
+  }
+  const { content, cost, rendered } = selected;
+  const bodyTokens = selected.bodyTokens();
   if (cost >= total) return;
   const priced = large || read || (total > threshold && shouldOffloadMeasuredIngress(
-    controller.rates, cw, controller.latest, policy.getCarrySteps(), total, cost, policy.getOffloadPrior(), readCap, bodyTokens,
+    controller.rates, cw, latest, policy.getCarrySteps(), total, cost, policy.getOffloadPrior(), readCap, bodyTokens,
   ));
   if (!priced && (!candidate || total < 2 * measuredPreviewFloorBase(cost, bodyTokens) ||
       !engine.avoidsGuardedPressure(agent, request, total, cost))) return;
-  try {
-    archive(engine, agent, target, text, {
-      lengths: blocks.map((b) => b.text.length),
-      resultFrom: agent.session.seq,
-      previewSha256: createHash("sha256").update(preview).digest("hex"),
-    });
-  } catch (error) {
-    // One immutable archive per ID. Preserve a repeated result inline.
-    if (error.code === "EEXIST") return;
-    throw error;
-  }
-  controller.pending.set(target, policy.settings.preset === "experimental" ? policy.registerOffload() : controller.steps);
-  // Eviction drops only the reference; its recorded trial remains unchanged.
-  if (policy.settings.preset === "experimental")
-    while (controller.pending.size > MAX_TRACKED_OFFLOADS)
-      controller.pending.delete(controller.pending.keys().next().value);
-  controller.log("ingress-offload", {
+  // Check before a possible UTF-8 transfer replaces unpaired surrogates.
+  if (!text.isWellFormed()) return;
+  const extra = {
+    lengths: blocks.map((b) => b.text.length),
+    resultFrom: agent.session.seq,
+    previewSha256: createHash("sha256").update(rendered).digest("hex"),
+  };
+  const details = {
     ...(settings.adaptivePreview ? { previewTokens: cost, rereadPrior: prior, cacheWriteMultiplier: cw, previewScale: scale } : {}),
     target, ingressSavedTokens: total - cost, ...(!priced ? { reason: "append-only-pressure" } : {}),
-  });
+  };
+  const current = () => !exec.signal?.aborted && !paused(controller.state) &&
+    controller.policy === policy && !controller.sealed(exec);
   return {
-    kind: "accept",
-    content: [{ type: "text", text: preview }, ...result.content.filter((b) => b.type !== "text")],
+    archive: { target, body: text, extra },
+    details, current, read,
+    publish(record) {
+      if (!current()) return;
+      controller.pending.set(target, policy.settings.preset === "experimental" ? policy.registerOffload() : controller.steps);
+      // Eviction drops only the reference; its recorded trial remains unchanged.
+      if (policy.settings.preset === "experimental")
+        while (controller.pending.size > MAX_TRACKED_OFFLOADS)
+          controller.pending.delete(controller.pending.keys().next().value);
+      const metrics = controller.log("ingress-offload", details, record);
+      if (metrics) {
+        const root = shadowDirectory();
+        metricsByRoot.set(root, metrics);
+        const clear = () => {
+          if (metricsByRoot.get(root) === metrics) metricsByRoot.delete(root);
+        };
+        metrics.then(clear, clear);
+      }
+      return {
+        kind: "accept",
+        content,
+      };
+    },
   };
 }

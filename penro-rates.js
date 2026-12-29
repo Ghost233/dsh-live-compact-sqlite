@@ -18,7 +18,7 @@ const MODEL_CATALOG = {
   "glm-5.3-flash": { rates: [0.15, 0.03, 0.5] },
   "qwen3.8-flash": { rates: [0.15, 0.016, 0.47] },
   hy3: { rates: [0.14, 0.035, 0.58] },
-  "hy4-preview": { rates: [0.834, 0.042, 2.501] },
+  hy4: { rates: [0.834, 0.042, 2.501] },
   "step-3.7-flash": { rates: [0.2, 0.04, 1.15] },
   "claude-opus-4-6": { rates: [5, 0.5, 25] },
   "claude-opus-4-7": { rates: [5, 0.5, 25] },
@@ -72,7 +72,7 @@ export function resolvePriceRates(model, explicit, cost) {
     : /^step-5\b/.test(key)
     ? "step-3.7-flash"
     : /^(?:tencent-)?hy4\b/.test(key)
-      ? "hy4-preview"
+      ? "hy4"
       : undefined;
   const card = Object.hasOwn(MODEL_CATALOG, key) ? MODEL_CATALOG[key] : MODEL_CATALOG[proxy];
   return card ? [...card.rates] : [10, 1, 50];

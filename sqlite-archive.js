@@ -324,9 +324,9 @@ export function archiveStat(filePath) {
     return rowStat(row.size, last?.mtime_ms ?? 0);
   }
   if (!schema.archives) return null;
-  const row = prepareStorageStatement(db, "SELECT bytes, mtime_ms FROM archives WHERE dir = ? AND name = ?").get(loc.dir, loc.name);
+  const row = prepareStorageStatement(db, "SELECT bytes, mtime_ms, sha256 FROM archives WHERE dir = ? AND name = ?").get(loc.dir, loc.name);
   if (!row) return null;
-  return rowStat(row.bytes, row.mtime_ms);
+  return { ...rowStat(row.bytes, row.mtime_ms), sha256: row.sha256 };
 }
 
 export function archiveList(dirArg) {

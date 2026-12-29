@@ -58,14 +58,17 @@ export function registerLiveCompactDock(host, controls) {
     register("/api/live-compact/status", async (req, res, peer) => {
       if (!authorize(res, peer)) return;
       if (req.method !== "GET") return sendJson(res, 405, { error: "Method not allowed" }, "GET");
-      let id;
+      let id, details;
       try {
         const url = new URL(req.url ?? "/", "http://localhost");
         id = url.searchParams.getAll("sessionId").length === 1 && sessionId(url.searchParams.get("sessionId"));
+        details = url.searchParams.getAll("details");
       } catch { /* Malformed request URLs are rejected below. */ }
       if (!id) return sendJson(res, 400, { error: "Invalid or missing sessionId" });
+      if (details.length > 1 || (details.length && !["1", "history"].includes(details[0])))
+        return sendJson(res, 400, { error: "Invalid details selector" });
       try {
-        const status = await controls.getStatus(id);
+        const status = await controls.getStatus(id, details[0]);
         sendJson(res, status ? 200 : 404, status ?? { error: "Session not found" });
       } catch {
         sendJson(res, 500, { error: "Failed to read Live Compact status" });

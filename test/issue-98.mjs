@@ -200,7 +200,7 @@ test("L3 uses Agent Loop markers after DSH has cached the profile LLM import", a
 test("version gate accepts validated hosts and rejects untested lines", () => {
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url)));
   assert.equal(pkg.engines.dsh, ">=0.2.0-rc.2 <0.3.0-0 || 0.2.2-rc.1 || >=0.3.0-rc.2 <=0.3.0 || >=0.4.0-alpha.1 <=0.4.0");
-  for (const v of ["0.2.0-rc.2", "0.2.2-rc.1", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.4", "0.3.0-rc.5", "0.3.0", "0.4.0-alpha.1", "0.4.0"])
+  for (const v of ["0.2.0-rc.2", "0.2.2-rc.1", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.4", "0.3.0-rc.5", "0.3.0", "0.4.0-alpha.1", "0.4.0-rc.1", "0.4.0"])
     assert.equal(evaluatePluginCompatibility(pkg, {}, v), undefined, v);
   for (const v of ["0.1.9", "0.3.0-alpha.1", "0.3.0-rc.1", "0.3.1-rc.1", "0.3.1", "0.4.0-alpha.0", "0.4.1"])
     assert.ok(evaluatePluginCompatibility(pkg, {}, v), v);
@@ -210,7 +210,10 @@ test("version gate accepts validated hosts and rejects untested lines", () => {
 
 registerSwitch101(async (t, config) => {
   const retain = BasicCompactionEngine.Config.dict.retainTail ? { retainTail: true } : {};
-  const x = await setup(t, { ...retain, ...config });
+  // #101 needs a 34,464 pressure line below the 100k hard budget.
+  // RC no longer counts the 100k output reservation towards that line.
+  const boundary = usesWindowPressure() ? { thresholdRatio: 34464 / 200000 } : {};
+  const x = await setup(t, { ...retain, ...boundary, ...config });
   x.add("turn/end", { turn: 1 }, 0, {});
   const request = async (target, signal, turn) => {
     const decision = await x.ctx.waterfall("agent/pre-step",
@@ -381,13 +384,13 @@ for (const [name, config, want] of [
     assert.equal(x.prompt.admission.stateOf(x.session).needsRebuild, true);
   });
 }
-test("0.3 first pressure with valid backups runs guarded pruning", async (t) => {
+test("host pressure with valid backups respects the host pruning policy", async (t) => {
   const x = await setup(t);
   history(x);
   capture(x);
   x.add("turn/start", { turn: 2 }, 0, {});
   await x.engine.compactPressure(x.agent, { config: next }, x.signal, true);
-  assert.deepEqual(x.guards, [true]);
+  assert.deepEqual(x.guards, usesWindowPressure() ? [] : [true]);
   assert.deepEqual(x.calls, [[next.provider, next.model]]);
 });
 for (const kind of ["manual", "updated-header", "same-provider", "quota", "small-window", "missing-window"]) {
@@ -609,7 +612,7 @@ import { createScope } from "@deepseek-ai/dsh-scope";
 import Commands from "@deepseek-ai/dsh-commands";
 import ToolsService from "@deepseek-ai/dsh-tools";
 import { mountPtc } from "./helpers/ptc.mjs";
-import { STOCK_ENGINE } from "../adapter.js";
+import { STOCK_ENGINE, usesWindowPressure } from "../adapter.js";
 import { ENGINE_GENERATION, ENGINE_GENERATION_KEY, installPresetGate, isCurrentEngine, rewritePresetConfig } from "../gate.js";
 
 const tick102 = () => new Promise(resolve => setImmediate(resolve));

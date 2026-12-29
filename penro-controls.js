@@ -7,7 +7,7 @@ import { directoryIdentity, ensureShadowDirIdentity, sessionDir, shadowDirectory
   shadowFileIdentity, tightenCreatedShadow } from "./shadow.js";
 import { hybridSettings } from "./settings.js";
 import { resolvePreset } from "./penro-presets.js";
-import { restoreStats } from "./penro-history.js";
+import { firstStepStatus, restoreStats } from "./penro-history.js";
 export { observePrompt } from "./penro-history.js";
 
 function location(key) {
@@ -104,6 +104,20 @@ function applyControls(state, agent, next, action) {
   if (action === "preset") state.penro?.refreshPreset(agent);
 }
 
+// Shared by live sessions and owner-requested, read-only history snapshots.
+export function dockStatistics(state, session, sessionTotals, firstStepPrefix) {
+  const child = session.header?.origin === "subagent";
+  const prefix = child && (session.header.isSeeded || session.inheritedEventCount)
+    ? { state: "inherited" } : sessionTotals ? firstStepStatus(state) : { state: "unavailable" };
+  const visible = firstStepPrefix || prefix.state === "observed";
+  const { children } = state.statsPrefix ?? {};
+  return {
+    firstStepPrefixEnabled: firstStepPrefix,
+    ...(visible && { firstStepPrefix: prefix }),
+    ...(visible && children?.size && !child && { childCount: children.size }),
+  };
+}
+
 export async function controlStatus(engine, agent, controller, { dock = false } = {}) {
   const state = controller.state;
   const session = agent.session;
@@ -118,15 +132,19 @@ export async function controlStatus(engine, agent, controller, { dock = false } 
   };
   const activeTokens = engine.ctx.tokenMeter.measure(agent.session).totalTokens;
   state.peakTokens = Math.max(state.peakTokens ?? 0, activeTokens);
-  const defaultPreset = hybridSettings(engine.liveConfig).penroPreset;
+  const { penroPreset: defaultPreset, showStatusPill, firstStepPrefix } = hybridSettings(engine.liveConfig);
   return {
+    ...(dock && session.header?.origin === "subagent" && { subagent: true }),
     sessionId: state.key, preset: state.preset ?? defaultPreset,
     frozen: !!state.frozen, enabled: state.enabled !== false, activeTokens, peakTokens: state.peakTokens,
     savedTokens: savedByLayer.offloads + savedByLayer.cuts + savedByLayer.folds,
     cacheHitRate: state.promptTokens ? state.cacheReads / state.promptTokens : null,
     ...(dock ? {
-      showStatusPill: hybridSettings(engine.liveConfig).showStatusPill,
+      showStatusPill,
+      ...dockStatistics(state, session, sessionTotals, firstStepPrefix),
       sessionTotals, savedByLayer, defaultPreset, presetOverride: state.preset != null,
+      ...(state.statsPrefix.afterCompact && firstStepPrefix &&
+        { afterCompact: state.statsPrefix.afterCompact }),
       cacheReadTokens: state.promptTokens ? state.cacheReads : null,
       measuredPromptTokens: state.promptTokens || null,
     } : {}),

@@ -1,6 +1,9 @@
 import { bindShadowCapacity } from "./settings.js";
 import { parentPort, workerData } from "node:worker_threads";
-import { attachShadowAccessFuse, attachShadowRawPinBus, registerSelfWorkerOwner, saveShadowTransaction, unregisterSelfWorkerOwner } from "./shadow.js";
+import {
+  appendDecision, attachShadowAccessFuse, attachShadowRawPinBus, recordHybridStats, registerSelfWorkerOwner,
+  saveShadowTransaction, shadowAccessFused, shadowDirectory, ingressIdentity, shadowMaxBytes, unregisterSelfWorkerOwner,
+} from "./shadow.js";
 
 const managed = workerData?.spineWorker === 1;
 if (managed) {
@@ -27,13 +30,48 @@ function normalizeShadowBody(payload) {
   return payload;
 }
 
+// Workers inherit an environment snapshot. Never admit against a stale root or capacity.
+async function ingressTask(payload) {
+  const { shadow, sessionKey: sid, cap, protection } = payload;
+  if (!managed || shadow !== shadowDirectory() || cap !== shadowMaxBytes() || shadowAccessFused()) return false;
+  if (payload.operation === "ingress-evidence") {
+    const { findEvidence } = await import("./penro-evidence.js");
+    return findEvidence(payload);
+  }
+  if (payload.operation === "ingress-metrics") {
+    const { details } = payload;
+    const recorded = appendDecision(shadow, { sid, ...details, kind: "ingress-offload" }, protection);
+    recordHybridStats(shadow, "ingressOffloadCount", details.ingressSavedTokens);
+    return recorded;
+  }
+  const { archiveIngress } = await import("./penro-vault.js");
+  const { target, body, extra } = payload;
+  if (!target.startsWith("ingress:")) return false;
+  const text = typeof body === "string" ? body : body.toString("utf8");
+  const pair = archiveIngress({ id: sid }, { target, body: text, extra }, () => protection);
+  if (pair) return { ...pair, fileId: ingressIdentity(shadow, pair.file), metaId: ingressIdentity(shadow, pair.meta) };
+}
+
 let reclaimGate = null;
 
 async function handle(id, payload) {
   const release = bindShadowCapacity(payload?.sqliteOptions);
   if (!managed) registerSelfWorkerOwner();
   try {
-    const result = saveShadowTransaction(normalizeShadowBody(payload));
+    if (managed && payload.operation === "table-change") {
+      const { shadow, cap, sessionKey, body, request } = normalizeShadowBody(payload);
+      if (shadow !== shadowDirectory() || cap !== shadowMaxBytes() || shadowAccessFused()) {
+        parentPort.postMessage({ id, ok: true });
+      } else {
+        const { revisionText } = await import("./penro-revisions.js");
+        const result = revisionText(sessionKey, request, typeof body === "string" ? body : body.toString("utf8"));
+        parentPort.postMessage({ id, ok: true, result });
+      }
+      return;
+    }
+    const normalized = normalizeShadowBody(payload);
+    const result = ["ingress", "ingress-metrics", "ingress-evidence"].includes(normalized.operation)
+      ? await ingressTask(normalized) : saveShadowTransaction(normalized);
     if (managed && result?.reason === "retry-main-thread-reclaim") {
       // Hold FIFO queue position until the parent completes its synchronous
       // main-thread reclaim transaction, preventing the next queued worker save

@@ -4,7 +4,7 @@
  * Every upstream DSH dependency belongs in this file, including future ones.
  */
 
-import { realpathSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire, registerHooks } from "node:module";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -143,14 +143,30 @@ function canUseEntryRuntime() {
     && !(process.type === "browser" && !process.defaultApp);
 }
 
-async function loadHostDependency(name, loadProfileDependency) {
+function desktopDependency(name) {
   if (canUseEntryRuntime()) {
     const runtime = entryRuntimeRoot();
-    if (runtime) return import(resolveFromDesktop(name, runtime.anchor, runtime.modules));
+    if (runtime) return resolveFromDesktop(name, runtime.anchor, runtime.modules);
   }
   const manifest = desktopRuntimeManifest();
-  if (manifest) return import(resolveFromDesktop(name, manifest));
-  return loadProfileDependency();
+  if (manifest) return resolveFromDesktop(name, manifest);
+}
+
+async function loadHostDependency(name, loadProfileDependency) {
+  const url = desktopDependency(name);
+  return url ? import(url) : loadProfileDependency();
+}
+
+// Basic 0.4 RC no longer subtracts completion tokens at the pressure
+// boundary. Read the same peer as loadBase(), even in a desktop profile
+// with an older private copy. Older hosts may not export their manifest.
+export function usesWindowPressure() {
+  try {
+    const id = STOCK_ENGINE + "/package.json";
+    const url = desktopDependency(id) ?? import.meta.resolve(id);
+    const { version } = JSON.parse(readFileSync(new URL(url), "utf8"));
+    return /^0\.4\.0(?:-rc\.[1-9]\d*)?(?:\+[\w.-]+)?$/.test(version);
+  } catch { return false; }
 }
 
 export const loadBase = () => loadHostDependency(STOCK_ENGINE, () => import("@deepseek-ai/dsh-compaction-basic"));

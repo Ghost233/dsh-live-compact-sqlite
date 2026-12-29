@@ -31,7 +31,7 @@ test("separate engines do not duplicate mid-turn maintenance for one step", asyn
   const started = new Promise((resolve) => { entered = resolve; });
   const blocked = new Promise((resolve) => { release = resolve; });
   const calls = [];
-  first.runDriverMaintenance = async (...args) => { calls.push(["first", args[3]]); entered(); await blocked; return true; };
+  first.runDriverMaintenance = async (...args) => { calls.push(["first", args[3]]); entered(); await blocked; };
   second.runDriverMaintenance = async (...args) => { calls.push(["second", args[3]]); };
   const request = { agent, signal: new AbortController().signal, turn: 2, step: 2, messages: [] };
   const revision = f.session.seq;

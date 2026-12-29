@@ -17,8 +17,6 @@ env:
   GIT_CONFIG_VALUE_0: 'false'
 
 jobs:
-  # Fork policy: verify only the current Station DSH peer (0.3.0-rc.4) and SQLite tests,
-  # not legacy host peers (0.2.x / 0.3.0-rc.2/3) or the legacy file-backend matrix.
   current-dsh:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -36,3 +34,23 @@ jobs:
       - run: npm ci --no-audit --no-fund
       - run: npm run test:sqlite
       - run: python3 test/ci.py 0.3.0-rc.4
+
+  dsh04-compatibility:
+    strategy:
+      fail-fast: false
+      matrix:
+        dsh04: ['0.4.0-alpha.1', '0.4.0-rc.1']
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+          registry-url: 'https://registry.npmjs.org'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python test/ci.py ${{ matrix.dsh04 }}

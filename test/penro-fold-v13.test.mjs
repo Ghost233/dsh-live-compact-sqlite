@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createAssistantMessage, createToolResultMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
-import { SessionEstimators, resolveModelConservatism } from "../penro-policy.js";
+import { PenroSessionController } from "../penro-fold.js";
+import { SessionEstimators, resolveModelConservatism, validateDeletionBoundary } from "../penro-policy.js";
 import { policySettings, resolvePreset } from "../penro-presets.js";
 import { readable, recoverBody } from "../penro-structure-view.js";
 import { archive, loadArchive } from "../penro-vault.js";
@@ -19,6 +20,46 @@ function addSummary(x, text) {
     content: [{ type: "text", text: "Archived context" }, { type: "text", text }],
   }), { surfaceOp: "append" });
 }
+
+test("v13: an urgent work-only notice supersedes a prior fold-only grant", async t => {
+  const x = await setup(t, { localCut: false });
+  const user = text => x.append("user/message", createUserMessage({
+    source: { kind: "user" }, content: [{ type: "text", text }],
+  }), { surfaceOp: "append" });
+  addSummary(x, sourceText("first"));
+  addSummary(x, sourceText("second"));
+  x.append("step/start", { turn: 1, step: 1 });
+  x.notice(urgent);
+  const resumed = x.controller();
+  assert.equal(resumed.grant.decision.mode, "fold");
+  assert.deepEqual(resumed.grant.decision.authorizedIds, ["x000000", "x000001"]);
+  x.append("assistant/message", {
+    turn: 1, step: 1, stream: [], message: createAssistantMessage({
+      source: x.agent.options, content: [{ type: "text", text: sourceText("work").repeat(10) }],
+    }),
+  }, { surfaceOp: "append" });
+  const turn = x.append("turn/start", { turn: 2 });
+  emit(x, turn);
+  addSummary(x, sourceText("new"));
+  user("second request");
+  const fresh = new PenroSessionController(x.engine, resumed.state, resumed.pairing);
+  const options = { contextWindow: Math.floor(x.meter.measure(x.session).totalTokens / 0.85) };
+  const expected = fresh.notice(x.agent, options);
+  const actual = resumed.notice(x.agent, options);
+  for (const controller of [fresh, resumed]) {
+    const { decision, allowed } = controller.grant;
+    assert.equal(decision.urgent, true);
+    assert.deepEqual(decision.candidateIds, ["r000003"]);
+    assert.equal(decision.piggybackFold, false);
+    assert.equal(validateDeletionBoundary(decision, ["x000005"]), false);
+    assert.equal(validateDeletionBoundary(decision, ["r000003"]), true);
+    assert.deepEqual(decision.authorizedSummaryIds, []);
+    assert.deepEqual(decision.authorizedIds, ["r000003"]);
+    assert.deepEqual([...allowed], ["r000003"]);
+  }
+  assert.equal(actual, expected);
+  assert.deepEqual(resumed.grant.spans, fresh.grant.spans);
+});
 
 async function summaries(t, config = {}, count = 1) {
   const x = await setup(t, { localCut: false, ...config });
@@ -181,6 +222,43 @@ test("v13: nonadjacent summaries transfer deleted evidence to reconciled survivo
   assert.ok(textOf(survivor).includes(folded[0] + ":catalog"));
   assert.ok(loadArchive(x.session, folded[1]).record.catalog.includes(folded[0] + ":catalog"));
   assert.deepEqual(loadArchive(x.session, folded[0]).record.messages, [x.sources[0].data]);
+  const replay = { key: x.session.id };
+  bindStats(replay, x.session);
+  assert.ok(await restoreStats(replay, x.session, x.meter));
+  assert.equal(replay.stageFoldCount, c.state.stageFoldCount);
+  assert.equal(replay.foldSavedTokens, c.state.foldSavedTokens);
+});
+
+test("v13: fold savings net a batch across history pages but never across calls", async () => {
+  const events = Array.from({ length: 1022 }, (_, seq) => ({ seq, type: "step/end" }));
+  function pair(delta, kind = "spine-fold") {
+    const seq = events.length, id = "fold-" + seq;
+    events.push({ seq, type: "compaction/prune", data: {
+      shadowedRange: { start: 0, end: 0 }, shadowedSeqs: [0], shadowedTokenCount: 100,
+    } }, { seq: seq + 1, type: "user/message", data: { size: 100 - delta, source: {
+      kind, foldId: id, compactionId: id,
+    } }, surfaceOp: { op: "replace", startSeq: 0, endSeq: 0 }, sourceEventSeqs: [seq, 0] });
+  }
+  pair(80);
+  pair(-30); // Next page, same call: 50 saved.
+  events.push({ seq: events.length, type: "step/end" });
+  pair(-80); // A separate override cannot consume an earlier saving.
+  pair(10, "spine-checkpoint");
+  pair(-20);
+  pair(40); // Growth first: 20 saved.
+  events.push({ seq: events.length, type: "step/end" });
+  pair(25);
+  pair(35); // Both shrink: 60 saved, including the last pair in history.
+  const session = { id: "replay", seq: events.length, readEvents: async (from, to) => events.slice(from, to) };
+  const state = { key: session.id };
+  bindStats(state, session);
+  for (let i = 0; i < 2; i++) {
+    assert.ok(await restoreStats(state, session, { estimateMessage: message => message.size }));
+    assert.equal(state.stageFoldCount, 7);
+    assert.equal(state.foldSavedTokens, 130);
+    assert.equal(state.localCutCount, 1);
+    assert.equal(state.cutSavedTokens, 10);
+  }
 });
 
 for (const count of [0, 19, 20, 21]) test(`v13: find reports the ${count}-match cap accurately`, async (t) => {
@@ -263,20 +341,34 @@ test("v13: paper-v1 retains its unfiltered historical observation contract", asy
   assert.deepEqual([...x.controller().lastRead.keys()], ["legacy.txt"]);
 });
 
+const correctionPacing = { ignoreStreak: 2, noticeCooldown: 16, urgentCooldown: 4, postFoldUntil: 8, exchangeTokens: 137 };
+const rejectionCounts = { turnFoldRejections: 1, consecutiveFoldRejections: 2 };
+function assertCorrectionState(c, confirmed = false) {
+  for (const [key, value] of Object.entries(correctionPacing)) assert.equal(c[key], value, key);
+  for (const [key, value] of Object.entries(rejectionCounts)) assert.equal(c[key], confirmed ? 0 : value, key);
+}
+
 test("v13: experimental correction appends after its result and preserves source bytes", async (t) => {
   const x = await summaries(t, { penroPreset: "experimental" });
+  t.after(x.ctx.sessions.enter(x.session));
+  x.ctx.sessions.announce(x.session);
+  const warn = t.mock.method(x.ctx.logger, "warn", () => {});
   x.notice();
   const c = x.controller(), source = x.sources[0], id = "x" + String(source.seq).padStart(6, "0");
   assert.equal(c.grant, null, "correction does not need an economic grant");
+  Object.assign(c, correctionPacing, rejectionCounts);
   const outer = outerCall(x);
-  emit(x, outer.event);
   const result = await x.context({ action: "replace", changes: [{ start_id: id, text: "The exact count is 7.", correction: true }] }, outer.exec);
   assert.equal(result.pending, true);
+  assertCorrectionState(c);
   assert.equal(view(x).filter((message) => message.source?.foldId).length, 0);
   outer.finish();
-  const toolResult = x.session.snapshotEvents().findLast((event) => event.type === "tool/result");
-  emit(x, toolResult);
+  assert.equal(warn.mock.callCount(), 0);
+  assert.ok(c.correctionFlush);
   await c.correctionFlush;
+  assert.equal(warn.mock.callCount(), 0);
+  assert.equal(view(x).filter(message => message.source?.foldId).length, 1);
+  assertCorrectionState(c, true);
   const current = view(x), correction = current.at(-1);
   assert.ok(textOf(correction).includes(`Correction to ${id}: The exact count is 7.`));
   assert.deepEqual(x.session.eventAt(source.seq).data, source.data);
@@ -290,6 +382,153 @@ test("v13: experimental correction appends after its result and preserves source
   assert.equal(replay.foldSavedTokens, 0);
   const saved = await persist(x);
   await saved.reopen();
+});
+
+test("v13: a retired step/start cannot cancel the registered replacement's staged correction", async t => {
+  const x = await setup(t, { localCut: false, penroPreset: "experimental" });
+  const y = await setup(t, { localCut: false }, { header: x.session.header, events: [], inheritedEventCount: 0 });
+  x.begin("retired");
+  x.ctx.emit("agent/created", { agent: x.agent });
+  x.notice();
+  const c = x.controller(), agent = { ...x.agent, session: y.session };
+  y.begin("replacement");
+  const source = addSummary(y, sourceText("source"));
+  t.after(x.ctx.sessions.enter(y.session));
+  x.ctx.sessions.announce(y.session);
+  const warn = t.mock.method(x.ctx.logger, "warn", () => {});
+  const host = x.engine.hostService.bind(x.engine);
+  x.engine.hostService = key => key === "agents" ? { get: () => agent } : host(key);
+  x.ctx.emit("agent/created", { agent });
+  x.notice();
+  const id = "x" + String(source.seq).padStart(6, "0");
+  const call = outerCall(y);
+  const staged = await x.context({ action: "replace", changes: [
+    { start_id: id, text: "Corrected count is 7.", correction: true },
+  ] }, { ...call.exec, agent });
+  assert.equal(staged.pending, true);
+  const pending = c.pendingCorrection;
+  emit(x, x.append("step/start", x.nextStep()));
+  assert.equal(c.pendingCorrection, pending);
+  call.finish();
+  assert.ok(c.correctionFlush);
+  await c.correctionFlush;
+  assert.equal(warn.mock.callCount(), 0);
+  assert.equal(c.state.foldCorrectionCount, 1);
+  assert.match(textOf(view(y).at(-1)), /Corrected count is 7\./);
+});
+
+for (const race of ["duplicate", "detach", "rebind", "step/start", "turn/start", "new tail", "append failure"]) {
+  test(`v13: attached correction after tool/result handles ${race}`, async t => {
+    const x = await summaries(t, { penroPreset: "experimental" });
+    const store = x.ctx.sessions;
+    const detach = store.enter(x.session);
+    t.after(detach);
+    store.announce(x.session);
+    const warn = t.mock.method(x.ctx.logger, "warn", () => {});
+    const flush = t.mock.method(store, "flush");
+    x.notice();
+    const c = x.controller(), outer = outerCall(x);
+    const id = "x" + String(x.sources[0].seq).padStart(6, "0");
+    await x.context({ action: "replace", changes: [{ start_id: id, text: "Revised.", correction: true }] }, outer.exec);
+    outer.finish();
+    const job = c.correctionFlush;
+    assert.ok(job);
+    assert.equal(view(x).some(message => message.source?.foldId), false);
+    if (race === "duplicate") {
+      emit(x, x.session.snapshotEvents().at(-2));
+      assert.equal(c.correctionFlush, job);
+    } else if (race === "detach") detach();
+    else if (race === "rebind") {
+      const agent = { ...x.agent };
+      await x.ctx.serial("agent/created", { agent });
+    } else if (race === "step/start") x.append("step/start", x.nextStep());
+    else if (race === "turn/start") x.append("turn/start", { turn: 3 });
+    else if (race === "new tail") addSummary(x, "A different tail");
+    else t.mock.method(x.session, "append", () => { throw Error("correction refused"); });
+    if (race === "append failure") await assert.rejects(job, /correction refused/);
+    else await job;
+    const expected = race === "duplicate" ? 1 : 0;
+    assert.equal(c.pendingCorrection, undefined);
+    assert.equal(view(x).filter(message => message.source?.foldId).length, expected);
+    assert.equal(c.state.foldCorrectionCount ?? 0, expected);
+    assert.equal(flush.mock.callCount(), expected);
+    assert.equal(warn.mock.callCount(), race === "append failure" ? 1 : 0);
+  });
+}
+
+for (const boundary of ["same-object re-entry", "agent disposal", "other-store turn change"]) {
+  test(`v13: deferred correction cannot cross ${boundary}`, async t => {
+    const other = boundary === "other-store turn change" ? await setup(t) : null;
+    const x = await summaries(t, { penroPreset: "experimental" });
+    const store = x.ctx.sessions;
+    const detach = other ? undefined : store.enter(x.session);
+    if (detach) {
+      t.after(detach);
+      store.announce(x.session);
+    }
+    x.ctx.emit("agent/created", { agent: x.agent });
+    const flush = t.mock.method(store, "flush");
+    x.notice();
+    const c = x.controller(), attachment = c.session, outer = outerCall(x);
+    const id = "x" + String(x.sources[0].seq).padStart(6, "0");
+    await x.context({ action: "replace", changes: [{ start_id: id, text: "Stale.", correction: true }] }, outer.exec);
+    outer.finish();
+    // A detached caller can deliver its result directly. Only the second
+    // store will see the following non-surface events.
+    if (other) emit(x, x.session.snapshotEvents().at(-2));
+    const job = c.correctionFlush;
+    assert.ok(job);
+    if (other) {
+      t.after(other.ctx.sessions.enter(x.session));
+      other.ctx.sessions.announce(x.session);
+      x.end();
+      x.append("turn/start", { turn: 3 });
+      assert.ok(c.pendingCorrection, "the original observer did not see the turn change");
+    } else if (boundary === "agent disposal") {
+      x.ctx.emit("agent/disposed", { agent: x.agent });
+      x.ctx.emit("agent/created", { agent: x.agent });
+    } else {
+      detach();
+      t.after(store.enter(x.session));
+      store.announce(x.session);
+      assert.equal(store.get(x.session.id), x.session);
+    }
+    await job;
+    assert.equal(view(x).filter(message => message.source?.foldId).length, 0);
+    assert.equal(flush.mock.callCount(), 0);
+    assert.equal(c.state.foldCorrectionCount ?? 0, 0);
+    assert.equal(c.pendingCorrection, undefined);
+    if (!other) assert.notEqual(c.session, attachment);
+  });
+}
+
+test("v13: a delayed correction flush cannot fail a replacement attachment", async t => {
+  const x = await summaries(t, { penroPreset: "experimental" });
+  const y = await setup(t, {}, { header: x.session.header, events: [], inheritedEventCount: 0 });
+  y.begin("replacement");
+  x.notice();
+  const c = x.controller(), id = "x" + String(x.sources[0].seq).padStart(6, "0");
+  const pending = Promise.withResolvers(), started = Promise.withResolvers();
+  x.ctx.sessions.flush = session => {
+    started.resolve(session);
+    return pending.promise;
+  };
+  const outer = outerCall(x);
+  emit(x, outer.event);
+  await x.context({ action: "replace", changes: [{ start_id: id, text: "Corrected.", correction: true }] }, outer.exec);
+  outer.finish();
+  emit(x, x.session.snapshotEvents().at(-2));
+  const oldFlush = c.correctionFlush;
+  assert.equal(await started.promise, x.session);
+  const replacement = { ...x.agent, session: y.session };
+  x.engine.stateFor(replacement);
+  x.notice();
+  const warn = t.mock.method(x.ctx.logger, "warn", () => {});
+  pending.reject(Error("old correction failed"));
+  await assert.rejects(oldFlush, /old correction failed/);
+  assert.equal(c.correctionFlush, undefined);
+  assert.equal(c.l3SinceAttach.commits, 0);
+  assert.equal(warn.mock.callCount(), 0);
 });
 
 for (const failed of [false, true]) test(`v13: PTC correction ${failed ? "cancels on inner error" : "retains the outer pair through reopen"}`, async (t) => {
@@ -322,9 +561,11 @@ for (const reason of ["tool-error", "freeze", "preset", "stand-down", "abort", "
     x.notice();
     const c = x.controller(), source = x.sources[0], id = "x" + String(source.seq).padStart(6, "0");
     const outer = outerCall(x), cancellation = new AbortController();
+    Object.assign(c, correctionPacing, rejectionCounts);
     emit(x, outer.event);
     await x.context({ action: "fold", changes: [{ start_id: id, text: "Correction.", correction: true }] },
       { ...outer.exec, signal: cancellation.signal });
+    assertCorrectionState(c);
     if (reason === "freeze") c.state.frozen = true;
     if (reason === "preset") {
       c.state.preset = "latest";
@@ -348,6 +589,8 @@ for (const reason of ["tool-error", "freeze", "preset", "stand-down", "abort", "
     emit(x, reason === "tool-error" ? { ...toolResult, data: { ...toolResult.data,
       message: { ...toolResult.data.message, isError: true } } } : toolResult);
     assert.equal(c.pendingCorrection, undefined);
+    // An explicit preset switch resets the entire policy independently.
+    if (reason !== "preset") assertCorrectionState(c);
     assert.equal(view(x).filter((message) => message.source?.foldId).length, 0);
     assert.ok(x.session.surface.nodes.includes(source.seq));
   });
