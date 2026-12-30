@@ -176,6 +176,8 @@ function rewriteEntry(entry, loadable, rootConfig, patch = false, effective) {
     if (!loadable || final.disabled === true) return entry;
     const next = { ...entry, name: OURS };
     if (!patch || entry.config != null) next.config = withEngineConfig(entry, rootConfig, patch);
+    // A gate installed before registration rewrites the entry before an engine exists.
+    if (!patch) presetBaseConfigs.set(next, presetBaseConfigs.get(entry) ?? entry.config ?? {});
     return next;
   }
   // opt-in 的预设引擎适配器：只有用户在 presetEngines 里显式声明、且对端没有选择
@@ -322,6 +324,8 @@ function engineEntry(node) {
 // listener; retain its authority while unloaded so nested/legacy reloads cannot
 // silently enable takeover again.
 const installedGates = new WeakMap();
+// Reapply root defaults to the original preset overrides, never a previous merge.
+const presetBaseConfigs = new WeakMap();
 
 function entryDepth(ctx) {
   let depth = 0;
@@ -450,6 +454,7 @@ async function swapMounted(entry, group, allowed, config, log) {
     if (!allowed() || !stillIsolated() || !owns(replacement) || entry.fiber !== next) return;
     if (next?.state !== 2 || record()?.ctx?.fiber !== next.ctx.fiber ||
         !isCurrentEngine(record()?.value) || typeof record()?.value?.recordDecision !== "function") throw new Error("preset activation failed");
+    presetBaseConfigs.set(record().value, stock.config);
     group.data = data.with(index, replacement);
     log(true);
   } finally {
@@ -563,7 +568,15 @@ export function installPresetGate(ctx, config = {}, { legacy = false, deferCommi
         const entry = group.tree.store[options.id];
         if (!entry || entry.options !== options || entry.disabled) continue;
         const key = group.ctx[ISOLATE]?.compaction;
-        if (options.name === OURS && isCurrentEngine(group.ctx.reflect.store[key]?.value)) continue;
+        const liveEngine = group.ctx.reflect.store[key]?.value;
+        if (options.name === OURS && isCurrentEngine(liveEngine)) {
+          if (!presetBaseConfigs.has(liveEngine))
+            presetBaseConfigs.set(liveEngine, presetBaseConfigs.get(options) ?? options.config ?? {});
+          const updated = withEngineConfig({ config: presetBaseConfigs.get(liveEngine) ?? {} }, config);
+          liveEngine.liveConfig = updated;
+          if (options.config) options.config = updated;
+          continue;
+        }
         const log = success => {
           const key = (success ? "ok:" : "failed:") + label;
           if (seen.has(key)) return;

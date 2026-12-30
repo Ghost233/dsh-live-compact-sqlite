@@ -5,6 +5,9 @@ import { createAssistantMessage, createSystemMessage, createUserMessage } from "
 import { buildSessionHeader } from "@deepseek-ai/dsh-session";
 import { Session } from "@deepseek-ai/dsh-session-store";
 import { ArraySessionData } from "@deepseek-ai/dsh-session-data";
+import Loader, { EntryTree, Group } from "@deepseek-ai/cordis-plugin-loader";
+import { STOCK_ENGINE } from "../adapter.js";
+import { installPresetGate } from "../gate.js";
 import { hybridSettings, engineConfig } from "../settings.js";
 import { controlStatus } from "../penro-controls.js";
 import { PenroSessionController } from "../penro-fold.js";
@@ -42,6 +45,48 @@ function preStep(x, decision, patch = {}) {
     return typeof decision === "function" ? decision() : decision;
   });
 }
+
+for (const early of [true, false])
+test("#252 firstStepPrefix reaches the next isolated session with " + (early ? "early" : "late") + " takeover", async t => {
+  const { ctx, agent, signal } = await setup(t);
+  await ctx.plugin(Loader).await();
+  ctx.loader.builtins.group = { apply: Group, inject: ["loader"] };
+  ctx.loader.internal = { import: name => name === "dsh-live-compact" ? import("../shell.js") : import(name) };
+  const tree = new EntryTree(ctx);
+  t.after(() => tree.root.stop());
+  const mount = async firstStepPrefix => {
+    const gate = ctx.plugin(owner => installPresetGate(owner, { firstStepPrefix, retainTokens: 4096 }));
+    await gate.await();
+    await new Promise(resolve => setImmediate(resolve));
+    await tree.await();
+    return gate;
+  };
+  let first;
+  if (early) first = await mount(false);
+  await tree.root.update([{ id: "preset", name: "cordis:group", group: true, isolate: { compaction: true },
+    config: [{ id: "basic", name: STOCK_ENGINE, config: { retainTokens: 8192 } }] }]);
+  await tree.await();
+  const group = tree.store.preset.subgroup;
+  if (!early) first = await mount(false);
+  const key = group.ctx[Symbol.for("cordis.isolate")].compaction;
+  const engine = group.ctx.reflect.store[key].value;
+  assert.equal(group.data[0].name, "dsh-live-compact");
+  const run = id => {
+    const session = Session.fromData(new ArraySessionData({
+      header: buildSessionHeader(id), events: [], inheritedEventCount: 0,
+    }, ctx.sessionData), { mode: "create" });
+    const current = { ...agent, ctx: group.ctx, session };
+    engine.stateFor(current, { created: true });
+    return preStep({ ctx, agent: current, signal }, batch);
+  };
+  assert.equal(await run("preset-before"), batch);
+  await first.dispose();
+  await mount(true);
+  assert.equal(group.ctx.reflect.store[key].value, engine);
+  assert.equal(group.data[0].config.retainTokens, 8192);
+  assert.equal(group.data[0].config.firstStepPrefix, true);
+  assert.deepEqual((await run("preset-after")).messages, [rules, skills, task, runtime, time]);
+});
 
 test("first step: opt-in moves only existing messages, including an independent relay", async (t) => {
   const x = await setup(t, { firstStepPrefix: true, localCut: false });
