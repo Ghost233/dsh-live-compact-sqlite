@@ -68,7 +68,7 @@
     "test:cache": "python3 -B -m unittest discover -s test/cache",
     "test:live-gate": "python3 -B -m unittest discover -s test/live-fill -p test_*.py",
     "test:issue104": "node --test test/issue-104.mjs",
-    "test:penro": "node --test test/penro-policy.test.mjs test/penro-economics.test.mjs test/penro-hybrid.mjs test/ptc-lifecycle.mjs test/penro-controls-v13.test.mjs test/penro-dock-v13.test.mjs test/penro-fold-v13.test.mjs test/penro-reads-v13.test.mjs",
+    "test:penro": "node --test test/penro-policy.test.mjs test/penro-economics.test.mjs test/penro-hybrid.mjs test/ptc-lifecycle.mjs test/penro-controls-v13.test.mjs test/penro-dock-v13.test.mjs test/penro-fold-v13.test.mjs test/penro-reads-v13.test.mjs test/issue-248.test.mjs",
     "test:release133": "node --test test/automatic-ownership.test.mjs test/native-handover.test.mjs test/preset-adapters.test.mjs",
     "test:release131": "node --test test/issue-149.test.mjs test/issue-150.test.mjs test/issue-157.test.mjs test/issue-158.test.mjs test/issue-161.test.mjs test/issue-162.test.mjs test/issue-187.test.mjs test/subagent-threshold.test.mjs",
     "test:release124": "node --test test/issue-141-dsh04.test.mjs test/issue-139-proxy-gain.test.mjs test/append-only-guard.test.mjs test/overwindow-preslim.test.mjs test/fold-circuit-breaker.test.mjs",

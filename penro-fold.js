@@ -758,13 +758,29 @@ export class PenroSessionController {
       if (tables && g.seqs.some(seq => tables.has(seq))) return false;
       return g.kind === "summary" ? summaries >= 2 : g !== lastWork || g.start < lastUser?.start;
     });
-    return ranges.some(this.rangeCosts().profitable);
+    return ranges.some(this.rangeCosts(session).profitable);
   }
-  rangeCosts() {
+  rangeCosts(session) {
     const id = "00000000-0000-0000-0000-000000000000";
-    const directory = `<penro_directory>\n- a [1 tok] → fold:${id}#L1-L1\n</penro_directory>`;
-    const minimum = this.engine.ctx.tokenMeter.estimateMessage(foldCheckpoint(this.pairing, id, "a", directory));
-    const profitable = range => range.tokens - minimum >= minimumSaving(range.tokens);
+    const placeholder = `<penro_directory>\n- a [1 tok] → fold:${id}#L1-L1\n</penro_directory>`;
+    const minimum = this.engine.ctx.tokenMeter.estimateMessage(foldCheckpoint(this.pairing, id, "a", placeholder));
+    // Price the range's real directory and reserve room for a normal summary; the
+    // placeholder above is smaller than a committed checkpoint and can advertise
+    // ranges that fail the per-plan net-saving check.
+    const cost = range => {
+      const dir = directory(session, range.groups, id, this.estimate).text;
+      const base = this.engine.ctx.tokenMeter.estimateMessage(foldCheckpoint(this.pairing, id, "a", dir));
+      // Keep at least a quarter of the required saving available for the summary text itself.
+      const reserve = Math.max(Math.ceil(minimumSaving(range.tokens) / 4), this.policy.est.expectedSummaryOut(range.tokens));
+      return base - 1 + reserve;
+    };
+    const profitable = range => {
+      try {
+        return range.tokens - cost(range) >= minimumSaving(range.tokens);
+      } catch {
+        return false;
+      }
+    };
     return { profitable, minimum };
   }
   get defersLocalCut() {
@@ -1022,7 +1038,7 @@ export class PenroSessionController {
     this.state.peakTokens = Math.max(this.state.peakTokens ?? 0, pressure);
     // Do not let many tiny completed turns satisfy the relief target on
     // paper when no individual range can pay for its own checkpoint.
-    const { profitable, minimum } = this.rangeCosts();
+    const { profitable, minimum } = this.rangeCosts(session);
     const boundary = groups.findLast(isUserTurnBoundary);
     if (boundary) {
       const completed = foldRanges(groups, g => g.kind === "work" && g.start < boundary.start);
