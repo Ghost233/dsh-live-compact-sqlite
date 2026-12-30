@@ -5288,7 +5288,7 @@ function retiredSibling(file, current, alive, index, recoveredOwner) {
 function rotateShadowLocked({
   incomingBytes, protectPath, protectPaths = [], sessionKey, cap, allowOversize = true,
   protectCurrentRawSince, protectCurrentRawAfterSeq, protectCurrentRawPinRing,
-  protectCurrentRawPinBusId, keepLegacyCuts = false, access = {},
+  protectCurrentRawPinBusId, keepLegacyCuts = false, keepCurrentRaw = false, access = {},
   unlink = unlinkSync, alive = processAlive, readdir = readdirSync, stat = statSync,
   now = () => performance.now(),
 }) {
@@ -5391,7 +5391,7 @@ function rotateShadowLocked({
       // queued save can never delete a freshly flushed cut or late raw reuse.
       if (checkPinRing && isBackupTouchedSinceCursor(sessionPath, file.name, protectCurrentRawPinRing, protectCurrentRawPinBusId)) return;
       if (file.name.startsWith("raw-")) {
-        if (sharedOverlap) return;
+        if (sharedOverlap || keepCurrentRaw) return;
         if (rawPinnedByLedger(pinState, file.name, protectCurrentRawAfterSeq, sessionPath)) return;
         if (Number.isFinite(protectCurrentRawSince) &&
             (!Number.isFinite(file.mtimeMs) || file.mtimeMs >= protectCurrentRawSince)) return;

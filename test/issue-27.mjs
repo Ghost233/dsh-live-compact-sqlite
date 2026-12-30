@@ -1184,6 +1184,30 @@ test("shared rotation counts fresh bytes without probing idle owners or relistin
   assert.ok(existsSync(join(f.dir, "mine", "cut-1-aaaaaaaa.txt")));
 });
 
+test("ingress capacity excludes current raw from admission and rechecks revived sessions", t => {
+  const f = fixture(t);
+  configure(t, f, false);
+  const raw = plant(f, "mine/raw-0123456789abcdef.txt", 200);
+  const kept = plant(f, "mine/ingress-" + "a".repeat(64) + ".raw", 550);
+  const old = plant(f, "other/cut-1-aaaaaaaa.txt", 150);
+  const owner = join(f.dir, "other", "owner");
+  writeFileSync(owner, String(process.pid));
+  const admit = (bytes, alive) => rotation(f, bytes, { sessionKey: "mine", keepCurrentRaw: true, alive });
+  assert.equal(admit(251, () => false).ok, false, "one byte over capacity even after reclaim");
+  assert.equal(admit(250, () => true).ok, false, "live sessions are not candidates");
+  let probes = 0;
+  assert.equal(admit(250, () => ++probes >= 3).ok, false, "owner revived before unlink");
+  assert.ok(probes >= 3);
+  assert.deepEqual(f.calls.unlink, []);
+  const fits = admit(250, () => false);
+  assert.equal(fits.ok, true);
+  assert.equal(fits.used + 250, fits.cap);
+  assert.deepEqual(f.calls.unlink, [old]);
+  assert.ok(existsSync(kept) && existsSync(raw));
+  assert.equal(rotation(f, 251, { sessionKey: "mine" }).ok, true);
+  assert.ok(!existsSync(raw), "ordinary rotation still reclaims obsolete raw");
+});
+
 test("rotation listing does not reread session raw bodies", (t) => {
   const f = fixture(t);
   configure(t, f, false);

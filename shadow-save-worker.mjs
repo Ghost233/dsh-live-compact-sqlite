@@ -47,7 +47,11 @@ async function ingressTask(payload) {
   const { target, body, extra } = payload;
   if (!target.startsWith("ingress:")) return false;
   const text = typeof body === "string" ? body : body.toString("utf8");
-  const pair = archiveIngress({ id: sid }, { target, body: text, extra }, () => protection);
+  // Ingress has no main-thread reclaim callback. Price only files this
+  // worker can actually remove, even when trying to reach the 80% target.
+  const pair = archiveIngress({ id: sid }, { target, body: text, extra }, () => ({
+    ...protection, rotationIO: { ...protection?.rotationIO, keepCurrentRaw: true },
+  }));
   if (!pair) return;
   const file = shadowFileStamp(pair.file), meta = shadowFileStamp(pair.meta);
   if (!file || !meta || file.size !== Buffer.byteLength(text) || !meta.size) return;

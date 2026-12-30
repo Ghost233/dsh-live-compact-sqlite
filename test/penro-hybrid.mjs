@@ -90,6 +90,50 @@ test("hybrid: ingress archives and decision scans stay off the Host thread", asy
   }
 });
 
+test("hybrid: worker ingress can fit above the cleanup target without reclaiming current raw", async t => {
+  const { archive, loadArchive } = await import("../penro-vault.js");
+  const { captureOwnedToolResult } = await import("../raw.js");
+  const { listShadowEntries } = await import("../shadow.js");
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+  });
+  process.env.SPINE_SHADOW_MAX_BYTES = "1000000";
+  const x = await setup(t);
+  x.begin();
+  const root = shadowDirectory(), dir = sessionDir(root, x.session.id);
+  const retired = { id: "retired" };
+  const writer = { stateFor() {}, shadowProtection() { return {}; } };
+  const old = archive(writer, { session: retired }, "ingress:old", "a".repeat(150000));
+  fs.unlinkSync(join(sessionDir(root, retired.id), "owner"));
+  archive(writer, x.agent, "ingress:keep", "b".repeat(550000));
+  const raw = captureOwnedToolResult({ root, dir, toolCallId: "obsolete", text: "c".repeat(200000) });
+  assert.ok(raw.ok);
+  const metadata = fs.readFileSync(raw.path + ".meta.json", "utf8");
+  const used = () => listShadowEntries(root).reduce((n, file) => n + file.size, 0);
+  const before = used();
+  assert.ok(before > 900000 && before < 1000000);
+  // Even after reclaiming the retired pair, this larger result would need
+  // current raw. Refuse before deleting either member of the retired pair.
+  assert.equal((await ingress(x, "too-big", "log\n".repeat(70000))).content, undefined);
+  assert.equal(used(), before);
+  assert.equal(loadArchive(retired, "ingress:old").text.length, 150000);
+  // This one fits at ~96%. Chasing 80% would require a main-thread handoff
+  // that an ingress write cannot perform.
+  const body = "ok\n".repeat(70000);
+  const result = await ingress(x, "fits", body);
+  assert.match(result.content?.[0].text ?? "", /shadow:ingress:fits/);
+  assert.equal((await ingress(x, "fits", body)).content, undefined); // FIFO barrier
+  assert.ok(used() > 800000 && used() <= 1000000);
+  assert.ok(!fs.existsSync(old.file) && !fs.existsSync(old.meta));
+  assert.equal(loadArchive(x.session, "ingress:fits").text, body);
+  assert.equal(loadArchive(x.session, "ingress:keep").text.length, 550000);
+  assert.equal(fs.readFileSync(raw.path, "utf8"), "c".repeat(200000));
+  assert.equal(fs.readFileSync(raw.path + ".meta.json", "utf8"), metadata);
+  assert.equal(readCutStats(root).ingressOffloadCount, 1);
+});
+
 test("hybrid: unacknowledged or stale ingress never publishes or charges savings", async t => {
   const x = await setup(t);
   x.begin();
