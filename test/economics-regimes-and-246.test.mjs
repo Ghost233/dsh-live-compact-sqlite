@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { LlmAdapter, LlmRuntime, markAgentLoopRequest } from "@deepseek-ai/dsh-llm";
+import { LlmAdapter, LlmRuntime, createSystemMessage, markAgentLoopRequest } from "@deepseek-ai/dsh-llm";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -865,10 +865,10 @@ async function batchFixture(t, urgent = false) {
 
 // Keep the host's actual pairing, table classifier and notice generation.
 // Pin the meter prices so the boundaries do not depend on tokenizer versions.
-function priceRounds(t, x, prices) {
+function priceRounds(t, x, prices, totalTokens = 48000) {
   const measured = x.meter.measure(x.session);
   const nodes = measured.nodes.map(n => ({ ...n, tokens: prices.has(n.seq) ? prices.get(n.seq) - 10 : 10 }));
-  t.mock.method(x.controller(), "measure", () => ({ ...measured, nodes, totalTokens: 48000 }));
+  t.mock.method(x.controller(), "measure", () => ({ ...measured, nodes, totalTokens }));
   assert.equal(minEconomicRelief(x.controller().policy.cfg.usableWindow), 12000);
 }
 
@@ -897,15 +897,29 @@ for (const penroPreset of ["latest", "experimental"]) {
     assert.ok(!d.authorizedIds.includes(protectedGroup.id));
   });
 
-  for (const [prices, offered] of [
-    [[2170, 2170, 2170, 2170, 21000], false],
+  for (const [prices, start, tail = 0, fit = MAX_ECON_FOLD_CHANGES, cacheWriteMultiplier = 1] of [
+    // Four small blocks cannot borrow the fifth one's relief. It must be
+    // explicitly listed instead, displacing the first one from the grant.
+    [[2170, 2170, 2170, 2170, 21000], 1],
+    [Array(7).fill(2170), null],
+    // The first four clear 12K, but rewriting a hidden 80K alone takes
+    // more than 30 cached reads to pay back. An earlier 80K is not a suffix.
+    [[4000, 4000, 4000, 4000, 80000], 1],
+    [[80000, 4000, 4000, 4000, 4000], 0],
+    [Array(8).fill(4000), null, 50000],
+    [[4000, 4000, 4000, 4000, 20000], 0],
+    [[4000, 4000, 4000, 4000, 20000], 1, 0, 4, 2],
+    // Trimming a long notice puts 80K back in the suffix. Recheck the
+    // visible three, and never grant even a single over-budget notice.
+    [[5000, 5000, 5000, 80000], 1, 0, 3],
+    [[17000], null, 0, 0],
     // Both four-range totals give 12K net when priced as one checkpoint.
     // Separate rounding leaves 11,999 in the first case and 12,000 in the second.
-    [[3258, 3258, 3258, 3270], false],
-    [[3261, 3261, 3261, 3261], true],
-  ]) test(penroPreset + " prices the final routine ranges individually " + prices.join("/"), async t => {
+    [[3258, 3258, 3258, 3270], null],
+    [[3261, 3261, 3261, 3261], 0],
+  ]) test(penroPreset + " prices the final routine ranges individually " + prices.join("/") + " write x" + cacheWriteMultiplier, async t => {
     const x = await setup(t, { penroPreset });
-    const opts = { priceRates: [1, 1, 1], contextWindow: 200000 };
+    const opts = { priceRates: [1, 1, 1], contextWindow: 200000, cacheWriteMultiplier };
     const costs = new Map();
     for (const [i, tokens] of prices.entries()) {
       x.begin("phase " + i);
@@ -914,17 +928,105 @@ for (const penroPreset of ["latest", "experimental"]) {
       x.end();
     }
     x.begin("continue");
+    if (tail) costs.set(x.round("latest", "retained").seq, tail);
     const c = x.controller();
-    priceRounds(t, x, costs);
+    priceRounds(t, x, costs, Math.max(48000, prices.reduce((n, v) => n + v, tail + 2600)));
+    if (fit < MAX_ECON_FOLD_CHANGES)
+      t.mock.method(c, "estimate", text => (text.match(/ tokens, work/g) ?? []).length > fit ? 801 : 800);
     c.policy.rentDone = 1e9;
     const decide = t.mock.method(c.policy, "decide");
     const request = x.notice(opts);
-    assert.equal(decide.mock.calls.at(-1).result.mode, "done");
-    assert.equal(request.messages.length, offered ? 1 : 0);
-    assert.equal(c.grant?.spans.size ?? 0, offered ? MAX_ECON_FOLD_CHANGES : 0);
-    if (!offered) assert.ok(c.policy.rentDone >= 1e9);
+    assert.equal(decide.mock.callCount(), 1);
+    const d = decide.mock.calls[0].result;
+    assert.equal(d.mode, "done");
+    assert.equal(request.messages.length, start === null ? 0 : 1);
+    if (start === null) {
+      assert.equal(c.grant, null);
+      assert.ok(c.policy.rentDone >= 1e9);
+      return;
+    }
+    const expected = d.candidateIds.slice(start, start + fit);
+    assert.equal(expected.length, fit);
+    assert.deepEqual([...c.grant.spans.keys()], expected);
+    assert.deepEqual(c.grant.decision.authorizedIds, expected);
+    assert.deepEqual(c.grant.decision.authorizedWorkIds, expected);
+    for (const id of d.candidateIds) assert.equal(c.grant.notice.includes(id), expected.includes(id));
+    assert.ok(c.estimate(c.grant.notice) <= 800);
+    assert.equal(c.policy.rentDone, 0);
   });
 }
+
+for (const [position, count, split, shown] of [
+  ["prefix", 4, 0, 4], ["middle", 5, 2, 3], ["tail", 4, 4, 0],
+]) test("routine window prices retained system updates in the " + position, async t => {
+  const x = await setup(t, { localCut: false });
+  const opts = { priceRates: [1, 0.1, 5], contextWindow: 200000 };
+  const work = [], system = [];
+  function sections() {
+    for (let j = 0; j < 2; j++) {
+      const step = x.nextStep();
+      x.append("step/start", step);
+      const message = createSystemMessage("system change\n".repeat(8500));
+      system.push(x.append("system/message", { ...step, message }, { surfaceOp: "append" }).seq);
+      x.append("step/end", step);
+    }
+  }
+  for (let i = 0; i < count; i++) {
+    x.begin("phase " + i);
+    if (!i) x.notice(opts);
+    if (i === split) sections();
+    work.push(x.round("work" + i, "INFO healthy response\n".repeat(900)).seq);
+    x.end();
+  }
+  x.begin("continue");
+  if (split === count) sections();
+  const c = x.controller();
+  const prices = c.measure(x.session).nodes.filter(n => system.includes(n.seq));
+  assert.ok(prices.reduce((sum, n) => sum + n.tokens, 0) > 50000);
+  for (let i = 0; i < 20 && !x.notice(opts).messages.length; i++) x.round("carry" + i, "ok");
+  // A prefix is not rewritten. Crossing both updates cannot pay back,
+  // but three full ranges after the updates still clear the relief floor.
+  if (!shown) return assert.equal(c.grant, null);
+  assert.equal(c.grant.decision.mode, "done");
+  assert.equal(c.grant.decision.urgent, false);
+  assert.equal(c.grant.spans.size, shown);
+  const selected = [...c.grant.spans.values()].flatMap(seqs => seqs.split(",").map(Number));
+  assert.deepEqual(work.filter(seq => selected.includes(seq)), work.slice(-shown));
+  assert.ok(!system.some(seq => selected.includes(seq)));
+});
+
+test("a shifted routine window earns its own rent and retries only the listed ranges", async t => {
+  const x = await setup(t);
+  const opts = { priceRates: [1, 0.1, 5], contextWindow: 200000 };
+  const costs = new Map();
+  for (let i = 0; i < 5; i++) {
+    x.begin("phase " + i);
+    if (!i) x.notice(opts);
+    costs.set(x.round("work" + i, "facts\n".repeat(1300)).seq, i === 4 ? 80000 : 4000);
+    x.end();
+  }
+  x.begin("continue");
+  costs.set(x.round("latest", "retained").seq, 2350);
+  const c = x.controller();
+  priceRounds(t, x, costs, 98600);
+  for (let step = 1; step <= 2; step++) {
+    assert.equal(x.notice(opts).messages.length, 0);
+    assert.equal(c.policy.rentDone, step * 91500);
+    x.round("extra" + step, "ok");
+  }
+  assert.equal(x.notice(opts).messages.length, 1);
+  const original = c.grant;
+  const [hidden, ...listed] = original.decision.inventory.completedNodes.map(g => g.id);
+  assert.deepEqual([...original.allowed], listed);
+  const outer = outerCall(x);
+  await assert.rejects(x.context({ action: "fold", changes: [{ start_id: hidden, text: "skip" }] }, outer.exec),
+    /Protected or stale range/);
+  outer.finish();
+  assert.equal(x.notice(opts).messages.length, 1);
+  assert.ok(c.grant.retry);
+  assert.deepEqual([...c.grant.allowed], listed);
+  assert.deepEqual(c.grant.spans, original.spans);
+});
 
 test("hidden ranges cannot pay the minimum relief of a truncated economic offer", async t => {
   const x = await setup(t);
