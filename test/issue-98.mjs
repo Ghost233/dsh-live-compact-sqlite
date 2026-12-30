@@ -199,10 +199,12 @@ test("L3 uses Agent Loop markers after DSH has cached the profile LLM import", a
 
 test("version gate accepts validated hosts and rejects untested lines", () => {
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url)));
-  assert.equal(pkg.engines.dsh, ">=0.2.0-rc.2 <0.3.0-0 || 0.2.2-rc.1 || >=0.3.0-rc.2 <=0.3.0 || >=0.4.0-alpha.1 <=0.4.0");
-  for (const v of ["0.2.0-rc.2", "0.2.2-rc.1", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.4", "0.3.0-rc.5", "0.3.0", "0.4.0-alpha.1", "0.4.0-rc.1", "0.4.0"])
+  assert.equal(pkg.engines.dsh, ">=0.2.0-rc.2 <0.3.0-0 || 0.2.2-rc.1 || >=0.3.0-rc.2 <=0.3.0 || >=0.4.0-alpha.1 <=0.4.0 || 0.4.1-alpha.1");
+  for (const v of ["0.2.0-rc.2", "0.2.2-rc.1", "0.3.0-rc.2", "0.3.0-rc.3", "0.3.0-rc.4", "0.3.0-rc.5", "0.3.0",
+    "0.4.0-alpha.1", "0.4.0-rc.1", "0.4.0", "0.4.1-alpha.1"])
     assert.equal(evaluatePluginCompatibility(pkg, {}, v), undefined, v);
-  for (const v of ["0.1.9", "0.3.0-alpha.1", "0.3.0-rc.1", "0.3.1-rc.1", "0.3.1", "0.4.0-alpha.0", "0.4.1"])
+  for (const v of ["0.1.9", "0.3.0-alpha.1", "0.3.0-rc.1", "0.3.1-rc.1", "0.3.1", "0.4.0-alpha.0",
+    "0.4.1-alpha.0", "0.4.1-alpha.2", "0.4.1"])
     assert.ok(evaluatePluginCompatibility(pkg, {}, v), v);
   for (const name of ["compaction", "compaction-basic", "llm"])
     assert.equal(pkg.peerDependencies["@deepseek-ai/dsh-" + name], pkg.engines.dsh);

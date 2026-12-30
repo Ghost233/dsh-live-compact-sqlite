@@ -158,6 +158,8 @@ test("pressure accounting follows the same desktop Basic peer as the engine", (t
   const check = "return adapter.usesWindowPressure();";
   assert.equal(probe(check), true);
   assert.equal(probe(check, false), false);
+  manifest(bundled, "0.4.1-alpha.1");
+  assert.equal(probe(check), true);
   manifest(profile, "0.4.0-rc.1");
   manifest(bundled, "0.4.0-alpha.1");
   assert.equal(probe(check), false);

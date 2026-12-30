@@ -73,28 +73,29 @@ test("manual dispatch defaults to a branch dry-run and live publication requires
 
 test("engine and peer ranges accept every tested host with ordinary npm prerelease semantics", () => {
   const hosts = ["0.2.0-rc.2", "0.2.2-rc.1", "0.3.0-rc.2", "0.3.0-rc.3",
-    "0.3.0-rc.4", "0.3.0-rc.5", "0.4.0-alpha.1", "0.4.0-rc.1"];
+    "0.3.0-rc.4", "0.3.0-rc.5", "0.4.0-alpha.1", "0.4.0-rc.1", "0.4.1-alpha.1"];
   const ranges = [manifest.engines.dsh, ...["compaction", "compaction-basic", "llm"]
     .map((name) => manifest.peerDependencies["@deepseek-ai/dsh-" + name])];
   for (const range of ranges) {
     for (const version of hosts) assert.equal(semver.satisfies(version, range), true, `${version}: ${range}`);
-    for (const version of ["0.2.2-rc.2", "0.4.1-alpha.1", "0.5.0-alpha.1"]) {
+    for (const version of ["0.2.2-rc.2", "0.4.1-alpha.0", "0.4.1-alpha.2", "0.5.0-alpha.1"]) {
       assert.equal(semver.satisfies(version, range), false, "do not opt into untested prereleases: " + version);
     }
   }
   const schema = manifest.peerDependencies["@deepseek-ai/schemastery"];
-  for (const version of ["3.18.4", "3.19.0", "3.20.1", "3.20.2-alpha.3", "3.21.0"]) {
+  for (const version of ["3.18.4", "3.19.0", "3.20.1", "3.20.2-alpha.3", "3.21.0", "3.21.1-alpha.1"]) {
     assert.equal(semver.satisfies(version, schema), true, version);
   }
   assert.equal(semver.satisfies("3.20.2-alpha.4", schema), false);
+  assert.equal(semver.satisfies("3.21.1-alpha.2", schema), false);
   const ci = read("test/ci.py");
   assert.ok(ci.includes('run(package, "node", "--test", "test/peer-dependencies.test.mjs")'),
     "every packed host must independently validate this plugin's real peer versions");
 });
 
-test("CI covers both 0.4 peers and publishing uses Node 24 with its bundled npm", () => {
+test("CI covers the tested 0.4 hosts and publishing uses Node 24 with its bundled npm", () => {
   const compat = load(read(".github/workflows/ci.yml")).jobs["dsh04-compatibility"];
-  assert.deepEqual(compat.strategy.matrix.dsh04, ["0.4.0-alpha.1", "0.4.0-rc.1"]);
+  assert.deepEqual(compat.strategy.matrix.dsh04, ["0.4.0-alpha.1", "0.4.0-rc.1", "0.4.1-alpha.1"]);
   assert.ok(compat.steps.some(step => step.run === "python test/ci.py ${{ matrix.dsh04 }}"));
   assert.equal(job.steps.find(step => step.uses?.startsWith("actions/setup-node@")).with["node-version"], "24");
   assert.ok(!job.steps.some(step => /npm install -g npm/.test(step.run)));
