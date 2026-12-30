@@ -791,6 +791,9 @@ export class PenroSessionController {
       this.recalledThisTurn.clear();
       this.requestUser = undefined;
       this.resetIgnores();
+      // A turn can start while frozen or disabled. Keep the cross-turn cooldown.
+      this.turnFoldRejections = 0;
+      this.foldPausedForTurn = false;
     }
     if (paused(this.state)) {
       this.cancelCorrection();
@@ -803,8 +806,6 @@ export class PenroSessionController {
     const pending = this.invitation ?? this.grant;
     if (event.type === "step/end" && this.steps > pending?.step) this.afterStep();
     if (event.type === "turn/start") {
-      this.turnFoldRejections = 0;
-      this.foldPausedForTurn = false;
       this.invalidateGrant();
       this.lastRead.clear();
       this.readSteps.clear();

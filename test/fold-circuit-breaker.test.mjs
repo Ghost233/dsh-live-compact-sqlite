@@ -3,7 +3,7 @@ import test from "node:test";
 import { createAssistantMessage, createToolResultMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
 import { archive } from "../penro-vault.js";
 import { bindStats, restoreStats } from "../penro-history.js";
-import { controlStatus } from "../penro-controls.js";
+import { changeControls, controlStatus } from "../penro-controls.js";
 import { outerCall, persist, setup } from "./helpers/hybrid.mjs";
 
 const urgent = { contextWindow: 3000 };
@@ -140,6 +140,45 @@ for (const full of [true, false]) test(`archive ${full ? "full" : "unavailable"}
   }
   prompt(x);
 });
+
+for (const [pause, resume] of [["freeze", "unfreeze"], ["disable", "enable"]]) {
+  test(`a turn starting during ${pause} clears only the turn's rejection limit`, async t => {
+    const x = await fixture(t);
+    t.after(x.ctx.sessions.enter(x.session));
+    x.ctx.sessions.announce(x.session);
+    const reject = async () => {
+      prompt(x);
+      const call = outerCall(x);
+      await assert.rejects(x.context({ action: "fold", changes: [] }, call.exec), /Expected 1–8 changes/);
+      call.finish();
+    };
+    await reject();
+    await reject();
+    const c = x.controller();
+    const toggle = action => changeControls(c.state, x.agent, action);
+    toggle(pause);
+    toggle(resume);
+    assert.equal(x.notice(urgent).messages.length, 0);
+    assert.deepEqual([c.foldPausedForTurn, c.turnFoldRejections], [true, 2]);
+
+    const crossTurn = () => {
+      toggle(pause);
+      x.end();
+      x.begin("next request");
+      assert.equal(x.notice(urgent).messages.length, 0);
+      toggle(resume);
+      assert.deepEqual([c.foldPausedForTurn, c.turnFoldRejections], [false, 0]);
+    };
+    crossTurn();
+    assert.equal(c.consecutiveFoldRejections, 2);
+    await reject();
+    const deadline = c.foldCooldownUntilStep;
+    assert.equal(deadline, c.deadlineStep + 16);
+    crossTurn();
+    assert.equal(c.foldCooldownUntilStep, deadline);
+    assert.equal(x.notice(urgent).messages.length, 0);
+  });
+}
 
 test("cross-turn rejection cooldown expires at the exact step and caps at 32", async (t) => {
   const x = await fixture(t);
