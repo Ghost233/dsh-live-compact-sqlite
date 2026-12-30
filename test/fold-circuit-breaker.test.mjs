@@ -187,6 +187,54 @@ for (const limit of [8, 4]) test(`only the ${limit} displayed ranges are authori
   outer.finish();
 });
 
+test("#249 a CUA activity notice keeps a paused fold paused until the next user request", async t => {
+  const x = await fixture(t);
+  for (let i = 0; i < 2; i++) {
+    prompt(x);
+    const outer = outerCall(x);
+    await assert.rejects(x.context({ action: "fold", changes: [] }, outer.exec), /Expected 1–8/);
+    outer.finish();
+  }
+  const c = x.controller();
+  assert.equal(c.foldPausedForTurn, true);
+  const user = c.requestUser;
+  const content = [{ type: "text", text: "A user or an automated program interacted with a window" }];
+  const source = { kind: "cua-activity", form: "notice", summary: "Computer use activity update" };
+  const append = (source, parts = content) => x.append("user/message",
+    createUserMessage({ source, content: parts }), { surfaceOp: "append" });
+  for (let i = 0; i < 2; i++) {
+    append(source);
+    assert.equal(x.notice(urgent).messages.length, 0);
+    assert.equal(c.requestUser, user);
+    assert.equal(c.turnFoldRejections, 2);
+    assert.equal(c.foldPausedForTurn, true);
+  }
+  // Identical text from a person must still open a new turn.
+  append({ kind: "user" });
+  prompt(x);
+  assert.notEqual(c.requestUser, user);
+  assert.equal(c.turnFoldRejections, 0);
+  assert.equal(c.foldPausedForTurn, false);
+});
+
+test("#249 partial or extended CUA metadata does not preserve a fold grant", async t => {
+  const source = { kind: "cua-activity", form: "notice", summary: "Computer use activity update" };
+  const text = { type: "text", text: "status" };
+  for (const [candidate, content = [text]] of [
+    [{ kind: "cua-activity" }], [{ ...source, form: "snapshot" }],
+    [{ ...source, summary: "unexpected" }], [{ ...source, extra: true }],
+    [source, [text, text]], [source, [{ ...text, extra: true }]],
+  ]) {
+    const x = await fixture(t);
+    prompt(x);
+    const [id] = x.controller().grant.spans.keys();
+    x.append("user/message", createUserMessage({ source: candidate, content }), { surfaceOp: "append" });
+    const outer = outerCall(x);
+    await assert.rejects(x.context({ action: "fold", changes: [change(id)] }, outer.exec), /No current fold notice/);
+    outer.finish();
+  }
+});
+
 for (const kind of ["tool-jobs", "subagent-settled", "time-context", "progress-rules", "user"]) {
   test(`a pending fold distinguishes ${kind} from other user-channel events`, async (t) => {
     const x = await fixture(t);

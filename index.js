@@ -1550,6 +1550,30 @@ function eventRole(session, seq) {
   return "other";
 }
 
+function singleNotice(session, seq, event) {
+  const data = event.data;
+  const content = data?.content;
+  return !isCheckpoint(session, seq)
+    && data?.role === "user"
+    && typeof data.id === "string" && data.id.length > 0
+    && !Object.hasOwn(event, "source")
+    && exactKeys(data, ["id", "role", "content", "source"])
+    && Array.isArray(content) && content.length === 1
+    && content[0]?.type === "text" && typeof content[0].text === "string"
+    && exactKeys(content[0], ["type", "text"]);
+}
+
+// A desktop activity update is bookkeeping for L3. Keep its exception out of
+// chunk selection, cloud fallback and prefix reordering.
+function genuineFoldUser(session, seq) {
+  if (!classifyUserEvent(session, seq).isGenuineUserBoundary) return false;
+  const event = session.eventAt(seq);
+  const source = event.data?.source;
+  return !(source?.kind === "cua-activity" && source.form === "notice"
+    && source.summary === "Computer use activity update" && exactKeys(source, ["kind", "form", "summary"])
+    && singleNotice(session, seq, event));
+}
+
 // Only the exact progress-rules and Windows Computer Use contracts plus host bookkeeping.
 // Session source metadata does not authenticate producer identity. Unknown/extra metadata
 // stays a boundary; neither body text nor the raw role is used as a substitute. A real
@@ -1560,20 +1584,13 @@ function classifyUserEvent(session, seq) {
   const event = session.eventAt(seq);
   const data = event?.data;
   const source = data?.source;
-  const content = data?.content;
   const isUserMessage = event?.type === "user/message";
   const progressNotice = source?.kind === "progress-rules" && source.form === "notice"
     && source.summary === "过程纪律：要求正文通报" && exactKeys(source, ["kind", "form", "summary"]);
   const workingAnchor = source?.kind === "plugin:windows-computer-use" && source.form === "working-anchor"
     && exactKeys(source, ["kind", "form"]);
-  const pluginNotice = isUserMessage && !isCheckpoint(session, seq) && (progressNotice || workingAnchor)
-    && data?.role === "user"
-    && typeof data.id === "string" && data.id.length > 0
-    && !Object.hasOwn(event, "source")
-    && exactKeys(data, ["id", "role", "content", "source"])
-    && Array.isArray(content) && content.length === 1
-    && content[0]?.type === "text" && typeof content[0].text === "string"
-    && exactKeys(content[0], ["type", "text"]);
+  const pluginNotice = isUserMessage && (progressNotice || workingAnchor)
+    && singleNotice(session, seq, event);
   const hostInjectedNotice = isUserMessage && !pluginNotice && isHostInjectedSource(source);
   const genuineUserBoundary = isUserMessage && !pluginNotice && !hostInjectedNotice;
   return {
@@ -3170,7 +3187,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       });
       const pairing = {
         before: toolPairingBalancedBefore, after: toolPairingBalancedAfter,
-        genuineUser: (session, seq) => classifyUserEvent(session, seq).isGenuineUserBoundary,
+        genuineUser: genuineFoldUser,
         createUserMessage, checkpoint: makeSpineCheckpoint, liveAgent: liveAgentOf, firstStepKind,
         isAgentLoopRequest, markAgentLoopRequest, visibleTodoUpdates, protectedTodoIndex,
       };
