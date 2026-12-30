@@ -1540,6 +1540,48 @@ test("local cuts: only repeat settled jobs touching this cut, even within a turn
   assert.equal(killed[0].startSeq, 2);
 });
 
+test("hybrid: index tool history only when selecting a span and reuse it across a drain", async (t) => {
+  const x = await setup(t, {
+    auto: true, billingMode: "metered", minTokens: 150000, bigGate: 256000, chunkMax: 1300, turnEndMinGain: 0,
+  });
+  x.begin("prior context\n".repeat(11000));
+  for (const id of ["one", "two"]) x.round(id, "ok\n".repeat(1500));
+  for (let i = 0; i < 3; i++) x.round("recent" + i, "recent data\n".repeat(6500));
+  x.end();
+  x.capture();
+
+  // Observe only reads of the supplied history. The selector and writer may
+  // still inspect the live surface on every pass.
+  const decisions = t.mock.method(x.engine, "recordDecision");
+  const state = x.engine.stateFor(x.agent);
+  const reads = [];
+  const events = x.session.snapshotEvents().map(event => {
+    if (event.type !== "assistant/message") return event;
+    const data = {
+      ...event.data,
+      get message() {
+        reads.push(state.localCutCount ?? 0);
+        return event.data.message;
+      },
+    };
+    return { ...event, data };
+  });
+  const finish = () => x.engine.finishTurn(x.agent, events, { skipCapture: true });
+  assert.equal(await finish(), true);
+  assert.equal(decisions.mock.calls.at(-1).arguments[1].reason, "below-min-tokens");
+  assert.deepEqual(reads, []);
+
+  x.engine.liveConfig = { ...x.engine.liveConfig, minTokens: 20000, keepRoundTokens: 150000 };
+  assert.equal(await finish(), true);
+  assert.equal(decisions.mock.calls.at(-1).arguments[1].reason, "keep-round-tokens");
+  assert.deepEqual(reads, []);
+
+  x.engine.liveConfig = { ...x.engine.liveConfig, keepRoundTokens: 32000 };
+  assert.equal(await finish(), true);
+  assert.equal(state.localCutCount, 2);
+  assert.ok(reads.length > 0 && reads.every(count => count === 0));
+});
+
 test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
   async function run(t, {
     floor = 2000, window = 256000, projected, route = "fixture", config = {}, shortTail = false,
