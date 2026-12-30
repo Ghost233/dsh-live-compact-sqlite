@@ -40,11 +40,13 @@ function trackedResponse(body, status = 200, headers = { "content-type": "applic
   return { response, calls };
 }
 
-function clientHarness(source = clientSource, { portal = true } = {}) {
+function clientHarness(source = clientSource, { portal = true, fallback = false } = {}) {
   const hooks = [], effects = [], timers = new Map(), requests = [], listeners = { document: new Map(), window: new Map() };
   let cursor = 0, dirty = false, tree, props = {}, Component, definition, timerId = 0;
   const same = (a, b) => a && b && a.length === b.length && a.every((value, i) => Object.is(value, b[i]));
   const React = {
+    // Render the selected slot's pill. The visibility transition has its own test.
+    useSyncExternalStore: () => true, useLayoutEffect() {},
     createElement: (type, attributes, ...children) => ({ type, props: { ...attributes, children } }), memo: (fn) => fn,
     useState(initial) {
       const i = cursor++;
@@ -84,8 +86,14 @@ function clientHarness(source = clientSource, { portal = true } = {}) {
     dicts[name] = translations;
     return () => { delete dicts[name]; };
   } }, slots: {
-    inject(name, install) { assert.equal(name, "conversation.composer.dock"); return install(); },
-    register(entry, component) { definition = entry; Component = component; return () => {}; },
+    inject(_name, install) { return install(); },
+    register(entry, component) {
+      if (entry.name === (fallback ? "conversation.input.dock" : "conversation.composer.dock")) {
+        definition = entry;
+        Component = component;
+      }
+      return () => {};
+    },
   }, effect: (install) => install() };
   const stop = context.registerLiveCompactPill(ctx, (name) => {
     if (name === "react") return React;
@@ -94,7 +102,9 @@ function clientHarness(source = clientSource, { portal = true } = {}) {
   }, undefined);
   function render(next = props) {
     props = next; cursor = 0; dirty = false;
-    tree = Component({ ...props, t: (key) => dicts[definition.locale][props.lang ?? "en"][key] });
+    const slot = Component({ ...props, t: (key) => dicts[definition.locale][props.lang ?? "en"][key] });
+    const pill = typeof slot.type === "function" ? slot : slot.props.children[1];
+    tree = pill.type(pill.props);
     for (const node of all(tree, (item) => item.props.ref)) {
       node.props.ref.current ??= { getBoundingClientRect: () => ({ left: 50, width: 120, top: 600, bottom: 620 }),
         contains(value) { return value === this; }, focus() {} };
@@ -134,8 +144,8 @@ async function toggleChildren(client, open) {
 }
 
 for (const [label, source] of [["source", clientSource], ["generated bundle", generatedDock]]) {
-  test(`poll 404 bodies are cancelled across repeated cycles without breaking state (${label})`, async () => {
-    const client = clientHarness(source);
+  for (const fallback of [false, true]) test(`poll 404 bodies are cancelled across repeated cycles without breaking state (${label}, ${fallback ? "input" : "composer"})`, async () => {
+    const client = clientHarness(source, { fallback });
     client.render(liveProps());
     assert.equal(client.requests.length, 1);
     for (let cycle = 0; cycle < 40; cycle += 1) {
@@ -228,4 +238,64 @@ test("discardBody falls back to text() when body is absent and ignores cancel fa
   await client.flush();
   assert.equal(client.tree(), null);
   client.unmount();
+});
+
+test("#285 [data-composer-dock]{display:none!important} moves the only pill to the input dock", () => {
+  const slots = new Map(), dock = {}, head = {}, observed = new Set();
+  let layout, mutation, resize, display = "none";
+  const context = vm.createContext({
+    document: { head },
+    getComputedStyle(node) { assert.equal(node, dock); return { display }; },
+    MutationObserver: class {
+      constructor(fn) { mutation = fn; }
+      observe(node) { observed.add(node); }
+      disconnect() { observed.clear(); }
+    },
+    window: {
+      addEventListener(name, fn) { assert.equal(name, "resize"); resize = fn; },
+      removeEventListener(name, fn) { assert.equal(fn, resize); resize = null; },
+    },
+  });
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useRef: () => probe,
+    useSyncExternalStore: (_subscribe, snapshot) => snapshot(),
+    useLayoutEffect(fn) { layout = fn; },
+  };
+  const probe = { current: { parentElement: dock, closest(selector) {
+    assert.equal(selector, "[data-composer-dock]");
+    return dock;
+  } } };
+  vm.runInContext(clientSource, context);
+  const stop = context.registerLiveCompactPill({ slots: {
+    inject: (_name, fn) => fn(),
+    register({ name, id, order }, render) {
+      slots.set(name, { id, order, render });
+      return () => slots.delete(name);
+    },
+  } }, () => React);
+  const composer = slots.get("conversation.composer.dock"), input = slots.get("conversation.input.dock");
+  assert.deepEqual([composer.id, composer.order], ["dsh-live-compact-status", 2]);
+  assert.deepEqual([input.id, input.order], ["dsh-live-compact-status-fallback", 14]);
+  const active = () => {
+    const [span, primary] = composer.render({}).children;
+    assert.ok(span.props.hidden && span.props.ref === probe);
+    return [!!primary, !!input.render({})];
+  };
+  assert.deepEqual(active(), [false, false]);
+  const cleanup = layout();
+  assert.deepEqual(observed, new Set([head, dock]));
+  assert.deepEqual(active(), [false, true]);
+  display = "flex";
+  mutation();
+  assert.deepEqual(active(), [true, false]);
+  display = "none";
+  resize();
+  assert.deepEqual(active(), [false, true]);
+  cleanup();
+  assert.equal(input.render({}), null);
+  assert.equal(observed.size, 0);
+  assert.equal(resize, null);
+  stop();
+  assert.equal(slots.size, 0);
 });

@@ -897,16 +897,60 @@ window.__ModuleLoader__.load({
       }
 
       const Component = typeof React.memo === "function" ? React.memo(LiveCompactPill) : LiveCompactPill;
+      // DS Bot mounts the composer dock but hides it with CSS. Wait for the
+      // first measurement so even a hidden composer never starts a second poll.
+      const dockState = { composerMounted: false, composerHidden: false, listeners: new Set() };
+      const subscribeDock = listener => {
+        dockState.listeners.add(listener);
+        return () => dockState.listeners.delete(listener);
+      };
+      const setDock = (mounted, hidden) => {
+        if (dockState.composerMounted === mounted && dockState.composerHidden === hidden) return;
+        dockState.composerMounted = mounted;
+        dockState.composerHidden = hidden;
+        for (const listener of dockState.listeners) listener();
+      };
+      function ComposerDockSlot(props) {
+        const probeRef = useRef(null);
+        const visible = React.useSyncExternalStore(subscribeDock, () => dockState.composerMounted && !dockState.composerHidden);
+        React.useLayoutEffect(() => {
+          const measure = () => {
+            const dock = probeRef.current?.closest?.("[data-composer-dock]");
+            setDock(true, !!dock && getComputedStyle(dock).display === "none");
+          };
+          measure();
+          const observer = new MutationObserver(measure);
+          observer.observe(document.head, { childList: true, subtree: true, characterData: true, attributes: true });
+          for (let node = probeRef.current?.parentElement; node; node = node.parentElement)
+            observer.observe(node, { attributes: true, attributeFilter: ["class", "style", "hidden", "data-composer-dock"] });
+          window.addEventListener("resize", measure);
+          return () => {
+            observer.disconnect();
+            window.removeEventListener("resize", measure);
+            setDock(false, false);
+          };
+        }, []);
+        return h(React.Fragment, null, h("span", { hidden: true, ref: probeRef }), visible && h(Component, props));
+      }
+      function InputDockFallback(props) {
+        const visible = React.useSyncExternalStore(subscribeDock, () => dockState.composerMounted && dockState.composerHidden);
+        return visible ? h(Component, props) : null;
+      }
+
       const noop = () => {};
-      const install = () => {
+      const register = (name, id, order, component) => {
         try {
-          const dispose = slots.inject("conversation.composer.dock", () => {
-            const stop = slots.register({ name: "conversation.composer.dock", id: "dsh-live-compact-status", order: 2,
-              locale, label: "Live Compact" }, Component);
+          const dispose = slots.inject(name, () => {
+            const stop = slots.register({ name, id, order, locale, label: "Live Compact" }, component);
             return typeof stop === "function" ? stop : noop;
           });
           return typeof dispose === "function" ? dispose : noop;
         } catch { return noop; }
+      };
+      const install = () => {
+        const composer = register("conversation.composer.dock", "dsh-live-compact-status", 2, ComposerDockSlot);
+        const fallback = register("conversation.input.dock", "dsh-live-compact-status-fallback", 14, InputDockFallback);
+        return () => { fallback(); composer(); };
       };
       // Subscribe to saved configuration, never unsaved form edits. Removing the
       // slot unmounts React, which aborts pending requests and clears the timer.
