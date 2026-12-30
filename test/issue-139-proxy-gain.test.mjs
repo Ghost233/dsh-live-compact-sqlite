@@ -62,7 +62,7 @@ test("#139 explicit gain applies on local and never defeats pressure", async t =
   assert.equal(urgent.row.effectiveTurnEndMinGain, 0);
   assert.ok(urgent.committed);
   const disabled = await run(t, { turnEndMinGain: 0 }, { cacheReadTokens: 0 });
-  assert.equal(disabled.row.cacheEconomicsActive, false);
+  assert.equal(disabled.row.cacheEconomicsActive, true); // Metered proxy, even before a cache hit.
   assert.equal(disabled.row.gainGuardReason, "disabled");
   assert.ok(disabled.committed);
   const forced = await run(t, { engineMode: "cloud" });

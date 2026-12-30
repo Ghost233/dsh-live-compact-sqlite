@@ -70,14 +70,37 @@ export function isLocalProviderId(provider) {
   return typeof provider === "string" && LOCAL_PROVIDERS.has(provider.trim().toLowerCase());
 }
 
-export function isLocalEndpointUrl(baseUrl) {
+function isLocalEngineEndpoint(raw, host) {
+  return /^(?:unix|socket):/i.test(raw) || isLocalProviderId(host);
+}
+
+function endpointTransport(baseUrl) {
   const raw = String(baseUrl || "").trim();
-  if (!raw) return false;
-  if (/^(?:unix|socket):/i.test(raw)) return true;
+  if (!raw) return;
   // A bridge URI describes its transport, not the model's HTTP endpoint.
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) && !/^https?:/i.test(raw)) return false;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) && !/^(?:https?|unix|socket):/i.test(raw)) return;
   const host = hostOf(raw).replace(/\.$/, "");
-  return !!host && (isLocalProviderId(host) || isLocalHost(host));
+  if (isLocalEngineEndpoint(raw, host)) return "local";
+  if (host && isLocalHost(host)) return "address";
+}
+
+export function isLocalEndpointUrl(baseUrl) {
+  return !!endpointTransport(baseUrl);
+}
+
+// Keep the strength of the hint across preset refreshes without storing URLs.
+export function localTransport(route) {
+  const local = route.engine === "local";
+  if (route.transport === "local" || (local && route.source !== "address" && route.source !== "unknown"))
+    return "local";
+  let address = local || route.transport === "address";
+  for (const url of [route.baseUrl, route.baseURL, route.endpoint, route.url]) {
+    if (!url) continue;
+    const kind = endpointTransport(url);
+    if (kind === "local") return kind;
+    if (kind === "address") address = true;
+  }
+  if (address) return "address";
 }
 
 export function isZeroCostCard(cost) {
@@ -96,19 +119,21 @@ const positiveRates = p => Array.isArray(p) && p.length === 3 &&
   p[0] > 0 && p[0] >= p[1] && p[1] >= 0 && p[2] >= 0;
 const zeroRates = p => Array.isArray(p) && p.length === 3 && p[0] === 0 && p[1] === 0 && p[2] === 0;
 
-function localSignal(route) {
-  return route && (route.engine === "local" || route.transport === "local" ||
-    isLocalProviderId(route.provider) || isZeroCostCard(route.cost) || zeroRates(route.priceRates) ||
-    zeroRates(route.explicitRates) || [route.baseUrl, route.baseURL, route.endpoint, route.url].some(isLocalEndpointUrl));
-}
-
 export function resolveBillingRegime(route = {}, sources = []) {
   const { billingMode, cost, model, explicitRates = route.priceRates } = route;
   if (billingMode === "local" || billingMode === "free") return "local";
   if (billingMode === "flat" || billingMode === "subscription") return "flat";
-  if (billingMode !== "metered" && (localSignal(route) || sources.some(localSignal))) return "local";
-  const priced = Number.isFinite(cost?.input) && cost.input > 0;
-  return positiveRates(explicitRates) || priced || referenceCard(model) ? "known_cloud" : "unlisted_cloud";
+  const priced = (!isZeroCostCard(cost) && Number.isFinite(cost?.input) && cost.input > 0) || positiveRates(explicitRates);
+  if (billingMode !== "metered") {
+    for (const source of [route, ...sources]) {
+      if (!source) continue;
+      if (isLocalProviderId(source.provider) || isZeroCostCard(source.cost) ||
+          zeroRates(source.priceRates) || zeroRates(source.explicitRates)) return "local";
+      const transport = localTransport(source);
+      if (transport === "local" || (transport === "address" && !priced)) return "local";
+    }
+  }
+  return priced || referenceCard(model) ? "known_cloud" : "unlisted_cloud";
 }
 
 export function resolvePriceRates(model, explicit, cost, options = {}) {

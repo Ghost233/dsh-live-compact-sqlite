@@ -13,7 +13,7 @@
  * Above 650000, small cuts stop for the host gate.
  */
 import { appendOnlyReason, hasProtectedReplay } from "./penro-route.js";
-import { isLocalEndpointUrl } from "./penro-rates.js";
+import { localTransport } from "./penro-rates.js";
 import { pendingIngressMetrics } from "./penro-ingress.js";
 import { penroContext } from "./penro-fold.js";
 import { POLICY_PRIORS, SessionEstimators } from "./penro-estimators.js";
@@ -4574,7 +4574,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           // Cache billing and the local emergency boundary are independent.
           // Reuse the captured log so resumed sessions keep observed cache evidence.
           const local = resolved.engine === "local";
-          const proxy = local && resolved.source === "address" && observedCache(agent.session, ev, this.providerRoute(agent));
+          const proxy = local && resolved.source === "address" &&
+            (!settings.preserve || observedCache(agent.session, ev, this.providerRoute(agent)));
           const cacheEconomicsActive = !local || proxy;
           const urgentLocal = local && last >= URGENT_TOKENS && last > settings.keepRoundTokens;
           const drain = pressure || (local ? urgentLocal || (proxy && projected) : projected || last >= URGENT_TOKENS);
@@ -6027,8 +6028,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const resolved = resolveEngine({ ...route, engineMode });
     // An engine override selects the planner independently of billing.
     // Pass only the local signal so diagnostics never carry endpoint URLs.
-    if (billing && resolved.engine === "cloud" && isLocalEndpointUrl(route.baseURL))
-      return { ...resolved, transport: "local" };
+    const transport = billing && localTransport(route);
+    if (transport) return { ...resolved, transport };
     if (resolved.source !== "unknown") return resolved;
     const cacheObserved = observedCache(agent.session, events, route);
     return cacheObserved ? resolveEngine({ ...route, engineMode, cacheObserved }) : resolved;

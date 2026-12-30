@@ -267,7 +267,7 @@ test("billing precedence, zero price cards and nonzero output-free host rates", 
   assert.ok(isZeroCostCard(zero));
   assert.equal(isZeroCostCard({ ...zero, cacheRead: 1 }), false);
   assert.equal(resolveBillingRegime({ ...local, billingMode: "metered" }), "unlisted_cloud");
-  assert.equal(resolveBillingRegime({ ...local, cost: { input: 1 } }), "local");
+  assert.equal(resolveBillingRegime({ ...local, cost: { input: 1 } }), "known_cloud");
   assert.equal(resolveBillingRegime({ ...local, cost: zero, explicitRates: [2, 1, 3] }), "local");
   assert.equal(resolveBillingRegime({ ...local, billingMode: "metered", cost: zero, explicitRates: [2, 1, 3] }), "known_cloud");
   assert.deepEqual(resolvePriceRates("gpt-5.4", [2, 1, 3], zero), LOCAL_COMPUTE_RATES);
@@ -285,30 +285,64 @@ test("billing precedence, zero price cards and nonzero output-free host rates", 
     assert.throws(() => resolvePriceRates("any", p), /Invalid priceRates/);
 });
 
+test("#288 auto billing distinguishes models behind the same loopback proxy", async t => {
+  const baseURL = "http://127.0.0.1:3425/v1";
+  const cost = { input: 2, cacheRead: 0.2, output: 5 };
+  const route = { baseURL, billingMode: "auto", model: "Qwen4" };
+  assert.equal(resolveBillingRegime(route), "local");
+  assert.equal(resolveBillingRegime({ ...route, cost: { input: 0, output: 0 } }), "local");
+  assert.equal(resolveBillingRegime({ ...route, model: "gpt-5.4" }), "local");
+  for (const host of ["localhost", "192.168.1.8", "10.1.2.3"])
+    assert.equal(resolveBillingRegime({ ...route, baseURL: "http://" + host, priceRates: [2, 0.2, 5] }), "known_cloud");
+  for (const endpoint of ["unix:/tmp/llm.sock", "socket://model", "http://ollama", "http://vllm", "http://lmstudio"])
+    assert.equal(resolveBillingRegime({ ...route, endpoint, cost }), "local");
+
+  const x = await setup(t, { ...defaults, engineMode: "auto", billingMode: "auto", minTokens: 20000 });
+  delete x.engine.engineFor;
+  Object.assign(x.agent.options, { baseURL, model: "deepseek-v4.1-flash", cost, contextWindow: 200000 });
+  x.begin();
+  x.notice();
+  const c = x.controller();
+  assert.equal(c.regime, "known_cloud");
+  c.refreshPreset(x.agent);
+  assert.equal(c.regime, "known_cloud");
+  assert.deepEqual(c.rates, [2, 0.2, 5]);
+  x.round("proxy");
+  x.end();
+  const measure = x.meter.measure.bind(x.meter);
+  t.mock.method(x.meter, "measure", (...args) => ({ ...measure(...args), totalTokens: 48000 }));
+  const decisions = t.mock.method(x.engine, "recordDecision");
+  await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
+  const row = decisions.mock.calls.map(call => call.arguments[1]).find(r => r.phase === "engine");
+  assert.equal(row.source, "address");
+  assert.equal(row.billingRegime, c.regime);
+  assert.equal(row.cacheEconomicsActive, true);
+});
+
+const priced = { priceRates: [2, 0.2, 5], cost: { input: 2, cacheRead: 0.2, output: 5 } };
 for (const [signal, route, billingMode = "auto", engineMode, profile] of [
-  ["zero card", { cost: { input: 0, cacheRead: 0, output: 0 } }],
+  ["zero card", { ...priced, cost: { input: 0, cacheRead: 0, output: 0 } }],
   ["loopback", { baseURL: "http://127.0.0.1:11434/v1" }],
   ["private endpoint", { endpoint: "http://192.168.1.8/v1" }],
   ["configured baseURL", {}, "auto", "cloud", { baseURL: "http://127.0.0.1:11434/v1" }],
   ["configured baseUrl", {}, "auto", "cloud", { baseUrl: "http://192.168.1.8/v1" }],
   ["configured endpoint", {}, "auto", "cloud", { endpoint: "http://[::ffff:10.1.2.3]:8080" }],
-  ["configured url", {}, "auto", "cloud", { url: "http://lmstudio:1234/v1" }],
-  ["automatic configured hostname", {}, "auto", "auto", { endpoint: "http://ollama:11434/v1" }],
+  ["configured url", priced, "auto", "cloud", { url: "http://lmstudio:1234/v1" }],
+  ["automatic configured hostname", priced, "auto", "auto", { endpoint: "http://ollama:11434/v1" }],
   ["automatic mapped loopback", {}, "auto", "auto", { baseUrl: "http://[::ffff:7f00:1]/v1" }],
   ["mapped request URL", { url: "http://[::ffff:127.0.0.1]/v1" }],
-  ["local provider", { provider: "ollama" }],
-  ["local engine", { transport: "cloud" }],
-  ["explicit local", {}, "local"],
-  ["flat rate", {}, "flat"],
-]) test("48K never starts maintenance with positive catalog and explicit rates plus " + signal, async t => {
+  ["local provider", { ...priced, provider: "ollama" }],
+  ["local engine", { ...priced, transport: "cloud" }],
+  ["explicit local", priced, "local"],
+  ["flat rate", priced, "flat"],
+]) test("48K preserves local KV with a catalog price plus " + signal, async t => {
   const x = await setup(t, { ...defaults, billingMode, engineMode });
   if (profile) {
     delete x.engine.engineFor;
     x.engine.providerLayers = () => [{ override: { providers: { fixture: profile } } }];
   }
   if (signal === "local engine") x.engine.engineFor = () => ({ engine: "local", source: "config" });
-  Object.assign(x.agent.options, { contextWindow: 200000, maxTokens: 16384,
-    priceRates: [2, 0.2, 5], cost: { input: 2, cacheRead: 0.2, output: 5 }, ...route });
+  Object.assign(x.agent.options, { contextWindow: 200000, maxTokens: 16384, ...route });
   const measure = x.meter.measure.bind(x.meter);
   t.mock.method(x.meter, "measure", (...args) => ({ ...measure(...args), totalTokens: 48000 }));
   const driver = t.mock.method(x.engine, "runDriverMaintenance");
@@ -347,7 +381,7 @@ for (const [name, route, penroPreset] of [
 ]) test("40-turn 3D modeling replay preserves local KV until urgent pressure: " + name, async t => {
   const x = await setup(t, { auto: true, thresholdRatio: 0.95, headroomTokens: 16384,
     penroPreset, billingMode: name === "flat" ? "flat" : "auto" });
-  Object.assign(x.agent.options, { ...route, priceRates: [2, 0.2, 5], maxTokens: 16384, contextWindow: 262144 });
+  Object.assign(x.agent.options, { ...(name === "loopback" ? {} : priced), ...route, maxTokens: 16384, contextWindow: 262144 });
   const measure = x.meter.measure.bind(x.meter);
   let tokens = 0, notices = 0;
   // Deterministic prompt anchors include the host's growing scene and attachments.

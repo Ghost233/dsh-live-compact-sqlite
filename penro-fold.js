@@ -18,7 +18,7 @@ import {
   resolveModelConservatism,
   minEconomicRelief,
   resolveBillingRegime,
-  isLocalEndpointUrl,
+  localTransport,
   POLICY_PRIORS,
   resolvePriceRates,
   resolvePricingCliff,
@@ -377,7 +377,7 @@ export function penroContext(engine, agent, state, options = {}, settings = hybr
   const cost = options.cost ?? request.cost ?? current.cost ?? defaults?.cost;
   const explicitRates = options.priceRates ?? request.priceRates ?? current.priceRates ?? defaults?.priceRates;
   const routing = resolved ?? engine.engineFor?.(agent, undefined, route, { billing: true });
-  // A positive price on one layer cannot cancel a local signal on another.
+  // Only explicit pricing can distinguish a paid proxy from a local address.
   const regime = resolveBillingRegime({
     ...route, cost, explicitRates, billingMode: settings.billingMode,
   }, [routing, options, request, current, defaults]);
@@ -452,8 +452,8 @@ export class PenroSessionController {
     this.configureOptions = Object.fromEntries(["model", "contextWindow", "maxTokens", "reserveTokens", "cacheWriteMultiplier", "priceRates", "cost", "transport"]
       .filter((key) => options[key] !== undefined).map((key) => [key, options[key]]));
     // Preserve the local hint on preset refresh without retaining a URL or its credentials.
-    if (options.engine === "local" || [options.baseURL, options.baseUrl, options.endpoint, options.url].some(isLocalEndpointUrl))
-      this.configureOptions.transport = "local";
+    const transport = localTransport(options);
+    if (transport) this.configureOptions.transport = transport;
     const settings = hybridSettings(this.engine.liveConfig);
     const preset = resolvePreset(this.state.preset ?? settings.penroPreset ?? "latest");
     const { provider, model, window, usableWindow, regime, cost, explicitRates } =
