@@ -54,7 +54,7 @@ if (arg === "repair-v4") {
     }
     process.exit(0);
   }
-  const stats = { ingressOffloadCount: 0, ingressSavedTokens: 0, stageFoldCount: 0, recallCount: 0, ...readCutStats(dir) };
+  const stats = { ingressOffloadCount: 0, ingressSavedTokens: 0, stageFoldCount: 0, foldCallCount: 0, recallCount: 0, ...readCutStats(dir) };
   if (process.argv.includes("--json")) {
     console.log(JSON.stringify(stats));
     process.exit(0);

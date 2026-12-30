@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createAssistantMessage, createToolResultMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
+import { createAssistantMessage, createSystemMessage, createToolResultMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
 import { PenroSessionController } from "../penro-fold.js";
 import { SessionEstimators, resolveModelConservatism, validateDeletionBoundary } from "../penro-policy.js";
 import { policySettings, resolvePreset } from "../penro-presets.js";
@@ -20,6 +20,121 @@ function addSummary(x, text) {
     content: [{ type: "text", text: "Archived context" }, { type: "text", text }],
   }), { surfaceOp: "append" });
 }
+
+function appendSection(x, label) {
+  const at = x.nextStep();
+  x.append("step/start", at);
+  const update = x.append("system/message", { ...at, message: createSystemMessage(label) }, { surfaceOp: "append" });
+  x.append("step/end", at);
+  return update;
+}
+
+function beginWithSystem(x) {
+  x.begin([]);
+  const head = appendSection(x, "Initial system instructions");
+  x.append("user/message", createUserMessage({
+    source: { kind: "user" }, content: [{ type: "text", text: "Review the logs" }],
+  }), { surfaceOp: "append" });
+  return head;
+}
+
+test("#240 completed work on both sides of a system update stays searchable and folds separately", async t => {
+  const x = await setup(t, { localCut: false });
+  const head = beginWithSystem(x);
+  x.round("first", sourceText("earlier fragment"));
+  const update = appendSection(x, "The following replaces the earlier instructions from tools:sdk.");
+  x.round("second", sourceText("later fragment"));
+  x.end();
+  x.begin("Continue");
+  const notice = x.notice(urgent).messages.at(-1).content[0].text;
+  const ids = [...x.controller().grant.spans.keys()];
+  assert.equal(ids.length, 2);
+  assert.ok(!notice.includes(ids.join("..")), "a notice cannot advertise a range across the system node");
+  const found = await x.context({ action: "find", queries: ["earlier fragment", "later fragment"] });
+  assert.deepEqual(found.matches.map(m => m.id), ids);
+  const outer = outerCall(x);
+  const { folded } = await x.context({ action: "fold", changes: ids.map(start_id => ({ start_id, text: "Done" })) }, outer.exec);
+  outer.finish();
+  assert.equal(folded.length, 2);
+  const nodes = x.session.surface.nodes, middle = nodes.indexOf(update.seq);
+  assert.equal(nodes[0], head.seq);
+  assert.ok(middle > 0);
+  assert.deepEqual(x.session.eventAt(update.seq).data, update.data);
+  for (const [index, delta] of [-1, 1].entries()) {
+    const checkpoint = x.session.deriveEventMessage(x.session.eventAt(nodes[middle + delta]));
+    assert.equal(checkpoint.source.foldId, folded[index].slice(5));
+    const original = loadArchive(x.session, folded[index]).record.messages;
+    assert.deepEqual(original.map(m => m.role), ["assistant", "tool"]);
+    assert.match(textOf(original[1]), index === 0 ? /earlier fragment/ : /later fragment/);
+  }
+  const saved = await persist(x);
+  await saved.reopen();
+});
+
+test("#240 reject a single range spanning a system update without replacing any node", async t => {
+  const x = await setup(t);
+  beginWithSystem(x);
+  x.round("first", sourceText("before"));
+  appendSection(x, "dynamic system section");
+  x.round("next", sourceText("after"));
+  x.end();
+  x.begin("Continue");
+  x.notice(urgent);
+  const ids = [...x.controller().grant.spans.keys()];
+  assert.equal(ids.length, 2);
+  const outer = outerCall(x);
+  const before = [...x.session.surface.nodes];
+  await assert.rejects(x.context({ action: "fold", changes: [{
+    start_id: ids[0], end_id: ids[1], text: "crossing",
+  }] }, outer.exec), /non-contiguous range/);
+  assert.deepEqual(x.session.surface.nodes, before);
+  outer.finish();
+});
+
+test("#240 a late system update requires a fresh grant for earlier work", async t => {
+  const x = await setup(t);
+  beginWithSystem(x);
+  x.round("first", sourceText("early"));
+  x.end();
+  x.begin("Continue");
+  x.notice(urgent);
+  const [id] = x.controller().grant.spans.keys();
+  appendSection(x, "new instructions");
+  const outer = outerCall(x);
+  await assert.rejects(x.context({ action: "fold", changes: [{ start_id: id, text: "obsolete grant" }] }, outer.exec),
+    /No current fold notice|Protected or stale range/);
+  outer.finish();
+  x.end();
+  x.begin("Review with the new instructions");
+  x.notice(urgent);
+  assert.ok(x.controller().grant?.spans.has(id), "a fresh notice may authorize the earlier work again");
+});
+
+test("#240 trailing SDK updates keep one completed range without bypassing reasoning protection", async t => {
+  const x = await setup(t);
+  beginWithSystem(x);
+  x.round("work-a", sourceText("prior evidence A"));
+  x.round("work-b", sourceText("prior evidence B"));
+  const last = [appendSection(x, "SDK update one"), appendSection(x, "SDK update two")];
+  x.end();
+  x.begin("Continue");
+  x.engine.liveConfig = { appendOnlyReasoningGuard: "on" };
+  assert.equal(x.notice(urgent).messages.length, 0);
+  assert.equal(x.controller().grant, null);
+  x.engine.liveConfig = {};
+  const notice = x.notice(urgent).messages.at(-1).content[0].text;
+  const ids = [...x.controller().grant.spans.keys()];
+  assert.equal(ids.length, 2);
+  assert.ok(notice.includes(ids.join("..")));
+  const outer = outerCall(x);
+  const { folded } = await x.context({ action: "fold", changes: [{ start_id: ids[0], end_id: ids[1], text: "Done" }] }, outer.exec);
+  outer.finish();
+  assert.equal(folded.length, 1);
+  assert.equal(loadArchive(x.session, folded[0]).record.messages.length, 4);
+  for (const event of last) assert.ok(x.session.surface.nodes.includes(event.seq));
+  const saved = await persist(x);
+  await saved.reopen();
+});
 
 test("v13: an urgent work-only notice supersedes a prior fold-only grant", async t => {
   const x = await setup(t, { localCut: false });
@@ -43,7 +158,7 @@ test("v13: an urgent work-only notice supersedes a prior fold-only grant", async
   addSummary(x, sourceText("new"));
   user("second request");
   const fresh = new PenroSessionController(x.engine, resumed.state, resumed.pairing);
-  const options = { contextWindow: Math.floor(x.meter.measure(x.session).totalTokens / 0.85) };
+  const options = { contextWindow: x.meter.measure(x.session).totalTokens + 4096, maxTokens: 4096 };
   const expected = fresh.notice(x.agent, options);
   const actual = resumed.notice(x.agent, options);
   for (const controller of [fresh, resumed]) {

@@ -1,10 +1,12 @@
 // Derived from Penro Loop v1.1.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 
+import { hostOf, isLocalHost } from "./plan.js";
+
 // [uncachedIn, cachedIn, output] per 1M
 
 /** Built-in reference cards: standard USD per million text tokens [input, cache read, output].
- * Host-supplied priceRates or cost always take precedence.
+ * For metered routes, host-supplied priceRates or cost take precedence.
  * DeepSeek uses off-peak rates. Pass actual host prices for unlisted models or other tiers.
  * https://developers.openai.com/api/docs/pricing
  * https://platform.claude.com/docs/en/about-claude/pricing
@@ -12,6 +14,7 @@
  * https://api-docs.deepseek.com/quick_start/pricing
  */
 const MODEL_CATALOG = {
+  "gpt-6.3-astra": { rates: [8, 0.4, 40] },
   "gpt-5.4": { rates: [2.5, 0.25, 15], pricingCliffTokens: 272000 },
   // DSH bundled pi-ai reference cards (zai, opencode-go, openrouter).
   "glm-5.3": { rates: [1.4, 0.26, 4.4] },
@@ -54,26 +57,73 @@ export function resolvePricingCliff(model) {
   const key = normalizeModelId(model);
   return Object.hasOwn(MODEL_CATALOG, key) ? MODEL_CATALOG[key].pricingCliffTokens : undefined;
 }
-export function resolvePriceRates(model, explicit, cost) {
-  const valid = (p) => p.length === 3 && p.every((n) => Number.isFinite(n) && n >= 0) && p[1] > 0 && p[0] >= p[1];
-  if (explicit) {
-    if (!valid(explicit)) throw Error("Invalid priceRates");
-    return [...explicit];
+
+export const LOCAL_COMPUTE_RATES = Object.freeze([10, 1, 25]);
+export const UNLISTED_CLOUD_RATES = Object.freeze([1, 0.05, 5]);
+
+const LOCAL_PROVIDERS = new Set([
+  "ollama", "lmstudio", "lm-studio", "vllm", "llama.cpp", "llamacpp", "mlx", "sglang",
+  "localai", "jan", "koboldcpp", "exo", "tabby", "strata", "local",
+]);
+
+export function isLocalProviderId(provider) {
+  return typeof provider === "string" && LOCAL_PROVIDERS.has(provider.trim().toLowerCase());
+}
+
+export function isLocalEndpointUrl(baseUrl) {
+  const raw = String(baseUrl || "").trim();
+  if (!raw) return false;
+  if (/^(?:unix|socket):/i.test(raw)) return true;
+  // A bridge URI describes its transport, not the model's HTTP endpoint.
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) && !/^https?:/i.test(raw)) return false;
+  const host = hostOf(raw).replace(/\.$/, "");
+  return !!host && (isLocalProviderId(host) || isLocalHost(host));
+}
+
+export function isZeroCostCard(cost) {
+  return !!cost && cost.input === 0 && cost.output === 0 && (cost.cacheRead ?? 0) === 0;
+}
+
+function referenceCard(model) {
+  const key = normalizeModelId(model);
+  if (Object.hasOwn(MODEL_CATALOG, key)) return MODEL_CATALOG[key];
+  if (/^gemini-4-./.test(key)) return MODEL_CATALOG[key.includes("flash") ? "gemini-4-flash" : "gemini-4-pro"];
+  if (/^(?:tencent-)?hy4\b/.test(key)) return MODEL_CATALOG.hy4;
+}
+
+const positiveRates = p => Array.isArray(p) && p.length === 3 &&
+  Number.isFinite(p[0]) && Number.isFinite(p[1]) && Number.isFinite(p[2]) &&
+  p[0] > 0 && p[0] >= p[1] && p[1] >= 0 && p[2] >= 0;
+const zeroRates = p => Array.isArray(p) && p.length === 3 && p[0] === 0 && p[1] === 0 && p[2] === 0;
+
+function localSignal(route) {
+  return route && (route.engine === "local" || route.transport === "local" ||
+    isLocalProviderId(route.provider) || isZeroCostCard(route.cost) || zeroRates(route.priceRates) ||
+    zeroRates(route.explicitRates) || [route.baseUrl, route.baseURL, route.endpoint, route.url].some(isLocalEndpointUrl));
+}
+
+export function resolveBillingRegime(route = {}, sources = []) {
+  const { billingMode, cost, model, explicitRates = route.priceRates } = route;
+  if (billingMode === "local" || billingMode === "free") return "local";
+  if (billingMode === "flat" || billingMode === "subscription") return "flat";
+  if (billingMode !== "metered" && (localSignal(route) || sources.some(localSignal))) return "local";
+  const priced = Number.isFinite(cost?.input) && cost.input > 0;
+  return positiveRates(explicitRates) || priced || referenceCard(model) ? "known_cloud" : "unlisted_cloud";
+}
+
+export function resolvePriceRates(model, explicit, cost, options = {}) {
+  const regime = options.regime ?? resolveBillingRegime({ ...options, model, explicitRates: explicit, cost });
+  if (regime === "local" || regime === "flat") return [...LOCAL_COMPUTE_RATES];
+  const card = referenceCard(model);
+  const ratio = card ? card.rates[1] / card.rates[0] : 0.05;
+  const priced = ([input, cached, output]) => [input, cached || ratio * input, output];
+  if (explicit != null && !zeroRates(explicit)) {
+    if (!positiveRates(explicit)) throw Error("Invalid priceRates");
+    return priced(explicit);
   }
   if (cost) {
     const host = [cost.input, cost.cacheRead, cost.output];
-    if (valid(host)) return host;
+    if (positiveRates(host)) return priced(host);
   }
-  const key = normalizeModelId(model);
-
-  // Only for models lacking exact cards. These are family estimates for
-  // decisions, never billed rates. Explicit and host prices take precedence.
-  const proxy = /^gemini-4-./.test(key) ? (key.includes("flash") ? "gemini-4-flash" : "gemini-4-pro")
-    : /^step-5\b/.test(key)
-    ? "step-3.7-flash"
-    : /^(?:tencent-)?hy4\b/.test(key)
-      ? "hy4"
-      : undefined;
-  const card = Object.hasOwn(MODEL_CATALOG, key) ? MODEL_CATALOG[key] : MODEL_CATALOG[proxy];
-  return card ? [...card.rates] : [10, 1, 50];
+  return [...(card?.rates ?? UNLISTED_CLOUD_RATES)];
 }

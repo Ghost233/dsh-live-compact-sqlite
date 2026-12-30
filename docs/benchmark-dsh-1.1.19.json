@@ -1367,12 +1367,12 @@
     }
   ],
   "supplementalModels": {
-    "step5": {
-      "displayName": "STEP-5",
+    "modelA": {
+      "displayName": "modelA",
       "role": "supplemental",
       "route": {
         "provider": "stepfun-plan",
-        "model": "step-5",
+        "model": "modelA",
         "contextWindow": 1000000,
         "maxTokens": 16384
       },
@@ -3643,7 +3643,7 @@
   "threeModelAggregate": {
     "models": [
       "glm-5.3-flash",
-      "step-5",
+      "modelA",
       "hy4-flash"
     ],
     "v1.1.19PluginMaintenance": {

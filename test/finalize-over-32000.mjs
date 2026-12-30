@@ -170,7 +170,7 @@ async function finalize(f, { Engine = SpineCompactionEngine, engine = "cloud", d
   ctx.sessions = { flush: async () => {} };
   ctx.logger = { info() {}, debug() {}, warn: (text) => warnings.push(text) };
   ctx.llm = new Proxy({}, { get() { throw new Error("model calls forbidden"); } });
-  const instance = new Engine(ctx.isolate("compaction"), { auto: false });
+  const instance = new Engine(ctx.isolate("compaction"), { auto: false, minTokens: 20000, penroUsableWindow: f.windowCap });
   instance.engineFor = () => ({ engine, source: "fixture" });
   // Simulate live capture before the first restart cursor is persisted.
   for (const event of f.session.snapshotEvents()) {
@@ -216,6 +216,7 @@ try {
 
   await check("T2 cloud drain cuts the newest legal long log without touching cards or newest round", async () => {
     const f = fixture({ oldTokens: 14500, smallTokens: 2500, recentText: numberedLog() });
+    f.windowCap = f.measure().totalTokens + 2000;
     assert.equal(f.measure().totalTokens > RAIL_TOKENS, true);
     const protectedSeqs = f.session.surface.nodes.filter((seq) => !f.smallRound.includes(seq));
     const originals = new Map(protectedSeqs.map((seq) => [seq, JSON.stringify(f.session.eventAt(seq))]));
@@ -254,6 +255,7 @@ try {
   await check("T4 measured total at or below 32000 does not cut even with a legal long log", async () => {
     for (const totalTokens of [RAIL_TOKENS - 1, RAIL_TOKENS]) {
       const f = fixture({ oldTokens: 14500, smallTokens: 2500, recentText: numberedLog() });
+    f.windowCap = f.measure().totalTokens + 2000;
       const actual = f.measure;
       f.measure = () => ({ ...actual(), totalTokens });
       const before = snapshot(f);

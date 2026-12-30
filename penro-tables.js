@@ -169,8 +169,8 @@ function isTable(event) {
   const partial = footer > 0 && (tail.slice(0, footer).endsWith(incomplete) ||
     tail.slice(0, footer).endsWith("[incomplete large result: read the original before using omitted rows]"));
   const yes = partial || (Array.isArray(content) && content.some(b => b.type === "text" && typeof b.text === "string" &&
-    (b.text.startsWith(coverage) || (b.text.includes("\n[Live Compact ingress preview: ") &&
-      b.text.includes("\n" + coverage)) || scan(terminal && b === content.at(-1) ? terminal.body : b.text))));
+    ((footer > 0 && (b.text.startsWith(coverage) || b.text.includes("\n" + coverage))) ||
+      scan(terminal && b === content.at(-1) ? terminal.body : b.text))));
   classified.set(event, yes);
   return yes;
 }

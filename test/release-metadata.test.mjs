@@ -139,6 +139,8 @@ test("the clean-install lock declares the real regression modules and matches re
   assert.equal(typeof loader.Group, "function");
   assert.equal(typeof include.default, "function");
   assert.ok(manifest.scripts["test:gate"].includes("npm run test:metadata133"));
+  assert.ok(manifest.scripts["test:gate"].includes("test/economics-regimes-and-246.test.mjs"));
+  assert.ok(manifest.files.includes("README.en.md"));
   assert.ok(!manifest.scripts["test:release133"].includes("release-metadata"),
     "packed-package CI must not require source-only workflow files");
 });
@@ -153,20 +155,24 @@ test("public installation examples match this release and omit private fixture r
   assert.ok(readme.startsWith(`## ${manifest.version} · 上游 v${upstreamVersion}`));
   assert.ok(readme.includes(`当前同步上游 **${upstreamVersion}**`));
   assert.ok(readme.includes("当前 **`" + manifest.version + "`** 基于上游 `" + upstreamVersion + "`"));
-  const asset = `/releases/download/v${manifest.version}/dsh-live-compact-${manifest.version}.tgz`;
+  const downloadVersion = readme.match(/下载链接仍指向已发布的 (\d+\.\d+\.\d+)/)?.[1] ?? manifest.version;
+  const asset = `/releases/download/v${downloadVersion}/dsh-live-compact-${downloadVersion}.tgz`;
   assert.equal(readme.split(asset).length - 1, 2);
-  assert.ok(readme.includes("按下方上游官方说明安装 `dsh-live-compact@" + upstreamVersion + "`"));
-  const currentRow = readme.split("\n").find((line) => line.startsWith("| **DSH Live Compact**"));
-  assert.ok(currentRow?.includes("`v" + upstreamVersion + "`"), "current version table");
-  assert.ok(currentRow.includes("dsh-live-compact@" + upstreamVersion));
-  const installation = readme.match(/^## 安装\n([\s\S]*?)(?=^## |$(?![\s\S]))/m)?.[1];
-  assert.ok(installation?.includes("dsh-live-compact@" + upstreamVersion), "current installation section");
-  for (const match of installation.matchAll(/dsh-live-compact@(\d+\.\d+\.\d+)/g)) {
-    assert.equal(match[1], upstreamVersion, "current README installation version");
+  const install = "dsh plugin --profile web add dsh-live-compact";
+  for (const [path, heading] of [["README.md", "安装"], ["README.en.md", "Installation"]]) {
+    const readme = read(path).split("以下为**上游文档原文**").pop().trim().replaceAll("\r\n", "\n");
+    assert.ok(readme.split("\n").find(line => line.startsWith("# ")).endsWith(" v" + upstreamVersion), path + " current title");
+    const row = readme.split("\n").find(line => line.startsWith("| **DSH Live Compact**"));
+    assert.ok(row?.includes("`v" + upstreamVersion + "`"), path + " current version table");
+    assert.ok(row.includes("`" + install + "`"), path + " family installation command");
+    const section = readme.split(/^## /m).find(part => part.startsWith(heading + "\n"));
+    assert.ok(section?.split("\n").includes(install), path + " unpinned web installation command");
+    assert.doesNotMatch(readme, /\bdsh-live-compact@/, path + " must not pin the package");
   }
+  assert.equal(read("CHANGELOG.md").match(/^## (\S+)/m)?.[1], upstreamVersion, "latest changelog version");
   const privateRoute = ["gpt", "6.3", "astra"].join("-");
   const localPrefix = ["", "Users", ""].join("/");
-  for (const path of ["README.md", "test/automatic-ownership.test.mjs", ".github/workflows/publish.yml",
+  for (const path of ["README.md", "README.en.md", "test/automatic-ownership.test.mjs", ".github/workflows/publish.yml",
     "package.json", "package-lock.json", "test/ci.py"]) {
     const text = read(path);
     assert.ok(!text.includes(privateRoute), "private route in " + path);

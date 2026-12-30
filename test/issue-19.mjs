@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
-import { DEFAULTS } from "../settings.js";
+import { DEFAULTS, cutSettings } from "../settings.js";
+import { effectiveCutSettings } from "../index.js";
 import { cutCrossesNewerCheckpoint, cutLongReadRound, keptToolRounds, selectCutIndexes } from "../plan.js";
 import { drainRewrite } from "../shadow.js";
 
@@ -13,7 +14,7 @@ const round = (tokens) => ({ type: "tool", tokens, checkpoint: false, balancedAf
 const card = () => ({ type: "other", tokens: 200, checkpoint: true, balancedAfter: true, balancedBefore: true });
 
 test("issue 19 constants stay on the published lines", () => {
-  assert.equal(DEFAULTS.bigGate, 650000);
+  assert.equal(effectiveCutSettings(cutSettings({}, {}), 838860, 16000, true).bigGate, 838860);
   assert.equal(DEFAULTS.chunkMin, 1000);
   assert.equal(DEFAULTS.keepRoundTokens, 32000);
   assert.match(indexSource, /const URGENT_TOKENS = 48000/);

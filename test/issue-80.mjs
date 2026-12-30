@@ -63,15 +63,24 @@ function turnEnd(f, turn) {
   f.add("turn/end", { turn, reason: { kind: "completed" } }, 0, {});
 }
 
+function addProtectedTurn(f, turn) {
+  f.add("turn/start", { turn }, 0, {});
+  f.user("Keep the preceding task intact.");
+  turnEnd(f, turn);
+}
+
 function addRecentTurn(f, extraTokens = 0) {
   turnEnd(f, 1);
-  f.add("turn/start", { turn: 2 }, 0, {});
+  // Recovery and rotation fixtures need a completed phase older than both
+  // protected turns, even after a first cut brings us below pressure.
+  addProtectedTurn(f, 2);
+  f.add("turn/start", { turn: 3 }, 0, {});
   const recent = [f.user("Keep this current task intact.")];
   if (extraTokens) recent.push(...f.round("current-work", {
-    tokens: extraTokens, turn: 2, text: "INFO current diagnostic entry.\n".repeat(90),
+    tokens: extraTokens, turn: 3, text: "INFO current diagnostic entry.\n".repeat(90),
   }));
-  for (let index = 0; index < 3; index++) recent.push(...f.round(`recent-${index}`, { turn: 2 }));
-  turnEnd(f, 2);
+  for (let index = 0; index < 3; index++) recent.push(...f.round(`recent-${index}`, { turn: 3 }));
+  turnEnd(f, 3);
   return recent;
 }
 
@@ -92,7 +101,7 @@ for (const { name, allowCut, closedTurn, longTokens, baseURL, missingBackup, old
       longLast: !olderTail,
       long: { name: "shell", text: oldText, tokens: longTokens },
     }));
-    route(f, baseURL ? { baseURL } : {});
+    route(f, { contextWindow: 400000, ...(baseURL && { baseURL }) });
     if (closedTurn) turnEnd(f, 1);
     const turn = closedTurn ? 2 : 1;
     if (closedTurn) f.add("turn/start", { turn }, 0, {});
@@ -105,7 +114,7 @@ for (const { name, allowCut, closedTurn, longTokens, baseURL, missingBackup, old
     t.after(() => {
       if (savedEngine !== undefined) process.env.SPINE_ENGINE = savedEngine;
     });
-    const { engine } = h.engine();
+    const { engine } = h.engine({ penroUsableWindow: 285000 });
     engine.engineFor = SpineCompactionEngine.prototype.engineFor;
     engine.listedProviders = () => [{ id: provider, apiKeyEnv: "UNUSED_ISSUE80_KEY", visibleModels: [model] }];
     engine.providerLayers = () => [];
@@ -490,6 +499,7 @@ test("a canceled second historical cut preserves the first checkpoint recovery f
   const h = runtime(t);
   const f = h.use(fixture({ totalTokens: 18000, long: { name: "shell", tokens: 129721 } }));
   const second = f.round("second-large", { tokens: 129721, text: "INFO Second large diagnostic.\n".repeat(500) });
+  route(f, { contextWindow: 400000 });
   addRecentTurn(f);
   const { engine } = h.engine({}, "local");
   const stop = new AbortController();
@@ -582,6 +592,7 @@ test("changing a configured endpoint escapes the old pressure delay", async (t) 
 test("ongoing historical drain continues below the urgent entry threshold", async (t) => {
   const h = runtime(t);
   const f = h.use(fixture({ totalTokens: 9000, long: { name: "shell", tokens: 129721 } }));
+  route(f, { contextWindow: 262144 });
   const second = f.round("second-large", { tokens: 35000 });
   const recent = addRecentTurn(f, 1100);
   const { engine } = h.engine({}, "local");
@@ -659,10 +670,11 @@ test("committing a historical cut preserves the earlier ordinary checkpoint back
     turn: 2, tokens: 129721, text: "INFO Historical diagnostic entry.\n".repeat(350),
   });
   turnEnd(f, 2);
-  f.add("turn/start", { turn: 3 }, 0, {});
+  addProtectedTurn(f, 3);
+  f.add("turn/start", { turn: 4 }, 0, {});
   f.user("Continue the current task.");
-  for (let n = 0; n < 3; n++) f.round(`active-${n}`, { turn: 3 });
-  turnEnd(f, 3);
+  for (let n = 0; n < 3; n++) f.round(`active-${n}`, { turn: 4 });
+  turnEnd(f, 4);
   h.capture(engine, f);
   forceCutRotation(t, h, engine);
 
@@ -1020,10 +1032,11 @@ for (const crashLeftover of [false, true]) {
     const retryText = "RETRY_CUT_ORIGINAL_PAYLOAD\n".repeat(280);
     const targetRound = f.round("retry-target", { turn: 2, tokens: 129721, text: retryText });
     turnEnd(f, 2);
-    f.add("turn/start", { turn: 3 }, 0, {});
+    addProtectedTurn(f, 3);
+    f.add("turn/start", { turn: 4 }, 0, {});
     f.user("Keep latest turn intact.");
-    for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 3 });
-    turnEnd(f, 3);
+    for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 4 });
+    turnEnd(f, 4);
 
     const { engine } = h.engine({ cooldownMs: 0 }, "local");
     h.capture(engine, f);
@@ -1166,10 +1179,11 @@ test("failed sessions.flush keeps .pending sidecar so reopening a durable legacy
     const retryText = "FLUSH_ORPHAN_PAYLOAD\n".repeat(280);
     const targetRound = f.round("flush-target", { turn: 2, tokens: 129721, text: retryText });
     turnEnd(f, 2);
-    f.add("turn/start", { turn: 3 }, 0, {});
+    addProtectedTurn(f, 3);
+    f.add("turn/start", { turn: 4 }, 0, {});
     f.user("Keep latest turn intact.");
-    for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 3 });
-    turnEnd(f, 3);
+    for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 4 });
+    turnEnd(f, 4);
     return { f, retryText, targetRound };
   };
   const sessionId = "legacy-flush-crash";
@@ -1372,10 +1386,11 @@ test("concurrent official summary decision rotation preserves an in-flight pendi
   f.user("Continue after legacy checkpoint.");
   const targetRound = f.round("concurrent-target", { turn: 2, tokens: 129721, text: "LIVE_PENDING_CUT_BODY\n".repeat(200) });
   turnEnd(f, 2);
-  f.add("turn/start", { turn: 3 }, 0, {});
+  addProtectedTurn(f, 3);
+  f.add("turn/start", { turn: 4 }, 0, {});
   f.user("Keep latest turn intact.");
-  for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 3 });
-  turnEnd(f, 3);
+  for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 4 });
+  turnEnd(f, 4);
 
   const { engine } = h.engine({ cooldownMs: 0 }, "local");
   h.capture(engine, f);
@@ -1659,10 +1674,11 @@ test("two engines sharing a session preserve Engine 1's live local cut during En
   f.user("Continue after legacy checkpoint.");
   const targetRound = f.round("two-engine-target", { turn: 2, tokens: 129721, text: "ENGINE1_LIVE_LOCAL_CUT\n".repeat(200) });
   turnEnd(f, 2);
-  f.add("turn/start", { turn: 3 }, 0, {});
+  addProtectedTurn(f, 3);
+  f.add("turn/start", { turn: 4 }, 0, {});
   f.user("Keep latest turn intact.");
-  for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 3 });
-  turnEnd(f, 3);
+  for (let i = 0; i < 3; i++) f.round(`tail-${i}`, { turn: 4 });
+  turnEnd(f, 4);
 
   const { engine: engine1 } = h.engine({ cooldownMs: 0 }, "local");
   const { engine: engine2 } = h.engine({ cooldownMs: 0 }, "local");
@@ -3476,24 +3492,30 @@ test("Round 13 invariants: unreadable meta never unlinks or rebinds, ENOENT/2-li
     let contended = false;
     let landed = false;
     const origLink2 = fs.linkSync;
-    // On NTFS the pre-open lstat observes absence first.
-    const metaLookup = process.platform === "win32" ? "lstatSync" : "openSync";
-    const origOpen2 = fs[metaLookup];
+    const origOpen2 = fs.openSync;
+    const publishMeta = () => writeFileSync(meta2,
+      JSON.stringify({ toolCallId: id2, bytes: helper2.bytes, sha256: helper2.sha256 }), { flag: "wx", mode: 0o600 });
     const linkRace = t.mock.method(fs, "linkSync", (src, dst) => {
       if (!contended && String(dst).endsWith(rawName(id2))) {
+        writeFileSync(raw2, body2, { flag: "wx", mode: 0o600 });
+        // Both names must survive the publication and Windows ACL probes
+        // for this race to exercise the descriptor open itself.
+        publishMeta();
         contended = true;
-        writeFileSync(raw2, body2, { mode: 0o600 });
       }
       return origLink2(src, dst);
     });
-    const openRace = t.mock.method(fs, metaLookup, (p, ...args) => {
-      if (contended && !landed && String(p).endsWith(`${rawName(id2)}.meta.json`) &&
-          (process.platform !== "win32" || new Error().stack.includes("readExistingSafe"))) {
+    const openRace = t.mock.method(fs, "openSync", (p, ...args) => {
+      if (!contended || landed || !String(p).endsWith(`${rawName(id2)}.meta.json`))
+        return origOpen2(p, ...args);
+      unlinkSync(meta2);
+      try { return origOpen2(p, ...args); }
+      catch (error) {
+        assert.equal(error.code, "ENOENT");
         landed = true;
-        writeFileSync(meta2, JSON.stringify({ toolCallId: id2, bytes: helper2.bytes, sha256: helper2.sha256 }), { mode: 0o600 });
-        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+        publishMeta();
+        throw error;
       }
-      return origOpen2.call(fs, p, ...args);
     });
     syncBuiltinESMExports();
     unlinkSync(lockFile);
@@ -3508,7 +3530,7 @@ test("Round 13 invariants: unreadable meta never unlinks or rebinds, ENOENT/2-li
     assert.equal(contended, true);
     assert.equal(landed, true);
     assert.equal(enoentFirst.ok, false);
-    assert.equal(enoentFirst.reason, "missing-meta", "readFileSync ENOENT must never be misclassified as bad-meta even if meta lands right after");
+    assert.equal(enoentFirst.reason, "missing-meta", "ENOENT must never be misclassified as bad-meta even if meta lands right after");
     assert.equal(enoentFirst.retryable, true);
     assert.equal(engine.captureOne(f.session, ev2).ok, true, "retry after ENOENT race must succeed");
   } finally {
@@ -4652,14 +4674,10 @@ test("Round 18 invariants: linkless partial-write keeps peer-pinned prefix, Wind
   //    it must queue retry and schedule maintenance retry instead!
   const h5 = runtime(t);
   const f5 = h5.use(fixture({ totalTokens: 155000, long: { name: "shell", tokens: 80000 } }));
-  route(f5);
+  route(f5, { contextWindow: 400000 });
   // Add a second large historical round after the first, then a new turn with recent rounds.
   f5.round("second-old", { tokens: 50000, turn: 1, text: "SECOND_OLD_LOG\n".repeat(400) });
-  turnEnd(f5, 1);
-  f5.add("turn/start", { turn: 2 }, 0, {});
-  f5.user("Continue current work.");
-  for (let i = 0; i < 3; i += 1) f5.round(`recent-${i}`, { turn: 2 });
-  turnEnd(f5, 2);
+  addRecentTurn(f5);
   const { engine: eng5 } = h5.engine({}, "local");
   h5.capture(eng5, f5);
   let scheduledRetries5 = 0;
@@ -4977,13 +4995,9 @@ test("Round 19 invariants: linkless forbids prefix adoption & rolls back short w
   //    MUST STILL block committing a later checkpoint instead of falling through and stranding it behind the floor!
   const h5 = runtime(t);
   const f5 = h5.use(fixture({ totalTokens: 155000, long: { name: "shell", tokens: 80000 } }));
-  route(f5);
+  route(f5, { contextWindow: 400000 });
   f5.round("second-old", { tokens: 50000, turn: 1, text: "SECOND_OLD_EXHAUST\n".repeat(400) });
-  turnEnd(f5, 1);
-  f5.add("turn/start", { turn: 2 }, 0, {});
-  f5.user("Continue.");
-  for (let i = 0; i < 3; i += 1) f5.round(`recent-${i}`, { turn: 2 });
-  turnEnd(f5, 2);
+  addRecentTurn(f5);
   const { engine: eng5 } = h5.engine({}, "local");
   h5.capture(eng5, f5);
   const st5 = eng5.stateFor(f5.agent());

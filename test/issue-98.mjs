@@ -451,7 +451,8 @@ test("0.3 system messages are a hard floor at selection and commit", async (t) =
 });
 for (const dynamic of [true, false])
   test("prompt " + dynamic, async (t) => {
-    const x = await setup(t);
+    // Price the same admitted batch with and without the dynamic prompt.
+    const x = await setup(t, { minTokens: 48000 });
     x.round("a", 800);
     x.round("b", 800);
     const head = x.session.surface.nodes[0];
@@ -766,7 +767,7 @@ test("mounted121: real loader upgrades a cached 1.1.23-shaped preset-ptc provide
   const tool = (tools.getRegistration ?? tools.registered).call(tools, "live_compact_context", p.agent);
   assert.ok(tool);
   const args = { action: "find", queries: ["test request"] };
-  await assert.rejects(tool.execute(args, { agent: p.agent, signal: x.signal }), /No active Live Compact session/);
+  await assert.rejects(tool.execute(args, { agent: p.agent, signal: x.signal }), /other-compaction-engine/);
   await settle102();
   p.clean();
   const engine = p.group.ctx.get("compaction");

@@ -530,10 +530,10 @@ test("latest: pagination has the same economic decision as a single read", async
   const c = x.controller();
   const target = "fold:ab43e782-d37c-4df6-a37a-e86db54479e9";
   archive(x.engine, x.agent, target, "one\ntwo\nthree\nfour", { catalog: "index" });
-  const nodes = [{ id: "a", kind: "work", tokens: 5500, complete: true },
+  const nodes = [{ id: "a", kind: "work", tokens: 15000, complete: true },
     { id: "u", kind: "user", tokens: 100, complete: true }];
-  async function firstNotice(limit, preset = "latest", pressure = 30000) {
-    c.policy = new PolicyController({ usableWindow: 200000, rates: [1, 1, 1], lambda: 2, preset });
+  async function firstNotice(limit, preset = "latest", pressure = 45000) {
+    c.policy = new PolicyController({ usableWindow: 200000, rates: [1, 1, 1], explicitPriceRates: true, lambda: 2, preset });
     c.observe({ type: "turn/start" }, x.session);
     if (limit) {
       const lines = [];
@@ -672,4 +672,19 @@ test("v1.3 failed PTC archive reads remain pending until one successful read", a
     assert.equal(c.pending.has(target), failed, id);
     assert.equal(outcomes, failed ? 0 : 1, id);
   }
+});
+
+test("#229 optional hit cannot shorten the normal 8000-column page or split a surrogate", async t => {
+  const { readArchive } = await import("../penro-vault.js");
+  const x = await setup(t);
+  x.begin();
+  const target = "ingress:columns";
+  archive(x.engine, x.agent, target, "🚀abc" + "x".repeat(18000) + "needle");
+  const estimate = text => text.length * 3900 / 8170;
+  const plain = readArchive(x.session, { target }, estimate);
+  const found = readArchive(x.session, { target, query: "needle" }, estimate);
+  assert.equal(plain.nextColumn, 8000);
+  assert.equal(found.nextColumn, plain.nextColumn);
+  assert.deepEqual(found.lines, plain.lines);
+  assert.throws(() => readArchive(x.session, { target, column: 1 }, estimate), /unavailable/);
 });

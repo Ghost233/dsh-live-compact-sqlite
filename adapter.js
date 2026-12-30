@@ -115,22 +115,24 @@ export function agentLoopMarkers(packages, fallback, logger) {
     const root = pathToFileURL(join(dir, "cordis.yml")).href;
     const loop = packages.packageOf("@deepseek-ai/dsh-agent-loop", root);
     if (typeof loop?.manifestPath !== "string" || !isAbsolute(loop.manifestPath)) return fallback;
-    // DSH can return the profile peer from its ESM cache before a Node
-    // resolve hook runs. Preserve the host manifest path spelling first (so
-    // Windows 8.3 short paths match the host's ESM module key) and fall back
-    // to its physical path for workspace symlinks whose peer sits above it.
-    let fromLoop = createRequire(loop.manifestPath);
-    let entry;
-    try {
-      entry = fromLoop.resolve("@deepseek-ai/dsh-llm", { conditions: new Set(["node", "import"]) });
-    } catch {
-      fromLoop = createRequire(realpathSync(loop.manifestPath));
-      entry = fromLoop.resolve("@deepseek-ai/dsh-llm", { conditions: new Set(["node", "import"]) });
+    // Both parents can resolve different ESM instances. Keep each brand
+    // paired with its own writer, including the logical Windows spelling.
+    const manifests = new Set([loop.manifestPath]);
+    try { manifests.add(realpathSync(loop.manifestPath)); } catch {}
+    const peers = new Map();
+    for (const manifest of manifests) {
+      try {
+        const fromLoop = createRequire(manifest);
+        const entry = fromLoop.resolve("@deepseek-ai/dsh-llm", { conditions: new Set(["node", "import"]) });
+        if (peers.has(entry)) continue;
+        const { isAgentLoopRequest, markAgentLoopRequest } = fromLoop(entry);
+        if (typeof isAgentLoopRequest === "function" && typeof markAgentLoopRequest === "function")
+          peers.set(entry, { isAgentLoopRequest, markAgentLoopRequest });
+      } catch { /* The other parent may still supply a complete pair. */ }
     }
-    const { isAgentLoopRequest, markAgentLoopRequest } = fromLoop(entry);
-    if (typeof isAgentLoopRequest !== "function" || typeof markAgentLoopRequest !== "function")
-      throw Error("missing Agent Loop request markers");
-    return { isAgentLoopRequest, markAgentLoopRequest };
+    if (!peers.size) throw Error("missing Agent Loop request markers");
+    const pairs = [...peers.values()];
+    return pairs.length === 1 ? pairs[0] : { ...pairs[0], pairs };
   } catch (error) {
     logger?.warn?.("Live Compact: Agent Loop markers unavailable; keeping the original identity check (" +
       (error?.code ?? "unavailable") + ")");

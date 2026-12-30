@@ -94,7 +94,8 @@ test("precise query: a hit after 220k characters is visible on the first page wi
     assert.ok(++guard < 60, "plain pagination must not loop");
   }
   assert.equal(plainChunks.map((r) => r.text).join(""), line);
-  const at = line.length - 17;
+  const at = line.length - 18;
+  await assert.rejects(x.context({ action: "read", target, column: at + 1 }), /unavailable/);
   const explicit = await x.context({ action: "read", target, column: at });
   assert.equal(explicit.lines[0].text, line.slice(at));
   assert.equal("column" in explicit.lines[0], false);

@@ -30,7 +30,9 @@ test("#162 Gemini aliases use family estimates only when host pricing is absent"
 });
 
 async function batch(t, { provider = "antigravity", config, usage, interrupted, window = 1000000, tail = 6500, prior = 11000, growth = 0, extraBetween = null } = {}) {
-  const x = await setup(t, config);
+  // Isolate the rewrite guard on an admitted metered batch, including
+  // local-transport proxies and the explicit no-budget scenario.
+  const x = await setup(t, { auto: true, minTokens: 20000, billingMode: "metered", ...config });
   delete x.engine.engineFor;
   Object.assign(x.agent.options, { provider, model: "gemini-helium", maxTokens: 8192 });
   x.begin("prior context\n".repeat(prior));
@@ -48,7 +50,15 @@ async function batch(t, { provider = "antigravity", config, usage, interrupted, 
   const writes = t.mock.method(x.engine, "saveShadowBodyAsync");
   await x.engine.finishTurn(x.agent, events, { skipCapture: true });
   const engine = rows.find(r => r.phase === "engine");
-  assert.ok(engine);
+  const above = rows.find(r => r.reason === "above-big-gate");
+  if (above) {
+    assert.equal(above.usableWindow, above.bigGate);
+    assert.ok(above.totalTokens >= above.bigGate);
+    assert.deepEqual([...x.session.surface.nodes], before);
+    assert.equal(writes.mock.callCount(), 0);
+    return { above };
+  }
+  assert.ok(engine, JSON.stringify(rows));
   assert.equal(x.engine.engineFor(x.agent).engine, engine.engine);
   const skip = rows.find(r => r.reason === "turn-end-low-gain");
   if (skip) {
@@ -86,8 +96,12 @@ test("#162 explicit floor including zero and pressure take precedence over autom
     assert.ok((await batch(t, { config })).committed);
   }
   assert.ok((await batch(t, { config: { turnEndMinGain: 2000 } })).skip);
-  assert.ok((await batch(t, { window: 85000 })).committed);
-  assert.ok((await batch(t, { config: { thresholdRatio: 0.08 } })).committed);
+  // Pressure inside the budget lifts deferral. At or above the host
+  // limit the adaptive L2 gate leaves the operation to native compaction.
+  const near = await batch(t, { config: { thresholdRatio: 0.105 } });
+  assert.ok(near.committed);
+  assert.ok((await batch(t, { window: 85000 })).above);
+  assert.ok((await batch(t, { config: { thresholdRatio: 0.08 } })).above);
 });
 
 test("#162 without a route budget only non-urgent cached turns defer", async t => {
@@ -141,4 +155,44 @@ test("#162 rewrite ratio bound does not veto when residual tail can amortize the
   assert.equal(engine.maxRewriteRatio, 8);
   assert.equal(skip, undefined);
   assert.equal(committed, true);
+});
+
+test("#162 cache evidence is confined to the observed route and endpoint", async t => {
+  const x = await setup(t);
+  delete x.engine.engineFor;
+  const a = { provider: "private-a", model: "a", baseURL: "custom+ipc://a" };
+  let route = a;
+  x.engine.providerRoute = () => route;
+  const events = [{ type: "assistant/message", data: { usage: { cacheReadTokens: 12 }, message: { source: a } } }];
+  assert.equal(x.engine.engineFor(x.agent, events).source, "observed-cache");
+  for (const change of [{ provider: "private-b" }, { model: "b" }, { baseURL: "custom+ipc://b" }]) {
+    route = { ...a, ...change };
+    assert.equal(x.engine.engineFor(x.agent).engine, "local");
+    assert.equal(x.engine.engineFor(x.agent, events).engine, "local");
+  }
+  route = a;
+  assert.equal(x.engine.engineFor(x.agent).source, "observed-cache");
+});
+
+test("#162 endpoint-free history cannot borrow the lookup endpoint or override proven usage", async t => {
+  const x = await setup(t);
+  delete x.engine.engineFor;
+  const model = { provider: "private", model: "same" };
+  const a = { ...model, baseURL: "custom+ipc://a" }, b = { ...model, baseURL: "custom+ipc://b" };
+  const usage = { type: "assistant/message", data: { usage: { cacheReadTokens: 12 }, message: { source: model } } };
+  const events = [usage];
+  const lookup = route => {
+    x.engine.providerRoute = () => route;
+    return x.engine.engineFor(x.agent, events);
+  };
+  const unknown = { engine: "local", source: "unknown" };
+  assert.deepEqual(lookup(b), unknown);
+  assert.deepEqual(lookup(a), unknown);
+  assert.equal(lookup(model).source, "observed-cache");
+  events.push({ type: "request/header", data: { header: { config: a } } }, usage);
+  assert.deepEqual(lookup(b), unknown);
+  assert.equal(lookup(a).source, "observed-cache");
+  events.push({ type: "request/header", data: { header: { config: model } } }, usage);
+  assert.deepEqual(lookup(b), unknown);
+  assert.equal(lookup(a).source, "observed-cache");
 });

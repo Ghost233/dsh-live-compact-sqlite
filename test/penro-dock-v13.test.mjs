@@ -161,7 +161,9 @@ test("#190 resident sessions owned by another engine return a hidden status and 
     for (const action of ["freeze", "disable", "preset"]) {
       assert.equal((await dock.call("action", "POST", { sessionId, action, preset: "latest" })).code, 404);
     }
-    assert.equal((await dock.slash("status")).kind, "error");
+    const slash = await dock.slash("status");
+    assert.equal(slash.kind, "error");
+    assert.match(slash.text, /managed by another compaction engine.*other-compaction-engine/);
     assert.equal((await dock.slash("freeze")).kind, "error");
     assert.deepEqual(dock.counts(), { stateReads: 0, storageReads: 0 });
     const missing = await dock.call("status", "GET", undefined, { url: API + "status?sessionId=missing" });
@@ -1351,5 +1353,73 @@ test("the after-compaction reading is separate from cumulative cache and respond
     const section = all(client.tree(), n => n.props.className === "lc-after-compact")[0];
     assert.ok(textOf(section).includes(expected));
     assert.ok(textOf(client.tree()).includes("75%"));
+  }
+});
+
+test("one prefix panel separates an older first step, the latest native step and current order", async () => {
+  const client = await readyClient({ language: "zh", width: 280, portal: false });
+  await openPanel(client);
+  const usage = { cacheReadTokens: 0, measuredPromptTokens: 12157 };
+  const change = async (state, afterCompact, extra = {}) => textOf(await refreshPrefix(client,
+    { state: "absent" }, { firstStepPrefixEnabled: true, prefixOptimization: {
+      state, firstUsage: usage, instructions: true, skills: true }, afterCompact, ...extra }));
+  const original = await change("initial");
+  assert.match(original, /前缀缓存优化.*等待大压缩.*创建会话时.*未前置.*会话首步.*0%.*0 \/ 12,157/);
+  assert.doesNotMatch(original, /已接管/);
+  const pending = await change("pending", { state: "pending" });
+  assert.match(pending, /待下次请求.*最近大压缩后首步.*等待回复/);
+  const recent = { state: "observed", cacheReadTokens: 12544, measuredPromptTokens: 13244 };
+  const adopted = await change("adopted", recent);
+  assert.match(adopted, /压缩后已接管.*未前置.*当前前置内容.*工作区指令、技能目录.*0 \/ 12,157.*12,544 \/ 13,244/);
+  assert.equal(textOf(client.tree()).split("12,544 / 13,244").length, 2);
+  for (const [state, label] of [["waiting", "等待大压缩"], ["unchanged", "未找到稳定内容"], ["guarded", "保留原序"], ["paused","已暂停"]]) {
+    const current = await change(state, recent);
+    assert.ok(current.includes(label));
+    assert.doesNotMatch(current, /已接管|当前前置内容/);
+    assert.match(current, /12,544 \/ 13,244/);
+  }
+  const history = await change("adopted", recent, { readOnly: true });
+  assert.match(history, /历史记录/);
+  assert.doesNotMatch(history, /已接管/);
+  client.unmount();
+});
+
+test("the combined prefix display distinguishes missing data from zero, even with a high session rate", async () => {
+  const client = await readyClient({ language: "zh" });
+  await openPanel(client);
+  for (const missing of [{}, {cacheReadTokens: 7, measuredPromptTokens: 0}, {cacheReadTokens: 9, measuredPromptTokens: 8}]) {
+    const panel = await refreshPrefix(client, { state: "absent" }, {
+      firstStepPrefixEnabled: true, prefixOptimization: { state: "initial", firstUsage: missing },
+      afterCompact: { state: "observed", ...missing }, cacheReadTokens: 9840, measuredPromptTokens: 10000 });
+    assert.match(textOf(panel), /会话首步.*未上报.*最近大压缩后首步.*未上报/);
+    assert.doesNotMatch(textOf(panel), /%|9,840/);
+  }
+  const panel = await refreshPrefix(client, { state: "observed", skills: true, cacheReadTokens: 0, measuredPromptTokens: 500 },
+    { firstStepPrefixEnabled: true, prefixOptimization: {state: "initial"} });
+  assert.match(textOf(panel), /首轮已前置.*技能目录.*0%.*0 \/ 500/);
+  client.unmount();
+});
+
+test("a protected future route cannot overwrite observed first-step order before a native checkpoint", async () => {
+  for (const [language, first, protectedLabel] of [["zh", "首轮已前置", "保留原序"], ["en", "First step reordered", "Order protected"]]) {
+    const client = await readyClient({ language, width: 280, portal: false });
+    await openPanel(client);
+    const render = async extra => textOf(await refreshPrefix(client,
+      { state: "observed", instructions: true, cacheReadTokens: 11650, measuredPromptTokens: 12157 },
+      { firstStepPrefixEnabled: true, prefixOptimization: { state: "guarded" }, nativeCompactions: 0, afterCompact: undefined, ...extra }));
+    const initial = await render({});
+    assert.ok(initial.includes(first) && !initial.includes(protectedLabel));
+    assert.ok(initial.includes("11,650 / 12,157"));
+    const after = await render({ nativeCompactions: 1, afterCompact: { state: "observed" } });
+    assert.ok(after.includes(protectedLabel) && !after.includes(first));
+    assert.ok(after.includes("11,650 / 12,157"));
+    const replay = { state: "guarded", lastReordered: true, instructions: true, skills: true };
+    const reordered = await render({ nativeCompactions: 1, prefixOptimization: replay });
+    assert.match(reordered, language === "zh" ? /本次已前置.*本次前置内容.*后续请求将保留原序/ :
+      /Reordered.*Last prefix.*later requests will keep the original order/);
+    assert.doesNotMatch(reordered, /未移动大压缩后的内容|已接管|Order protected|This request requires/);
+    const frozen = await render({ frozen: true, prefixOptimization: replay });
+    assert.doesNotMatch(frozen, /本次已前置|Last prefix/);
+    client.unmount();
   }
 });

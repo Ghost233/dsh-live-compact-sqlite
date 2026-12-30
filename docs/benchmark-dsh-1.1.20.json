@@ -4,7 +4,7 @@
   "baseline": "1.1.19",
   "measuredCommit": "e37ceca084e10e71b09bd9b177e333a0dea97da2",
   "matched": {
-    "step5": {
+    "modelA": {
       "n": 20,
       "old": {
         "full": 16,
@@ -226,7 +226,7 @@
     }
   },
   "byTask": {
-    "step5": {
+    "modelA": {
       "1.1.19": [
         {
           "id": "webuniverse-11057",
@@ -3312,7 +3312,7 @@
     }
   },
   "midTurn": {
-    "step5": {
+    "modelA": {
       "count": 8,
       "saved": 179710,
       "difference": 173915,
@@ -3355,7 +3355,7 @@
   },
   "receipts": [
     {
-      "model": "step5",
+      "model": "modelA",
       "id": "webuniverse-11860",
       "step": 13,
       "saved": 13418,
@@ -3373,7 +3373,7 @@
       "afterResponseTotal": 36386
     },
     {
-      "model": "step5",
+      "model": "modelA",
       "id": "webuniverse-11860",
       "step": 61,
       "saved": 23724,
@@ -3391,7 +3391,7 @@
       "afterResponseTotal": 42453
     },
     {
-      "model": "step5",
+      "model": "modelA",
       "id": "webuniverse-11860",
       "step": 75,
       "saved": 20974,
@@ -3409,7 +3409,7 @@
       "afterResponseTotal": 49563
     },
     {
-      "model": "step5",
+      "model": "modelA",
       "id": "webuniverse-11860",
       "step": 102,
       "saved": 28118,
@@ -3427,7 +3427,7 @@
       "afterResponseTotal": 53863
     },
     {
-      "model": "step5",
+      "model": "modelA",
       "id": "webuniverse-00841",
       "step": 22,
       "saved": 26913,
@@ -3445,7 +3445,7 @@
       "afterResponseTotal": 39376
     },
     {
-      "model": "step5",
+      "model": "modelA",
       "id": "webuniverse-11099",
       "step": 62,
       "saved": 28708,
@@ -3463,7 +3463,7 @@
       "afterResponseTotal": 37035
     },
     {
-      "model": "step5",
+      "model": "modelA",
       "id": "webuniverse-14033",
       "step": 23,
       "saved": 16033,
@@ -3481,7 +3481,7 @@
       "afterResponseTotal": 35216
     },
     {
-      "model": "step5",
+      "model": "modelA",
       "id": "webuniverse-08083",
       "step": 42,
       "saved": 21822,
@@ -3716,12 +3716,12 @@
     }
   ],
   "completeArmsPositive": [
-    "step5",
+    "modelA",
     "hy4flash",
     "glm53"
   ],
   "checkChanges": {
-    "step5": [
+    "modelA": [
       {
         "task": "webuniverse-00732",
         "gained": [
@@ -3867,8 +3867,8 @@
   },
   "versions": {
     "released": {
-      "step5": {
-        "arm": "step5",
+      "modelA": {
+        "arm": "modelA",
         "commit": "84f257f35912bb99a420e874a85f706a46f58150",
         "tree": "d8b1afc99ce5a267904422f20ab133cff5988e9c",
         "archiveSHA256": "d5e36d343a5f0d6baaad7d2f45d311f60ee83dd731df2558137f5a9d9053dea5",
@@ -4076,8 +4076,8 @@
       }
     },
     "unthrottled": {
-      "step5": {
-        "arm": "step5",
+      "modelA": {
+        "arm": "modelA",
         "commit": "0b9c77aa6e12f8a8ca14213c5e23e2a49db256e4",
         "tree": "a9a8a0ce918ae39f7de4b1c17e174f4c36ba399d",
         "archiveSHA256": "49c559dcaf5135aa81a2d55874ff402b2a576596f3e01994eb52b7d69ee16a00",
@@ -4285,8 +4285,8 @@
       }
     },
     "budget": {
-      "step5": {
-        "arm": "step5",
+      "modelA": {
+        "arm": "modelA",
         "commit": "a0266e309eb566f6bd8f8a73423a95ac4eae1c35",
         "tree": "17a6c5ada215929388d7593a13e9e65c44a1fd01",
         "archiveSHA256": "47f54149bc91cf39409956d51a684ae37bdab784ffa74983849e21695211d67a",
@@ -4494,8 +4494,8 @@
       }
     },
     "candidate": {
-      "step5": {
-        "arm": "step5",
+      "modelA": {
+        "arm": "modelA",
         "commit": "e37ceca084e10e71b09bd9b177e333a0dea97da2",
         "tree": "73a9f4d832a02fb9a1802dddc1f70897ee1d01a1",
         "archiveSHA256": "8f90ebe478a0e9826426b0aec06725ef8c125dd0f02532109faeee56b4883e8d",
@@ -4705,7 +4705,7 @@
   },
   "quality": {
     "released": {
-      "step5": {
+      "modelA": {
         "full": true,
         "points": true,
         "reward": true,
@@ -4734,7 +4734,7 @@
       }
     },
     "unthrottled": {
-      "step5": {
+      "modelA": {
         "full": true,
         "points": true,
         "reward": true,
@@ -4763,7 +4763,7 @@
       }
     },
     "budget": {
-      "step5": {
+      "modelA": {
         "full": true,
         "points": true,
         "reward": true,

@@ -151,15 +151,12 @@ export class SessionEstimators {
   }
 
   onUserTurn() {
-    // Only a turn with a policy evaluation is evidence that work continued
-    // without another miss. Age the penalty once, not once per tool step.
-    const quietWork = !this.paper && !this.experimental && this.stageCalls > 0 &&
-      !this.missedThisTurn && this.archiveMisses > 0;
-    if (quietWork || (this.experimental && !this.missedThisTurn)) {
-      this.tau = this.baseTau + (this.tau - this.baseTau) * POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY;
+    if (this.experimental) {
+      if (!this.missedThisTurn) {
+        this.tau = this.baseTau + (this.tau - this.baseTau) * POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY;
+      }
+      this.decayFeedback();
     }
-    if (quietWork) this.archiveMisses *= POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY;
-    if (this.experimental) this.decayFeedback();
     this.stageCalls = 0;
     this.missedThisTurn = false;
   }
@@ -303,7 +300,7 @@ export class SessionEstimators {
   /** Strictly bounded braking margin: [min(readHardCap, 0.35*W), min(2*readHardCap, 0.35*W)]. */
   getBrakingMargin(usableWindow, readHardCap) {
     const { gP90, gMax } = this.getStepStats();
-    const winCap = Math.round(POLICY_PRIORS.MAX_BRAKING_FRACTION * usableWindow);
+    const winCap = Math.max(1, Math.round(POLICY_PRIORS.MAX_BRAKING_FRACTION * usableWindow));
     const upperCap = Math.min(winCap, POLICY_PRIORS.MAX_BRAKING_READS * readHardCap);
     const lowerFloor = Math.min(upperCap, readHardCap);
     const raw =

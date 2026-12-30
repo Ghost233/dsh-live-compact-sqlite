@@ -30,13 +30,14 @@ test("#187 official compaction backup is recallable via live_compact_context off
     {
       seq: 68,
       type: "compaction/summary",
-      data: { summary: [{ type: "text", text: summaryText }] },
+      data: { compactionId: "c", shadowedSeqs: [12], shadowedRange: { start: 12, end: 12 },
+        summary: [{ type: "text", text: summaryText }] },
     },
     {
       seq: 69,
       type: "user/message",
-      sourceEventSeqs: [68],
-      data: { content: [{ type: "text", text: summaryText }] },
+      surfaceOp: { op: "replace", startSeq: 12, endSeq: 12 }, sourceEventSeqs: [68, 12],
+      data: { source: { kind: "compact-checkpoint", compactionId: "c" }, content: [{ type: "text", text: summaryText }] },
     },
   ];
   const session = {
@@ -50,6 +51,8 @@ test("#187 official compaction backup is recallable via live_compact_context off
   const idx = readArchive(session, { target: "fold:index" }, estimate);
   assert.match(idx.lines.map((l) => l.text).join("\n"), new RegExp(`official:${id}`));
 
+  const plain = { ...session, eventAt: seq => seq === 69 ? { ...events[1], surfaceOp: "append", data: {} } : session.eventAt(seq) };
+  assert.doesNotMatch(readArchive(plain, { target: "fold:index" }, estimate).lines[0].text, /official:/);
   const recalled = readArchive(session, { target: `official:${id}`, query: "T1 =" }, estimate);
   assert.equal(recalled.lines.length, 1);
   assert.match(recalled.lines[0].text, /明细加总不等于合计或小计/);
@@ -77,26 +80,29 @@ test("#187 official compaction backup is recallable via live_compact_context off
 test("#208: index links each visible official checkpoint to its own backup, not an earlier quote", () => {
   const first = "official:1234567890000-1234abcd", current = "official:1234567891000-abcdef12";
   const pointer = id => `[shadow:${id}]\n[Live Compact official backup: call live_compact_context]`;
-  const summary = (...blocks) => ({ type: "compaction/summary", data: { summary: blocks.map(text => ({ type: "text", text })) } });
-  const card = seq => ({ type: "user/message", sourceEventSeqs: [seq], data: { source: { kind: "compact-checkpoint" } } });
+  const summary = (seq, ...blocks) => ({ seq, type: "compaction/summary", data: {
+    compactionId: "c" + seq, shadowedSeqs: [0], shadowedRange: { start: 0, end: 0 },
+    summary: blocks.map(text => ({ type: "text", text })) } });
+  const card = seq => ({ seq: seq + 1, type: "user/message", surfaceOp: { op: "replace", startSeq: 0, endSeq: 0 },
+    sourceEventSeqs: [seq, 0], data: { source: { kind: "compact-checkpoint", compactionId: "c" + seq } } });
   const events = [
-    summary(`Older summary\n${pointer(first)}`), card(0),
-    summary(`Retain the old reference [shadow:${first}]`, pointer(current)), card(2), card(2),
+    {}, summary(1, `Older summary\n${pointer(first)}`), card(1),
+    summary(3, `Retain the old reference [shadow:${first}]`, pointer(current)), card(3), card(3),
     { type: "user/message", data: { content: [{ type: "text", text: pointer(first) }] } },
   ];
   const list = nodes => {
     const session = { id: "visible", surface: { nodes }, eventAt: seq => events[seq] };
     return readArchive(session, { target: "fold:index" }, text => text.length).lines.map(row => row.text);
   };
-  assert.deepEqual(list([1, 3, 4]), [
-    `x000001 Official compaction backup → ${first}`,
-    `x000003 Official compaction backup → ${current}`,
+  assert.deepEqual(list([2, 4, 5]), [
+    `x000002 Official compaction backup → ${first}`,
+    `x000004 Official compaction backup → ${current}`,
   ]);
-  assert.deepEqual(list([3, 5]), [`x000003 Official compaction backup → ${current}`]);
-  events[2] = summary(pointer(first), pointer(current));
-  assert.deepEqual(list([3]), [`x000003 Official compaction backup → ${current}`]);
-  events[2] = summary(`Legacy [shadow:${current}]`);
-  assert.deepEqual(list([3]), [`x000003 Official compaction backup → ${current}`]);
-  events[2] = summary(`[shadow:${first}] or [shadow:${current}]`);
-  assert.deepEqual(list([3, 5]), ["No visible Live Compact checkpoints."]);
+  assert.deepEqual(list([4, 6]), [`x000004 Official compaction backup → ${current}`]);
+  events[3] = summary(3, pointer(first), pointer(current));
+  assert.deepEqual(list([4]), [`x000004 Official compaction backup → ${current}`]);
+  events[3] = summary(3, `Legacy [shadow:${current}]`);
+  assert.deepEqual(list([4]), [`x000004 Official compaction backup → ${current}`]);
+  events[3] = summary(3, `[shadow:${first}] or [shadow:${current}]`);
+  assert.deepEqual(list([4, 6]), ["No visible Live Compact checkpoints."]);
 });

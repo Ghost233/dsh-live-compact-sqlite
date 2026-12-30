@@ -2,13 +2,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { setup, persist, outerCall } from "./helpers/hybrid.mjs";
 
+// With the fixture's 200k window, 14 full rounds clear the 60k hybrid L2 minimum.
+function localTurn(x, prefix) {
+  x.begin();
+  for (let i = 0; i < 14; i++) x.round(prefix + i);
+  x.end();
+  x.capture();
+}
+
 test("104: multiple local cuts reopen through strict V4, read and write", async (t) => {
   const x = await setup(t);
   for (let turn = 0; turn < 2; turn++) {
-    x.begin();
-    for (let i = 0; i < 14; i++) x.round("c" + turn + "-" + i);
-    x.end();
-    x.capture();
+    localTurn(x, "c" + turn + "-");
     await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
   }
   const events = x.session.snapshotEvents();
@@ -24,10 +29,7 @@ import { validateV4 } from "../repair-v4.js";
 
 async function local(t, fail = false) {
   const x = await setup(t);
-  x.begin();
-  for (let i = 0; i < 13; i++) x.round("local-" + i);
-  x.end();
-  x.capture();
+  localTurn(x, "local-");
   let failures = 0;
   if (fail)
     x.ctx.sessions.flush = async () => {
@@ -279,6 +281,8 @@ test("104: mixed multi-frame log repairs exactly four legacy quartets only under
   await pressure(official, "one");
   await pressure(official, "two");
   const x = await replay(t, await persist(official), official, "write");
+  // The 53-round repair fixture exceeds the default physical input budget.
+  x.session.requestContext = () => ({ ...x.agent.options, contextWindow: 400000 });
   await work(x, 5, 53);
   const events = x.session.snapshotEvents();
   const cards = checks(x);

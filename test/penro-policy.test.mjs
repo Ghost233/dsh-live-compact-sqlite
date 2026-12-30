@@ -26,8 +26,8 @@ test("tariff priority, provider namespaces and cliff", () => {
   assert.deepEqual(resolvePriceRates("zai/glm-5.3-flash"), [0.15, 0.03, 0.5]);
   assert.deepEqual(resolvePriceRates("claude-opus-4-6-20260101"), [5, 0.5, 25]);
   assert.deepEqual(resolvePriceRates("hy4-flash", undefined, { input: 2, cacheRead: 1, output: 4 }), [2, 1, 4]);
-  assert.deepEqual(resolvePriceRates("step-5", rates, { input: 2, cacheRead: 1, output: 4 }), rates);
-  assert.throws(() => resolvePriceRates("any", [1, 0, 4]));
+  assert.deepEqual(resolvePriceRates("step-3.7-flash", rates, { input: 2, cacheRead: 1, output: 4 }), rates);
+  assert.deepEqual(resolvePriceRates("any", [1, 0, 4]), [1, 0.05, 4]);
   assert.equal(resolvePricingCliff("openai/gpt-5.4"), 272000);
   assert.equal(resolvePricingCliff("gemini-2.5-pro"), 200000);
   assert.equal(resolvePricingCliff("gpt-5.4-mini"), undefined);
@@ -81,11 +81,11 @@ test("cliff and urgent decisions keep the active user out of authorized work", (
   assert.equal(p.decide(history, 999999).mode, "urgent");
   assert.ok(!decision.authorizedIds.includes("user"));
   const custom = new PolicyController({ usableWindow: 1000000, rates, rentCost: () => 1e7 });
-  assert.equal(custom.decide(history, 90000).mode, "done");
+  assert.equal(custom.decide(history, 100000).mode, "done");
 });
 
 test("Flash uses Penro lightModel without a second threshold", () => {
-  for (const model of ["step-5", "hy4-flash", "glm-5.3-flash", "deepseek-v4.1-flash", "mini", "lite", "haiku", "nano", "small"]) {
+  for (const model of ["step-3.7-flash", "hy4-flash", "glm-5.3-flash", "deepseek-v4.1-flash", "mini", "lite", "haiku", "nano", "small"]) {
     assert.deepEqual(resolveModelConservatism(model), { lambda: 2, activeWorkHysteresis: 2, fidelityContract: true });
     assert.deepEqual(resolveModelConservatism(model, "standard"), {
       lambda: 1, activeWorkHysteresis: 2, fidelityContract: false,
@@ -110,17 +110,17 @@ test("optional ingress floor accepts zero and respects config priority", () => {
 test("ski rental accumulates exactly until done, active and summary decisions fire", () => {
   const user = node("u", "user", 100);
   const cases = [
-    ["done", "rentDone", [node("a", "work", 5500), user], 5060, 13],
-    ["active", "rentActive", [user, ...Array.from({ length: 21 }, (_, i) => node("r" + i, "work", 2000))], 34960, 23],
-    ["fold", "rentSummary", [node("x1", "summary", 6000), node("x2", "summary", 6000), user], 7500, 10],
+    ["done", "rentDone", [node("a", "work", 15000), user], 45000, 13800, 15],
+    ["active", "rentActive", [user, ...Array.from({ length: 21 }, (_, i) => node("r" + i, "work", 3500))], 74500, 45080, 60],
+    ["fold", "rentSummary", [node("x1", "summary", 24000), node("x2", "summary", 24000), user], 49000, 43500, 13],
   ];
-  for (const [mode, key, nodes, rent, due] of cases) {
-    const p = new PolicyController({ usableWindow: 200000, rates: [1, 1, 1], lambda: 2, preset: "latest" });
+  for (const [mode, key, nodes, pressure, rent, due] of cases) {
+    const p = new PolicyController({ usableWindow: 200000, rates: [1, 1, 1], explicitPriceRates: true, lambda: 2, preset: "latest" });
     for (let step = 1; step < due; step++) {
-      assert.equal(p.decide(nodes, 30000).shouldNotify, false);
+      assert.equal(p.decide(nodes, pressure).shouldNotify, false);
       assert.equal(p[key], step * rent);
     }
-    const d = p.decide(nodes, 30000);
+    const d = p.decide(nodes, pressure);
     assert.equal(d.mode, mode);
     assert.equal(d.shouldNotify, true);
     assert.equal(p[key], 0);
@@ -156,9 +156,9 @@ test("a surface delta moves the step baseline without observing a synthetic step
   assert.deepEqual(p.est.deltas, [...deltas, 300]);
 });
 
-test("latest: a real quiet turn retires one share of old recall pressure, idle turns do not", () => {
-  const run = (misses, workTurns, idleTurns = 0, tokens = 30000) => {
-    const p = new PolicyController({ usableWindow: 200000, rates: [1, 1, 1], lambda: 2, preset: "latest" });
+test("latest: quiet and idle turns preserve cumulative recall pressure", () => {
+  const run = (misses, workTurns, idleTurns = 0, tokens = 45000) => {
+    const p = new PolicyController({ usableWindow: 200000, rates: [1, 1, 1], explicitPriceRates: true, lambda: 2, preset: "latest" });
     for (let n = 0; n < misses; n++) p.onReuseObserved(p.getReuseTau(), true);
     p.onUserTurn();
     const idle = p.getReuseTau();
@@ -170,7 +170,7 @@ test("latest: a real quiet turn retires one share of old recall pressure, idle t
       p.onUserTurn();
     }
     const tau = p.getReuseTau();
-    const work = [node("done", "work", 5500), user];
+    const work = [node("done", "work", 15000), user];
     for (let step = 1; step <= 80; step++) {
       const outcome = p.decide(work, tokens);
       if (outcome.shouldNotify) return { step, tau, outcome };
@@ -181,10 +181,10 @@ test("latest: a real quiet turn retires one share of old recall pressure, idle t
   assert.equal(run(0, 20).step, base.step);
   assert.ok(fresh.step > base.step);
   assert.equal(run(1, 0, 20).step, fresh.step);
-  assert.ok(base.step <= quiet.step && quiet.step < fresh.step);
-  assert.ok(base.tau < quiet.tau && quiet.tau < fresh.tau);
-  assert.equal(run(1, 100).step, base.step);
-  assert.ok(run(4, 20).step < run(4, 0).step);
+  assert.equal(quiet.step, fresh.step);
+  assert.equal(quiet.tau, fresh.tau);
+  assert.equal(run(1, 100).step, fresh.step);
+  assert.equal(run(4, 20).step, run(4, 0).step);
   const pressure = run(4, 0, 0, 198000);
   assert.equal(pressure.step, 1);
   assert.ok(pressure.outcome.urgent);
@@ -204,8 +204,8 @@ test("latest: repeated genuine misses reinforce protection without changing L1 t
     const before = e.getTau();
     for (let i = 0; i < 30; i++) e.observeStep(10500, 12000);
     e.onUserTurn();
-    assert.equal(e.getDoneMissRate(), preset === "latest" ? 2 * POLICY_PRIORS.ARCHIVE_FEEDBACK_DECAY : 2);
-    assert.equal(e.getTau() < before, preset === "latest");
+    assert.equal(e.getDoneMissRate(), 2);
+    assert.equal(e.getTau(), before);
     assert.equal(e.getOffloadPrior(), q);
     assert.equal(e.getDonePaybackTau(), POLICY_PRIORS.INIT_REUSE_TAU);
   }
@@ -288,8 +288,8 @@ test("quiet requests accrue rent without firing a cliff or spending economic tri
   assert.equal(p.lastCliffHeadroom, undefined);
   assert.equal(p.rentDone, 1e7);
   assert.equal(p.decide(history, 271000).mode, "cliff");
-  assert.equal(p.decide(history, 90000, { quiet: true }).mode, "none");
-  assert.equal(p.decide(history, 90000).mode, "done");
+  assert.equal(p.decide(history, 100000, { quiet: true }).mode, "none");
+  assert.equal(p.decide(history, 100000).mode, "done");
 });
 
 test("only delivery consumes urgent headroom, including legacy two-argument calls", () => {

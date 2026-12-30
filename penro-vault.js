@@ -14,6 +14,7 @@ import {
   withShadowRoot,
   ensureShadowDir,
 } from "./shadow.js";
+import { replacementKind } from "./penro-history.js";
 import { readRawToolResult } from "./raw.js";
 import { archiveTarget, validArchiveId, validId } from "./penro-ids.js";
 import { archiveDeleteMany, archiveRead, archiveReady, archiveStat } from "./sqlite-archive.js";
@@ -55,7 +56,12 @@ function summaryBlocksText(blocks) {
 
 // A generated footer follows the model output, which can quote older markers.
 // Legacy summaries may have a single bare pointer without a footer.
-function officialIndexTarget(blocks) {
+function officialIndexTarget(data) {
+  if (Object.hasOwn(data, "officialBackup")) {
+    const target = data.officialBackup;
+    return typeof target === "string" && /^official:\d+-[a-f0-9]{8}$/.test(target) ? target : undefined;
+  }
+  const blocks = data.summary;
   let footer, bare, ambiguous = false;
   const pattern = /\[shadow:(official:\d+-[a-f0-9]{8})\](\r?\n\[Live Compact official backup:)?/g;
   for (const [, id, attached] of summaryBlocksText(blocks).matchAll(pattern)) {
@@ -82,15 +88,12 @@ function visibleIndex(session) {
         /^cut-[0-9]+-[a-f0-9]{8}[.]txt$/.test(source.backupName))
       target = "cut:" + source.compactionId;
     else {
-      const refs = Array.isArray(event.sourceEventSeqs) ? event.sourceEventSeqs : [seq - 1];
-      for (const refSeq of refs) {
-        const ref = Number.isSafeInteger(refSeq) && refSeq >= 0 ? session.eventAt(refSeq) : null;
-        if (ref?.type !== "compaction/summary") continue;
-        const backup = officialIndexTarget(ref.data?.summary);
-        if (backup && !seenOfficial.has(backup)) {
-          seenOfficial.add(backup);
-          rows.push(`x${String(seq).padStart(6, "0")} Official compaction backup → ${backup}`);
-        }
+      const ref = seq > 0 && source?.kind === "compact-checkpoint" ? session.eventAt(seq - 1) : undefined;
+      if (event.seq !== seq || ref?.seq !== seq - 1 || replacementKind(event, ref) !== "native") continue;
+      const backup = officialIndexTarget(ref.data);
+      if (backup && !seenOfficial.has(backup)) {
+        seenOfficial.add(backup);
+        rows.push(`x${String(seq).padStart(6, "0")} Official compaction backup → ${backup}`);
       }
       continue;
     }
@@ -316,7 +319,8 @@ function lookup(session, target, resultSeq) {
     if (!/^\d+-[a-f0-9]{8}$/.test(id)) denied();
     const marker = `[shadow:official:${id}]`;
     const authorized = events.some(
-      (e) => e.type === "compaction/summary" && summaryBlocksText(e.data?.summary).includes(marker),
+      (e) => e.type === "compaction/summary" && e.data && (Object.hasOwn(e.data, "officialBackup")
+        ? e.data.officialBackup === target : summaryBlocksText(e.data.summary).includes(marker)),
     );
     if (!authorized) denied();
     const body = readArchiveBody(root, dir, join(dir, `official-${id}.txt`));
@@ -444,6 +448,8 @@ export function readArchive(session, args, estimate, origin, onContent, options 
   const { lines, totalLines, base } = archiveLines(text, offset, limitRows, query);
   const end = Math.min(totalLines, Number(last ?? first ?? totalLines));
   if (offset > end || (first && offset < Number(first))) denied();
+  if (column && !(query && (options.preciseQuery || details)) &&
+      snapStart(lines[offset - 1 - base], column) !== column) denied();
   const result = { target, totalLines, offset, nextOffset: null, lines: [] };
   // Match on the original UTF-16 text. Lowercasing the line can shift offsets.
   const pattern = args.ignoreCase ? new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu") : null;
@@ -506,14 +512,12 @@ export function readArchive(session, args, estimate, origin, onContent, options 
         trimPage();
         if (!row.text) denied();
         if (query && !start && !row.text.includes(query)) {
-          const original = row.text;
-          result.hit = matchWindow(line, row.line, query);
-          trimPage();
-          if (!row.text) {
-            // A hint must never prevent ordinary paging.
-            delete result.hit;
-            row.text = original;
-            result.nextColumn = original.length;
+          // The hint may spend only the budget left by the sequential page.
+          const hit = result.hit = matchWindow(line, row.line, query);
+          if (!fits()) {
+            hit.column = hit.matchColumn;
+            hit.text = query;
+            if (!fits() || !query.isWellFormed()) delete result.hit;
           }
         }
         break;

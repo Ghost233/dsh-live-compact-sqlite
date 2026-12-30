@@ -1,62 +1,21 @@
 // Adapted from Penro Loop v1.2.0, Xiangjin Xie (向近), muzhi-xie/penro-loop.
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Session controls never rewrite history.
-import fs from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
-import { join } from "node:path";
-import { directoryIdentity, ensureShadowDirIdentity, sessionDir, shadowDirectory,
-  shadowFileIdentity, tightenCreatedShadow } from "./shadow.js";
+import { readRecord, saveRecord } from "./penro-session-file.js";
+import { prefixStatus } from "./penro-prefix-state.js";
 import { hybridSettings } from "./settings.js";
 import { resolvePreset } from "./penro-presets.js";
 import { firstStepStatus, restoreStats } from "./penro-history.js";
 export { observePrompt } from "./penro-history.js";
 
-function location(key) {
-  const root = shadowDirectory();
-  const dir = sessionDir(root, key);
-  // Sanitized directory names may collide for distinct session IDs.
-  const id = createHash("sha256").update(key).digest("hex");
-  return { root, dir, file: join(dir, "controls-" + id + ".json") };
-}
-
 export function readControls(key, logger) {
-  const { root, dir, file } = location(key);
   try {
-    if (!fs.lstatSync(root).isDirectory() || !fs.lstatSync(dir).isDirectory())
-      throw Error("Unsafe control directory");
-    const info = fs.lstatSync(file);
-    if (!info.isFile() || info.nlink !== 1 || info.size > 512) throw Error("Unsafe control file");
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
-    try {
-      if (!shadowFileIdentity(file, fd)) throw Error("Invalid control file");
-      const { frozen, preset, enabled = true } = JSON.parse(fs.readFileSync(fd, "utf8"));
-      if (typeof frozen !== "boolean" || typeof enabled !== "boolean") throw Error("Invalid control data");
-      return { frozen, enabled, preset: preset === undefined ? undefined : resolvePreset(preset) };
-    } finally { fs.closeSync(fd); }
+    const { frozen, preset, enabled = true } = readRecord(key);
+    if (typeof frozen !== "boolean" || typeof enabled !== "boolean") throw Error("Invalid control data");
+    return { frozen, enabled, preset: preset === undefined ? undefined : resolvePreset(preset) };
   } catch (error) {
     if (error.code === "ENOENT") return { frozen: false, enabled: true };
     logger?.warn?.("Live Compact session controls unreadable. Frozen until explicitly resumed.");
     return { frozen: true, enabled: true };
-  }
-}
-
-function saveControls(key, value) {
-  const { root, dir, file } = location(key);
-  ensureShadowDirIdentity(root);
-  const parent = ensureShadowDirIdentity(dir);
-  const temp = file + "." + randomUUID();
-  const fd = fs.openSync(temp, "wx", 0o600);
-  try {
-    try {
-      tightenCreatedShadow(temp, fd);
-      fs.writeFileSync(fd, JSON.stringify(value) + "\n");
-      fs.fsyncSync(fd);
-      if (!parent || directoryIdentity(dir) !== parent || !shadowFileIdentity(temp, fd))
-        throw Error("Control file changed");
-    } finally { fs.closeSync(fd); }
-    fs.renameSync(temp, file);
-  } catch (error) {
-    try { fs.unlinkSync(temp); } catch {}
-    throw error;
   }
 }
 
@@ -81,7 +40,7 @@ export function changeControls(state, agent, action, value) {
   } else if (action === "freeze" || action === "unfreeze") next.frozen = action === "freeze";
   else if (action === "enable" || action === "disable") next.enabled = action === "enable";
   else throw Error("Unsupported Live Compact action");
-  saveControls(state.key, next);
+  saveRecord(state.key, next);
   const targets = new Set([state]);
   for (const ref of bindings.get(agent?.session) ?? []) {
     const peer = ref.deref();
@@ -110,9 +69,17 @@ export function dockStatistics(state, session, sessionTotals, firstStepPrefix) {
   const prefix = child && (session.header.isSeeded || session.inheritedEventCount)
     ? { state: "inherited" } : sessionTotals ? firstStepStatus(state) : { state: "unavailable" };
   const visible = firstStepPrefix || prefix.state === "observed";
-  const { children } = state.statsPrefix ?? {};
+  const { children, first } = state.statsPrefix ?? {};
+  // Even an unmodified first turn can have a real provider receipt. Keep it
+  // separate from firstStepPrefix so it never changes the child roll-up.
+  const firstUsage = prefix.state === "absent" && first?.result?.measuredPromptTokens > 0
+    ? { cacheReadTokens: first.result.cacheReadTokens, measuredPromptTokens: first.result.measuredPromptTokens }
+    : undefined;
   return {
     firstStepPrefixEnabled: firstStepPrefix,
+    ...(firstStepPrefix && { prefixOptimization: {
+      ...prefixStatus(session, state, paused(state)), ...(firstUsage && { firstUsage }),
+    } }),
     ...(visible && { firstStepPrefix: prefix }),
     ...(visible && children?.size && !child && { childCount: children.size }),
   };
@@ -152,6 +119,7 @@ export async function controlStatus(engine, agent, controller, { dock = false } 
     folds: state.stageFoldCount ?? 0, nativeCompactions: state.nativeCompactions ?? 0,
     ...(!dock && { l3SinceAttach: { ...controller.l3SinceAttach } }),
     tau: controller.policy.getReuseTau(), offload_q: controller.policy.getOffloadPrior(),
-    window: controller.contextWindow,
+    window: controller.contextWindow, usableWindow: controller.policy.cfg?.usableWindow,
+    billingRegime: controller.regime, foldCallCount: controller.foldCallCount,
   };
 }

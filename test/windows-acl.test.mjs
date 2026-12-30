@@ -8,12 +8,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import Spine from "../index.js";
-import { contentHash, rawName, readRawToolResult } from "../raw.js";
+import { captureOwnedToolResult, contentHash, rawName, readRawToolResult } from "../raw.js";
 import {
-  ensureShadowDir, isWindowsAmsiCrash, resetShadowAccessState, sessionDir, shadowAccessFused, shadowAccessPlan,
+  directoryIdentity, ensureShadowDir, isWindowsAmsiCrash, resetShadowAccessState, sessionDir, shadowAccessFused, shadowAccessPlan,
   tightenShadow, verifyWindowsSddlDacl, win32Tool, writeShadowFile,
 } from "../shadow.js";
 import { windowsAclCall } from "./helpers/windows-acl.mjs";
+import { withRecoveryClock } from "./helpers/recovery-clock.mjs";
 
 const SID = "S-1-5-21-100-200-300-1001";
 const ENV = { SystemRoot: "D:\\WinX", Path: "untrusted-path" };
@@ -157,7 +158,7 @@ test("large recovered surfaces refuse prune before per-file ACL work", (t) => {
   assert.equal(f.actions.length, 0, "large recovery must fail closed without per-file ACL work");
 });
 
-test("recovery entry secures the existing session directory once, not each raw file", (t) => {
+test("recovery entry secures the existing session directory once, not each raw file", async (t) => {
   const f = fixture(t);
   const previous = process.env.SPINE_SHADOW_DIR;
   process.env.SPINE_SHADOW_DIR = f.dir;
@@ -176,8 +177,12 @@ test("recovery entry secures the existing session directory once, not each raw f
   const engine = Object.create(Spine.prototype);
   engine.rawSeen = new Map();
   engine.surfaceToolIds = () => [toolCallId];
-  engine.recoverVisibleRaw(session, f.access);
-  assert.equal(engine.rawSeen.get(`${session.id}\0${toolCallId}`).ok, true);
+  // Concurrent suites create siblings in the shared temp directory. Keep
+  // the session and shadow root checks real, isolating only ancestor clocks.
+  await withRecoveryClock(t, dir, toolCallId, 0, () => engine.recoverVisibleRaw(session, f.access));
+  const recovered = engine.rawSeen.get(`${session.id}\0${toolCallId}`);
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.sha256, contentHash(text));
   assert.deepEqual(f.actions.map(({ kind }) => kind), ["dir"], "recovery should recheck only the session directory ACL");
 });
 
@@ -463,3 +468,119 @@ test("#188 SPINE_WINDOWS_ACL_ENGINE=icacls skips PowerShell, strips legacy ACE v
   assert.throws(() => ensureShadowDir(badDir, f.access), (err) => err.code === "ESHADOWACCESS");
   assert.equal(shadowAccessFused(), true);
 });
+
+for (const race of [false, true]) test(`#80 Windows raw publication loses EEXIST before metadata, concurrent arrival=${race}`, t => {
+  const { dir: root, access } = fixture(t);
+  const dir = join(root, "session"), toolCallId = "contended", text = "first writer";
+  const file = join(dir, rawName(toolCallId)), meta = file + ".meta.json";
+  const publish = () => writeFileSync(meta, JSON.stringify({
+    toolCallId, bytes: Buffer.byteLength(text), sha256: contentHash(text),
+  }), { flag: "wx", mode: 0o600 });
+  const capture = () => captureOwnedToolResult({ root, dir, access, toolCallId, text });
+  const link = fs.linkSync, stat = fs.lstatSync;
+  let contended = false, landed = false;
+  const onLink = t.mock.method(fs, "linkSync", (src, dst) => {
+    if (dst === file && !contended) {
+      writeFileSync(file, text, { flag: "wx", mode: 0o600 });
+      contended = true;
+    }
+    return link(src, dst);
+  });
+  const onStat = t.mock.method(fs, "lstatSync", (path, ...args) => {
+    try { return stat(path, ...args); }
+    catch (error) {
+      if (race && contended && path === meta && error.code === "ENOENT" && !landed) {
+        publish();
+        landed = true;
+      }
+      throw error;
+    }
+  });
+  syncBuiltinESMExports();
+  let result;
+  try { result = capture(); }
+  finally { onLink.mock.restore(); onStat.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(contended, true);
+  assert.equal(landed, race);
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, "missing-meta");
+  assert.equal(result.retryable, true);
+  assert.equal(readFileSync(file, "utf8"), text);
+  assert.equal(shadowAccessFused(), false);
+  if (!race) publish();
+  assert.equal(capture().ok, true);
+});
+
+for (const vanish of [2, 3]) test("#204 missing raw before Windows ACL lookup " + vanish + " leaves access enabled", t => {
+  const { dir, actions, access } = fixture(t);
+  ensureShadowDir(dir, access);
+  const file = join(dir, rawName("recalled"));
+  writeFileSync(file, "raw");
+  const stat = fs.lstatSync;
+  let probes = 0;
+  const mock = t.mock.method(fs, "lstatSync", (target, ...args) => {
+    if (target === file && ++probes === vanish) unlinkSync(file);
+    return stat(target, ...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    const result = readRawToolResult({ dir, toolCallId: "recalled", access });
+    assert.equal(result.reason, "missing-file");
+    assert.ok(probes > vanish);
+    assert.equal(shadowAccessFused(), false);
+    assert.equal(actions.length, 1);
+  } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+});
+
+for (const bound of [false, true]) for (const vanish of [1, 2, 3]) {
+  test(`#204 #206 missing metadata before Windows ACL lookup ${vanish}, bound=${bound}`, t => {
+    const { dir, actions, access } = fixture(t);
+    ensureShadowDir(dir, access);
+    const file = join(dir, rawName("recalled")), meta = file + ".meta.json";
+    writeFileSync(file, "raw");
+    writeFileSync(meta, "{}");
+    const expectedDirIdentity = bound ? directoryIdentity(dir) : undefined;
+    const stat = fs.lstatSync;
+    let probes = 0;
+    const mock = t.mock.method(fs, "lstatSync", (target, ...args) => {
+      if (target === meta && ++probes === vanish) unlinkSync(meta);
+      return stat(target, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      const result = readRawToolResult({ dir, toolCallId: "recalled", access, expectedDirIdentity });
+      assert.equal(result.reason, "missing-file");
+      assert.equal(result.retryable, true);
+      assert.ok(probes > vanish);
+      assert.equal(shadowAccessFused(), false);
+      assert.deepEqual(actions.map(action => action.path), [dir, file]);
+    } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  });
+}
+
+for (const [probe, bound] of [[2, false], [1, false], [1, true]]) for (const fault of ["EACCES", "parent swap"]) {
+  test(`#204 #206 Windows metadata ACL fails closed on ${fault} at probe ${probe}, bound=${bound}`, t => {
+    const { dir, access } = fixture(t);
+    ensureShadowDir(dir, access);
+    const file = join(dir, rawName("recalled")), meta = file + ".meta.json";
+    writeFileSync(file, "raw");
+    writeFileSync(meta, "{}");
+    const expectedDirIdentity = bound ? directoryIdentity(dir) : undefined;
+    const stat = fs.lstatSync;
+    let probes = 0;
+    const mock = t.mock.method(fs, "lstatSync", (target, ...args) => {
+      if (target === meta && (++probes === probe || (probe === 1 && fault === "EACCES"))) {
+        if (fault === "EACCES") throw Object.assign(Error("denied"), { code: "EACCES" });
+        renameSync(dir, dir + "-old");
+        mkdirSync(dir);
+      }
+      return stat(target, ...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => readRawToolResult({ dir, toolCallId: "recalled", access, expectedDirIdentity }), { code: "ESHADOWACCESS" });
+      assert.ok(probes >= probe);
+      assert.equal(shadowAccessFused(), true);
+    } finally { mock.mock.restore(); syncBuiltinESMExports(); }
+  });
+}

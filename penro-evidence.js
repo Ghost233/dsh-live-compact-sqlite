@@ -1,6 +1,6 @@
 import { validArchiveId } from "./penro-ids.js";
 import { ingressProof, loadBoundIngress } from "./penro-vault.js";
-import { numericTable } from "./penro-tables.js";
+import { numericTable, terminalStatus } from "./penro-tables.js";
 
 function checkpointKey(event) {
   if (event?.type !== "user/message" || event.surfaceOp?.op !== "replace") return;
@@ -15,14 +15,17 @@ function checkpointKey(event) {
 export function evidenceBindings(session, target) {
   if (session.inheritedEventCount || session.header?.isSeeded || session.header?.origin === "subagent" ||
       session.surface.nodes.length > 4096) return;
-  const proofs = [], pending = [];
+  const proofs = [], pending = [], seen = new Set(), sources = new Set();
+  const visible = new Set(session.surface.nodes);
+  const spans = new Map();
   let remaining = 256;
   function include(event) {
     const { toolCallId, content, isError } = event.data.message;
     const preview = validArchiveId("ingress", toolCallId) && content.some(block => block.type === "text" &&
       block.text.includes(`[shadow:ingress:${toolCallId}]\n[Live Compact ingress preview:`));
     if (!preview) return true;
-    if (isError || proofs.length >= 4) return false;
+    if (isError || proofs.length >= 4 || sources.has(toolCallId)) return false;
+    sources.add(toolCallId);
     proofs.push(ingressProof(session, event));
     return true;
   }
@@ -52,9 +55,13 @@ export function evidenceBindings(session, target) {
     } else if (price.type !== "compaction/prune") return;
     if (refs.length !== seqs.length + header || refs[header - 1] !== price.seq) return;
     remaining -= seqs.length;
+    spans.set(card.seq, seqs);
     for (const [i, seq] of seqs.entries()) {
       if (!Number.isSafeInteger(seq) || seq < 0 || seq >= card.seq - header || refs[i + header] !== seq ||
-          (i && seq <= seqs[i - 1])) return;
+          seen.has(seq) || visible.has(seq)) return;
+      // A later replacement can appear before an older card on the
+      // surface. The host records that order in both arrays.
+      seen.add(seq);
       const event = session.eventAt(seq);
       if (event?.seq !== seq) return;
       if (event.type === "user/message") {
@@ -63,6 +70,26 @@ export function evidenceBindings(session, target) {
       }
       if (event.type === "tool/result" && !include(event)) return;
     }
+  }
+  // Expand nested cards in surface order, not in the order their folds
+  // committed. The underlying appends must form one continuous source span.
+  const stack = [spans.keys().next().value];
+  let last, gaps = 4096;
+  while (stack.length) {
+    const seq = stack.pop(), children = spans.get(seq);
+    if (children) {
+      for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+      continue;
+    }
+    if (last !== undefined) {
+      if (seq <= last || seq - last - 1 > gaps) return;
+      for (let i = last + 1; i < seq; i++) {
+        const between = session.eventAt(i);
+        if (between?.seq !== i || between.surfaceOp === "append") return;
+        gaps--;
+      }
+    }
+    last = seq;
   }
   if (proofs.length) return proofs;
 }
@@ -76,7 +103,9 @@ export function findEvidence({ sessionKey, proofs, query }) {
     remaining -= bytes;
     if (query === undefined) {
       if (proofs.length !== 1) return;
-      const table = numericTable(raw);
+      const status = terminalStatus(raw);
+      if (status && status.code !== 0) return;
+      const table = numericTable(status?.body ?? raw);
       if (table?.complete) return { target: proof.target, seq: proof.seq, historical: true, rows: table.text };
       return;
     }

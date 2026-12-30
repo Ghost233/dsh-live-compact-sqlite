@@ -16,7 +16,7 @@ test("#139 config wins over env, including explicit auto", () => {
 });
 
 async function run(t, config, usage, window = 256000) {
-  const x = await setup(t, config);
+  const x = await setup(t, { billingMode: "metered", auto: true, minTokens: 20000, bigGate: 256000, ...config });
   delete x.engine.engineFor;
   Object.assign(x.agent.options, { maxTokens: 8192, baseURL: "http://127.0.0.1:8080/v1" });
   x.begin("prior context\n".repeat(11000));

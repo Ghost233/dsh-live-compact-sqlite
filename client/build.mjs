@@ -14,7 +14,7 @@ const eol = text.startsWith("\r\n", start + beginMarker.length) ? "\r\n" : "\n";
 const lines = source.split(/\r?\n/).map(line => line ? "    " + line : "");
 const generated = [beginMarker, ...lines, ""].join(eol);
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-const upstream = readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8").match(/^## v([0-9]+[.][0-9]+[.][0-9]+)(?: |$)/m)?.[1];
+const upstream = readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8").match(/^## v?([0-9]+[.][0-9]+[.][0-9]+)(?: |$)/m)?.[1];
 if (!upstream || !/^[0-9]+[.][0-9]+[.][0-9]+$/.test(version)) throw Error("Invalid Live Compact version");
 const versions = `    const packageVersion = "${version}", upstreamVersion = "${upstream}";`;
 const next = (text.slice(0, start) + generated + text.slice(end))

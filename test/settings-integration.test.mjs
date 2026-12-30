@@ -84,7 +84,7 @@ function host(t) {
   return {
     ctx, warnings,
     engine(raw = {}, EntryClass = Entry, context = ctx.isolate("compaction")) {
-      const config = EntryClass.Config({ auto: false, ...raw });
+      const config = EntryClass.Config({ auto: false, billingMode: "metered", ...raw });
       const engine = new EntryClass(context, config);
       if (engine instanceof Spine) {
         // Avoid provider discovery, which may inspect real host profile configuration.
@@ -93,6 +93,8 @@ function host(t) {
       return { engine, config };
     },
     async finish(engine, f = fixture()) {
+      // Keep this 24K fixture above the adaptive start, with a metered local proxy.
+      f.agent.options = { contextWindow: 50000, maxTokens: 7500, cost: { input: 1, cacheRead: 0.1, output: 5 } };
       fixtures.set(f.session, f);
       // A live host emits results before idle maintenance. Do not ask restart
       // recovery to invent originals for history this fixture never captured.

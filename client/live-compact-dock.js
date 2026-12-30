@@ -29,6 +29,20 @@ function registerLiveCompactPill(ctx, require, scope) {
     title: "会话压缩", open: "查看压缩统计与设置",
     current: "当前用量", peak: "峰值", saved: "预计节省", window: "上下文窗口", hit: "缓存命中率", shortHit: "命中",
     cache: "缓存读取 / 统计输入", since: "本次接管以来", layer: "处理层", times: "次数",
+    optimization: "前缀缓存优化", initialStep: "会话首步", nativeStep: "最近大压缩后首步", initialOrder: "创建会话时", stableParts: "当前前置内容",
+    adopted: "压缩后已接管", firstOrdered: "首轮已前置", waiting: "等待大压缩", guarded: "保留原序",
+    unchanged: "未找到稳定内容", resume: "待下次请求", history: "历史记录", pausedPrefix: "已暂停",
+    firstOrderedHelp: "下次原生大压缩后会再次核对共享内容。",
+    waitingHelp: "保留现有顺序，下次原生大压缩后自动尝试接管。",
+    guardedHelp: "当前请求需要保留原序，未移动大压缩后的内容。",
+    reorderedGuard: "本次已前置", lastParts: "本次前置内容",
+    reorderedGuardHelp: "本次请求已前置。回复中发现需要保护的回放信息，后续请求将保留原序。",
+    unchangedHelp: "未核实可前置的完整内容，沿用原序，等下次原生大压缩再试。",
+    resumeHelp: "已有压缩记录，下次请求时核对可复用的内容。",
+    pendingHelp: "大压缩已完成，等待下一次请求核对共享内容。",
+    historyHelp: "仅显示已记录的数据，恢复会话后再确认接管状态。",
+    pausedPrefixHelp: "会话已停用或暂停压缩，保留原有记录。",
+    adoptedHelp: "只调整请求顺序，保留会话原文。", sampleScope: "读数为整次请求的缓存读取量和输入量。",
     prefixCache: "首轮前缀缓存", prefixHit: "首步命中", prefixUnreported: "未上报",
     prefixBefore: "任务前的内容", prefixRules: "工作区指令", prefixSkills: "技能目录", prefixBoth: "工作区指令、技能目录",
     prefixReads: "首步缓存读取 / 输入", prefixScope: "首步完成后按整次请求统计，无法单独衡量前缀收益。",
@@ -41,7 +55,7 @@ function registerLiveCompactPill(ctx, require, scope) {
     prefixPending: "待首步完成", prefixPendingHint: "首步完成后可查看任务前的内容和缓存统计。",
     prefixAbsent: "未前置", prefixAbsentHint: "首个任务前没有工作区指令或技能目录。",
     prefixUnknown: "无法确认", prefixUnknownHint: "首步记录不足或此会话不适用，无法确认前置情况。",
-    prefixInactive: "当前预设未启用", prefixInactiveHint: "当前预设未开启首轮前缀优化。请检查预设覆盖，保存后重新加载预设。已有首步记录不会改变。",
+    prefixInactive: "当前预设未启用", prefixInactiveHint: "当前预设未开启前缀缓存优化。请检查预设覆盖，保存后重新加载预设。已有首步记录不会改变。",
     prefixMissing: "未收到统计", prefixMissingHint: "当前服务未返回首步统计。更新插件后，请完全退出 DSH 再打开。",
     cold: "待恢复", restoring: "正在恢复统计",
     coldHint: "当前只显示历史会话。发送消息后可查看累计统计和调整压缩设置。",
@@ -51,6 +65,8 @@ function registerLiveCompactPill(ctx, require, scope) {
     hostHint: "当前仅显示这个子代理的 DSH 统计。压缩明细可用后会自动显示。",
     continuable: "可继续", singleTask: "单次任务",
     sessionTotals: "本会话累计",
+    usableWindow: "可用窗口", billingRegime: "计费类型", foldCalls: "折叠调用次数",
+    local: "本地", flat: "包月", known_cloud: "按量计费", unlisted_cloud: "未列价云模型",
     breakdown: "处理次数", offloads: "入站归档", cuts: "本地小切", folds: "阶段折叠", native: "原生压缩",
     afterCompact: "最近压缩后首步", nextWaiting: "等待回复", nextUnknown: "未上报",
     nextHint: "最近一次原生压缩后首个完成请求的缓存读取和输入，不含摘要请求或本地小切。",
@@ -72,6 +88,21 @@ function registerLiveCompactPill(ctx, require, scope) {
     title: "Live Compact", open: "View compression statistics and controls",
     current: "Current usage", peak: "Peak", saved: "Estimated savings", window: "Context window", hit: "KV cache hit", shortHit: "KV",
     cache: "Cache reads / measured input", since: "Since takeover", layer: "Layer", times: "Count",
+    optimization: "Prefix cache", initialStep: "First step", nativeStep: "After compaction", initialOrder: "At session start", stableParts: "Current prefix",
+    adopted: "Prefix reordered", firstOrdered: "First step reordered", waiting: "Awaiting compaction",
+    guarded: "Order protected", unchanged: "Original order", resume: "Awaiting request",
+    history: "History", pausedPrefix: "Paused",
+    firstOrderedHelp: "Shared content will be checked again after the next native compaction.",
+    waitingHelp: "Keep the current order. This session can switch automatically after the next native compaction.",
+    guardedHelp: "This request requires the original message order after compaction.",
+    reorderedGuard: "Reordered", lastParts: "Last prefix",
+    reorderedGuardHelp: "This request was reordered. The reply revealed protected replay data, so later requests will keep the original order.",
+    unchangedHelp: "No shared block could be verified. Check again after the next native compaction.",
+    resumeHelp: "The next request will check what can be reused.",
+    pendingHelp: "Compaction finished. Shared content will be checked on the next request.",
+    historyHelp: "Recorded usage only. Resume this session to check its current status.",
+    pausedPrefixHelp: "This session is disabled or paused. Earlier readings are preserved.",
+    adoptedHelp: "Only the request order changes. History stays intact.", sampleScope: "Reads and input cover the entire request.",
     prefixCache: "First-step prefix cache", prefixHit: "Hit rate", prefixUnreported: "Not reported",
     prefixBefore: "Before the task", prefixRules: "Workspace instructions", prefixSkills: "Skill catalog",
     prefixBoth: "Workspace instructions and skill catalog", prefixReads: "First-step cache reads / input",
@@ -85,7 +116,7 @@ function registerLiveCompactPill(ctx, require, scope) {
     prefixPending: "Pending", prefixPendingHint: "Prefix and cache details will appear when the first step finishes.",
     prefixAbsent: "Not observed", prefixAbsentHint: "Neither workspace instructions nor a skill catalog preceded the first task.",
     prefixUnknown: "Unknown", prefixUnknownHint: "The first-step record is incomplete or this session is ineligible.",
-    prefixInactive: "Off in this preset", prefixInactiveHint: "First-step prefix optimization is off in this preset. Check overrides and reload the preset after saving. Existing first steps do not change.",
+    prefixInactive: "Off in this preset", prefixInactiveHint: "Prefix cache optimization is off in this preset. Check overrides and reload the preset after saving. Existing first steps do not change.",
     prefixMissing: "No data received", prefixMissingHint: "The service returned no first-step stats. After updating the plugin, fully quit DSH and reopen it.",
     cold: "Stored session", restoring: "Restoring statistics",
     coldHint: "This session is in history view. Send a message to load its totals and compression controls.",
@@ -95,6 +126,8 @@ function registerLiveCompactPill(ctx, require, scope) {
     hostHint: "Only this subagent’s DSH statistics are available. Compression details will appear when available.",
     continuable: "Continuable", singleTask: "One-shot",
     sessionTotals: "Session total",
+    usableWindow: "Usable window", billingRegime: "Billing", foldCalls: "Fold calls",
+    local: "Local", flat: "Flat rate", known_cloud: "Metered", unlisted_cloud: "Unlisted cloud",
     breakdown: "Operations", offloads: "Offloads", cuts: "Local cuts", folds: "Stage folds", native: "Native compactions",
     afterCompact: "First step after compaction", nextWaiting: "Pending", nextUnknown: "Not reported",
     nextHint: "Cache reads and input for the first completed request after the last native compaction. Excludes the summary request and local cuts.",
@@ -185,6 +218,7 @@ function registerLiveCompactPill(ctx, require, scope) {
     .lc-dock-panel .lc-counts { width: 100%; margin-top: 8px; border-spacing: 0; font: inherit; color: inherit }
     .lc-dock-panel .lc-counts th, .lc-dock-panel .lc-counts td { padding: 3px 0; text-align: right; font-weight: 400 }
     .lc-dock-panel .lc-counts th:first-child { text-align: left }
+    .lc-dock-panel .lc-counts thead th { overflow-wrap: break-word; text-wrap: balance }
     .lc-dock-panel .lc-counts td { color: var(--lc-fg); padding-left: 6px }
     .lc-dock-panel .lc-dot { display: inline-block; vertical-align: 1px; margin-right: 6px; width: 7px; height: 7px; border-radius: 50% }
     .lc-dock-panel .lc-confirm { padding: 10px; border-radius: 8px; background: var(--dsw-alias-interactive-bg-hover) }
@@ -218,6 +252,19 @@ function registerLiveCompactPill(ctx, require, scope) {
     .lc-dock-panel .lc-cache-sections summary > span:first-child { display: inline-flex; align-items: center; gap: 4px }
     .lc-dock-panel .lc-cache-sections .lc-value { margin-inline-start: auto }
     .lc-dock-panel .lc-cache-sections .lc-muted { text-wrap: pretty }
+    .lc-dock-panel .lc-prefix-state { display: inline-flex; gap: 5px; align-items: center }
+    .lc-dock-panel .lc-prefix-state::before { content: ""; width: 6px; height: 6px; flex: none;
+      border-radius: 50%; background: var(--lc-muted) }
+    .lc-dock-panel .lc-prefix-state[data-active=true]::before { background: var(--lc-accent) }
+    .lc-dock-panel .lc-prefix-samples { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+      padding: 8px 0; border-radius: 8px; margin: 4px 0 6px; background: var(--dsw-alias-interactive-bg-hover) }
+    .lc-dock-panel .lc-prefix-samples > div { display: grid; align-content: start; gap: 1px;
+      grid-row: span 3; grid-template-rows: subgrid; padding-inline: clamp(6px, 50% - 4.1em, 10px) }
+    .lc-dock-panel .lc-prefix-samples > div > span { text-wrap: balance }
+    .lc-dock-panel .lc-prefix-samples > div + div { border-inline-start: 1px solid var(--lc-line) }
+    .lc-dock-panel .lc-prefix-samples strong { color: var(--lc-fg); font-size: 14px; font-weight: 600; line-height: 21px }
+    .lc-dock-panel .lc-prefix-samples small { font: inherit; font-size: 11px }
+    .lc-dock-panel .lc-prefix-note { margin-top: 5px }
     .lc-dock-panel .lc-children-scroll { max-height: 168px; overflow: auto; overscroll-behavior: contain }
     .lc-dock-panel .lc-children table { table-layout: fixed; margin: 0 }
     .lc-dock-panel .lc-children th:first-child { width: 35%; word-break: break-word }
@@ -256,6 +303,45 @@ function registerLiveCompactPill(ctx, require, scope) {
     if (!Number.isSafeInteger(read) || !Number.isSafeInteger(input) || input <= 0 || read < 0 || read > input) return null;
     return { read, input, rate: firstStepRate(read, input),
       pair: read.toLocaleString("en-US") + " / " + input.toLocaleString("en-US") };
+  }
+
+  function prefixOverview(data, prefix, t, row, expansion) {
+    const info = data.prefixOptimization;
+    const first = prefix?.state, next = data.afterCompact;
+    const ordered = first === "observed" && (prefix.instructions === true || prefix.skills === true);
+    // A route guard applies to post-compaction ordering. A legacy backend may
+    // already report it on a fresh session that demonstrably reordered step 1.
+    const reorderedGuard = info.state === "guarded" && info.lastReordered === true;
+    const initialGuard = info.state === "guarded" && !reorderedGuard && !next && data.nativeCompactions === 0;
+    const known = !initialGuard && ["adopted", "guarded", "unchanged", "resume", "waiting", "history"].includes(info.state);
+    const status = data.readOnly ? "history" : data.enabled === false || data.frozen || info.state === "paused"
+      ? "pausedPrefix" : reorderedGuard ? "reorderedGuard" : known ? info.state : info.state === "pending" ? "pending" : ordered
+        ? "firstOrdered" : first === "pending" ? "prefixPending" : "waiting";
+    const active = status === "adopted" || status === "firstOrdered";
+    const hasParts = value => value?.instructions === true || value?.skills === true;
+    const parts = value => t(value.instructions === true ?
+      value.skills === true ? "prefixBoth" : "prefixRules" : "prefixSkills");
+    const firstLabel = ordered ? parts(prefix) : t(first === "absent" ? "prefixAbsent" :
+      first === "inherited" ? "childInherited" : first === "pending" ? "prefixPending" : "prefixUnknown");
+    const initial = ordered ? reading(prefix) : first === "absent" && reading(info.firstUsage);
+    const after = next?.state === "observed" && reading(next);
+    const tile = (name, sample, empty) => h("div", null,
+      h("span", null, t(name)), h("strong", null, sample ? sample.rate : empty),
+      sample && h("small", { title: t("cache"), "aria-label": t("cache") + " " + sample.pair }, sample.pair));
+    const hint = status === "prefixPending" ? "prefixPendingHint" : status + "Help";
+    return h("details", { className: "lc-prefix-cache", ...expansion },
+      h("summary", null, h("span", null, icon("M9 6l6 6-6 6", 12), t("optimization")),
+        h("span", { className: "lc-value lc-prefix-state", "data-active": active },
+          t(status === "pending" ? "resume" : status))),
+      row(t("initialOrder"), firstLabel),
+      status === "adopted" && hasParts(info) && row(t("stableParts"), parts(info)),
+      status === "reorderedGuard" && hasParts(info) && row(t("lastParts"), parts(info)),
+      h("div", { className: "lc-prefix-samples" },
+        tile("initialStep", initial, first === "pending" ? t("nextWaiting") :
+          ordered || first === "absent" ? t("nextUnknown") : "—"),
+        tile("nativeStep", after, !next ? "—" : t(next.state === "pending" ? "nextWaiting" : "nextUnknown"))),
+      h("div", { className: "lc-muted lc-prefix-note" }, t(hint),
+        (initial || after) && " " + t("sampleScope")));
   }
 
   function firstStepCache(prefix, enabled, t, row, expansion) {
@@ -346,7 +432,10 @@ function registerLiveCompactPill(ctx, require, scope) {
   }
 
   function savedSetting(key, snapshot = scope?.getSnapshot?.()) {
-    return snapshot?.value?.[key] ?? snapshot?.user?.[key] ?? snapshot?.base?.[key];
+    const value = snapshot?.value?.[key] ?? snapshot?.user?.[key] ?? snapshot?.base?.[key];
+    return key === "firstStepPrefix" && value == null
+      ? snapshot?.value?.compactPrefix ?? snapshot?.user?.compactPrefix ?? snapshot?.base?.compactPrefix
+      : value;
   }
 
   function abortRequest(slot) {
@@ -436,6 +525,7 @@ function registerLiveCompactPill(ctx, require, scope) {
     const receipt = data?.firstStepPrefix;
     const prefix = receipt && typeof receipt === "object" && !Array.isArray(receipt) ? receipt : null;
     const showFirst = !preview && showPrefix && (!!prefix || savedPrefix === true || data?.firstStepPrefixEnabled === true);
+    const overview = showFirst && data?.firstStepPrefixEnabled === true && !!data?.prefixOptimization;
     const keepFirst = open && !hidden && (showFirst || (inspect && !stored));
     useEffect(() => { if (!keepFirst) setPrefixOpen(false); }, [keepFirst]);
     const canList = open && showPrefix && sameStatus(data, id) && !hidden && data.childCount > 0;
@@ -659,6 +749,11 @@ function registerLiveCompactPill(ctx, require, scope) {
     const total = layersByCount.every(([, n]) => Number.isSafeInteger(n) && n >= 0)
       ? layersByCount.reduce((sum, [, n]) => sum + n, 0) : null;
     const panelId = "dsh-live-compact-popover-" + encodeURIComponent(id) + instance;
+    const prefixExpansion = {
+      open: prefixOpen, onToggle: e => {
+        if (currentId.current === id && e.currentTarget.isConnected !== false) setPrefixOpen(e.currentTarget.open);
+      },
+    };
     const row = (label, value) => h("div", { className: "lc-row" },
       h("span", null, label), h("span", { className: "lc-value" }, value));
     const tokenValue = (value) => h("span", { title: count(value) }, tokens(value));
@@ -698,11 +793,8 @@ function registerLiveCompactPill(ctx, require, scope) {
       !data.partial && h("div", { style: { marginTop: 8 } }, row(t("cache"), hasCacheSample
         ? h("span", null, tokenValue(data.cacheReadTokens), " / ", tokenValue(data.measuredPromptTokens)) : "—")),
       showPrefix && h("div", { className: "lc-cache-sections" },
-        showFirst && firstStepCache(prefix, data.firstStepPrefixEnabled, t, row, {
-          open: prefixOpen, onToggle: e => {
-            if (currentId.current === id && e.currentTarget.isConnected !== false) setPrefixOpen(e.currentTarget.open);
-          },
-        }),
+        overview ? prefixOverview(data, prefix, t, row, prefixExpansion) :
+          showFirst && firstStepCache(prefix, data.firstStepPrefixEnabled, t, row, prefixExpansion),
         childCache(data, t, row, list))),
     !data.partial && h("div", { className: "lc-section" },
       h("div", { className: "lc-row" },
@@ -710,7 +802,7 @@ function registerLiveCompactPill(ctx, require, scope) {
         t(data.sessionTotals ? "sessionTotals" : "since")),
       total > 0 ? h("div", { className: "lc-track lc-parts", "aria-hidden": true },
         layersByCount.map(([key, n, color]) => n > 0 ? h("span", { key, style: { flex: n, backgroundColor: color } }) : null)) : null,
-      compactCache(data.afterCompact, t, row),
+      !overview && compactCache(data.afterCompact, t, row),
       h("table", { className: "lc-counts" },
         h("thead", null, h("tr", null, ["layer", "times", "saved"].map((key) =>
           h("th", { key, scope: "col" }, t(key))))),
@@ -741,6 +833,10 @@ function registerLiveCompactPill(ctx, require, scope) {
             icon(data.frozen ? "M6 4l13 8-13 8z" : "M8 5v14M16 5v14", 13), t(data.frozen ? "unfreeze" : "freeze"))),
           h("details", null,
             h("summary", { ref: advanced }, icon("M9 6l6 6-6 6", 12), t("parameters")),
+            finite(data.usableWindow) && row(t("usableWindow"), tokenValue(data.usableWindow)),
+            ["local", "flat", "known_cloud", "unlisted_cloud"].includes(data.billingRegime) &&
+              row(t("billingRegime"), t(data.billingRegime)),
+            finite(data.foldCallCount) && row(t("foldCalls"), data.foldCallCount),
             row(t("reuse"), policy(data.tau)),
             row(t("reread"), finite(data.offload_q) && data.offload_q <= 1 ? policy(data.offload_q * 100) + "%" : "—"),
             h("div", { className: "lc-presets", role: "group", "aria-label": t("choose"), "aria-busy": busy },

@@ -982,3 +982,60 @@ test("afterCompact defers long gaps and never substitutes a reply across an unre
   assert.equal(await restoreStats(state, session, {}), true);
   assert.deepEqual(state.statsPrefix.afterCompact, { state: "observed", cacheReadTokens: 0, measuredPromptTokens: 10 });
 });
+
+test("#190 tool and command agree about an external engine and leave state alone", async t => {
+  const x = await setup(t);
+  const run = await commands(x);
+  const other = {};
+  x.agent.ctx = { compaction: other };
+  const state = t.mock.method(x.engine, "stateFor");
+  await assert.rejects(x.context({ action: "find", queries: ["item"] }), /other-compaction-engine/);
+  assert.match((await run("status")).text, /other-compaction-engine/);
+  assert.equal(state.mock.callCount(), 0);
+});
+
+test("#218 subagent writes require a continuable child with a writable controller", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice();
+  const run = await commands(x);
+  const controller = x.controller();
+  const header = { ...x.session.header, id: x.session.id, origin: "subagent", parentSession: "parent" };
+  Object.defineProperty(x.session, "header", { configurable: true, value: header });
+  for (const mode of ["one-shot", "unknown", undefined, "continuable"]) {
+    x.agent.subagent = { address: { mode, childSessionId: x.session.id, parentSessionId: "parent" } };
+    controller.writable = mode !== "continuable";
+    assert.equal((await run("freeze")).kind, "error");
+    assert.ok(!controller.state.frozen);
+  }
+  controller.writable = true;
+  assert.equal((await run("freeze")).kind, "success");
+  assert.equal(controller.state.frozen, true);
+});
+
+test("#218 only a child's own continuable descriptor grants writes without an address", async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice();
+  const run = await commands(x);
+  const { session, engine } = x;
+  const header = { ...session.header, id: session.id, origin: "subagent", parentSession: "parent" };
+  Object.defineProperty(session, "header", { configurable: true, value: header });
+  const host = engine.hostService.bind(engine);
+  const identity = { mode: "continuable", seq: 0 };
+  const projections = { getProjections: (s, keys) => s === session && keys.includes("subagent")
+    ? { values: { subagent: identity } } : undefined };
+  t.mock.method(engine, "hostService", name => name === "sessionProjections" ? projections : host(name));
+  Object.defineProperty(session, "isOwnSeq", { configurable: true, value: seq => seq === 1 });
+  assert.equal((await run("freeze")).kind, "error", "inherited descriptor");
+  identity.seq = 1;
+  identity.mode = "one-shot";
+  assert.equal((await run("freeze")).kind, "error");
+  x.agent.subagent = { address: { mode: "continuable", childSessionId: session.id, parentSessionId: "parent" } };
+  assert.equal((await run("freeze")).kind, "error", "conflicting modes");
+  delete x.agent.subagent;
+  assert.ok(!x.controller().state.frozen);
+  identity.mode = "continuable";
+  assert.equal((await run("freeze")).kind, "success");
+  assert.equal(x.controller().state.frozen, true);
+});

@@ -41,7 +41,7 @@ class HeldWorker extends FakeWorker {
     const { id, payload } = this.posts[index];
     enter(`HeldWorker.acknowledge(${index}) ${payload.operation}`);
     const reply = await this.replies.get(id).promise;
-    assert.equal(reply.ok, true);
+    assert.equal(reply.ok, true, `${payload.operation} ${index}: ${reply.error?.code ?? "worker failed"}`);
     assert.ok(reply.result);
     this.emit("message", reply);
   }
@@ -146,7 +146,7 @@ try {
   enter("deferred metrics setup");
   const { setup } = await import("../helpers/hybrid.mjs");
   const { archiveIngress } = await import("../../penro-vault.js");
-  const { shadowFileIdentity } = await import("../../shadow.js");
+  const { shadowFileStamp } = await import("../../shadow.js");
   const { pendingIngressMetrics } = await import("../../penro-ingress.js");
   const ingress = (x, callId) => x.tools.ctx.waterfall("tools/post-execute", {
     agent: x.agent, callId, name: "bash", arguments: { command: "pwd" }, signal: x.signal,
@@ -156,8 +156,10 @@ try {
     const { id, payload } = worker.posts[index];
     assert.equal(payload.operation, "ingress");
     const pair = archiveIngress(x.session, payload, () => payload.protection);
+    const file = shadowFileStamp(pair.file), meta = shadowFileStamp(pair.meta);
     worker.emit("message", { id, ok: true, result: {
-      ...pair, fileId: shadowFileIdentity(pair.file), metaId: shadowFileIdentity(pair.meta),
+      ...pair, fileId: file.identity, size: file.size, mtimeNs: file.mtimeNs,
+      metaId: meta.identity, metaSize: meta.size, metaMtimeNs: meta.mtimeNs,
     } });
   }
   let dispose;
@@ -212,6 +214,7 @@ try {
     assert.match((await preview).content[0].text, /shadow:ingress:first/);
     const metrics = pendingIngressMetrics();
     assert.ok(metrics);
+    const recallsBefore = owner.engine.stateFor(owner.agent).recallCount ?? 0;
     const read = owner.context({ action: "read", target: "ingress:first#L1-L1" });
     const queued = saveArchive(owner, active, "ingress:queued");
     assert.equal(active.posts.length, 2);
@@ -230,6 +233,11 @@ try {
     assert.equal(pendingIngressMetrics(), metrics);
     if (held) {
       await active.acknowledge(2);
+      // The queued writer may already own the lock when the metrics receipt
+      // wakes the reader. Keep its receipt held through a full event-loop turn.
+      await tick();
+      assert.equal(owner.engine.stateFor(owner.agent).recallCount ?? 0, recallsBefore,
+        "recall must not write decisions while a later ingress is still pending");
       await active.acknowledge(3);
       enter(`${scenario} queued archive`);
       assert.ok((await queued).current());
@@ -243,6 +251,7 @@ try {
     assert.equal(pendingIngressMetrics(), undefined);
     enter(`${scenario} archive read`);
     assert.equal((await read).lines[0].text, "archived line");
+    assert.equal(owner.engine.stateFor(owner.agent).recallCount, recallsBefore + 1);
     assert.equal(owner.engine.inflightSessionSaves.size, 0);
     enter(`${scenario} owner disposal`);
     await disposeOwner();
@@ -309,6 +318,142 @@ try {
   await tail;
   await disposeNext();
   assert.ok(successor.terminated);
+
+  // A receipt queued by a previous owner must finish before the successor's
+  // watermark or retirement, even when disposal and reopen overlap.
+  enter("prefix receipt handoff");
+  {
+    let disposeOld, disposeNew;
+    const oldOwner = await setup({ after(fn) { disposeOld = fn; } });
+    const newOwner = await setup({ after(fn) { disposeNew = fn; } }, {}, undefined, process.env.SPINE_SHADOW_DIR);
+    const receipt = (owner, value) => owner.engine.writePrefixReceipt(process.env.SPINE_SHADOW_DIR, "shared", value);
+    const first = receipt(oldOwner, { through: 55 });
+    const queue = workers.at(-1);
+    const leavingOld = disposeOld();
+    await tick();
+    assert.ok(oldOwner.engine.disposed);
+    const latest = receipt(newOwner, { through: 65 });
+    const invalidation = receipt(newOwner, { order: "" });
+    assert.equal(workers.at(-1), queue);
+    assert.deepEqual(queue.posts.map(p => p.payload.receipt), [{ through: 55 }, { through: 65 }, { order: "" }]);
+    queue.complete(0);
+    await Promise.all([first, leavingOld]);
+    assert.ok(!queue.terminated);
+    queue.complete(1);
+    queue.complete(2);
+    await Promise.all([latest, invalidation]);
+    await disposeNew();
+    assert.ok(queue.terminated);
+  }
+
+  enter("prefix timeout cannot release an ingress write");
+  {
+    let dispose;
+    const owner = await setup({ after(fn) { dispose = fn; } });
+    owner.begin();
+    const { engine, agent } = owner;
+    const timers = [];
+    globalThis.setTimeout = (fn, ms, ...args) => [30000, 60000].includes(ms)
+      ? (timers.push(fn), { unref() {} }) : timer(fn, ms, ...args);
+    try {
+      const receipt = engine.writePrefixReceipt(process.env.SPINE_SHADOW_DIR, "shared", { through: 55 });
+      const save = () => engine.saveIngressAsync(agent, { target: "ingress:pending", body: "pending" });
+      const write = save();
+      const queue = workers.at(-1);
+      async function stillBlocked() {
+        const pending = engine.pendingIngressWrites();
+        assert.ok(pending, "unacknowledged ingress must block recall");
+        const released = await Promise.race([pending.then(() => true), tick().then(() => false)]);
+        assert.equal(released, false);
+      }
+      try {
+        assert.deepEqual(queue.posts.map(p => p.payload.operation), ["prefix-receipt", "ingress"]);
+        timers.shift()();
+        await assert.rejects(receipt, { code: "ESHADOWWORKER" });
+        queue.complete(0);
+        await stillBlocked();
+      } finally {
+        queue.complete(1);
+        await write;
+      }
+      assert.equal(engine.pendingIngressWrites(), undefined);
+
+      timers.length = 0;
+      const late = save();
+      timers.shift()();
+      await assert.rejects(late, { code: "ESHADOWWORKER" });
+      await stillBlocked();
+      queue.complete(2);
+      assert.equal(engine.pendingIngressWrites(), undefined);
+
+      timers.length = 0;
+      const stalled = save();
+      timers.shift()();
+      await assert.rejects(stalled, { code: "ESHADOWWORKER" });
+      const exit = Promise.withResolvers();
+      queue.terminate = () => exit.promise;
+      timers.shift()();
+      await stillBlocked();
+      const terminating = engine.pendingIngressWrites();
+      queue.emit("exit", 1);
+      exit.resolve(1);
+      await terminating;
+      assert.equal(engine.pendingIngressWrites(), undefined);
+    } finally {
+      globalThis.setTimeout = timer;
+      await dispose();
+    }
+  }
+
+  enter("prefix receipt timeout and recovery");
+  {
+    let dispose;
+    const { engine } = await setup({ after(fn) { dispose = fn; } });
+    const root = process.env.SPINE_SHADOW_DIR;
+    const post = through => engine.writePrefixReceipt(root, "shared", { through });
+    const nativeTimer = globalThis.setTimeout;
+    const timers = [];
+    globalThis.setTimeout = (fn, ms, ...args) => [30000, 60000].includes(ms)
+      ? (timers.push(fn), { unref() {} }) : nativeTimer(fn, ms, ...args);
+    try {
+      const first = post(55);
+      const queue = workers.at(-1);
+      timers.shift()();
+      await assert.rejects(first, { code: "ESHADOWWORKER" });
+      assert.ok(engine.prefixReceiptBlocked(root));
+      const successor = post(65);
+      assert.equal(queue.posts.length, 1);
+      queue.complete(0);
+      assert.equal(queue.posts[1].payload.receipt.through, 65);
+      queue.complete(1);
+      await successor;
+      assert.ok(!engine.prefixReceiptBlocked(root));
+
+      timers.length = 0;
+      const stalled = post(75);
+      timers.shift()();
+      await assert.rejects(stalled, { code: "ESHADOWWORKER" });
+      const after = post(85);
+      const exit = Promise.withResolvers();
+      let terminations = 0;
+      queue.terminate = () => { terminations++; return exit.promise; };
+      timers.shift()();
+      await assert.rejects(after, { code: "ESHADOWWORKER" });
+      await assert.rejects(post(95), { code: "ESHADOWWORKER" });
+      assert.equal(queue.posts.length, 3);
+      assert.equal(workers.at(-1), queue);
+      assert.ok(engine.prefixReceiptBlocked(root));
+      await dispose();
+      assert.equal(terminations, 1);
+      assert.ok(engine.prefixReceiptBlocked(root));
+      queue.emit("exit", 1);
+      exit.resolve(1);
+      await tick();
+      assert.ok(!engine.prefixReceiptBlocked(root));
+    } finally {
+      globalThis.setTimeout = nativeTimer;
+    }
+  }
 
   threads.Worker = HeldWorker;
   syncBuiltinESMExports();

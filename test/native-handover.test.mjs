@@ -18,6 +18,7 @@ function memorySession(id = "native-handover", length = 1) {
   const session = {
     id, seq: events.length, inheritedEventCount: 0,
     snapshotEvents: () => events.slice(),
+    eventAt: seq => events[seq],
     readEvents: async (from, to) => events.slice(from, to),
     append(type, data, options = {}) {
       const event = { seq: this.seq++, type, data, ...options };
@@ -43,7 +44,10 @@ function replace(session, state, native = true, afterAppend) {
     if (native) session.append("user/message", message, options);
     else appendCutCheckpoint(session, message, options);
     afterAppend?.();
-    if (native) recordNativeCompaction(state, session);
+    if (native) {
+      assert.ok(recordNativeCompaction(state, session, price.seq + 1, compactionId));
+      assert.equal(recordNativeCompaction(state, session, price.seq + 1, compactionId), false);
+    }
     else recordLocalCut(state, session, 80);
   };
   return native ? withPendingNativeCompaction(session, commit) : commit();
@@ -196,7 +200,7 @@ for (const route of ["official", "selected"]) {
 }
 
 test("native counts are session-scoped and merge once while shared history recovery is pending", async () => {
-  const session = memorySession(), reopened = memorySession(session.id, 0);
+  const session = memorySession(), reopened = memorySession(session.id);
   const reader = stateFor(session), writer = stateFor(session), other = stateFor(reopened);
   for (const [state, target] of [[reader, session], [writer, session], [other, reopened]]) bindStats(state, target);
   let finish, reads = 0;
@@ -206,14 +210,14 @@ test("native counts are session-scoped and merge once while shared history recov
   });
   const loads = [restoreStats(reader, session, meter), restoreStats(reader, session, meter)];
   replace(session, writer);
-  recordNativeCompaction(other, reopened);
+  replace(reopened, other);
   finish();
   assert.deepEqual(await Promise.all(loads), [true, true]);
   assert.equal(reads, 1);
   await expectTotals(reader, session, 1);
   await expectTotals(other, reopened, 1);
   bindStats(reader, reopened);
-  await expectTotals(reader, reopened, 0);
+  await expectTotals(reader, reopened, 1);
 });
 
 test("a native pending boundary includes completed cut and native deltas before a sibling binds", async () => {
@@ -423,3 +427,68 @@ test("#195 Basic rechecks ownership at final stability pricing after the summary
   assert.equal(x.session.surface.replaceGeneration, generation);
   assert.equal(x.session.snapshotEvents().some(event => event.type === "compaction/summary"), false);
 });
+
+test("#193 an aborted official attempt cannot count a concurrent local replacement", async t => {
+  const x = await setup(t);
+  const [span] = nativeSpans(x, 1);
+  const state = x.engine.stateFor(x.agent);
+  const generation = x.session.surface.replaceGeneration;
+  await assert.rejects(x.engine.trackNativeReplacement(x.agent, async () => {
+    const lifecycle = { compactionId: "aborted", turn: 2 };
+    x.append("compaction/start", lifecycle);
+    const seqs = [span.start, span.end];
+    const prune = x.append("compaction/prune", { shadowedSeqs: seqs, shadowedTokenCount: span.tokens,
+      shadowedRange: { start: span.start, end: span.end } });
+    x.append("user/message", createUserMessage({ source: { kind: "spine-checkpoint", compactionId: "local" },
+      content: [{ type: "text", text: "local extract" }] }), {
+      surfaceOp: { op: "replace", startSeq: span.start, endSeq: span.end }, sourceEventSeqs: [prune.seq, ...seqs],
+    });
+    x.append("compaction/end", { ...lifecycle, error: "aborted" });
+    throw Error("aborted");
+  }), /aborted/);
+  assert.ok(x.session.surface.replaceGeneration > generation);
+  assert.equal(state.nativeCompactions ?? 0, 0);
+});
+
+test("#187 unavailable backup never implies a pointer or loses the missing-definition warning", async t => {
+  const x = await setup(t);
+  const [span] = nativeSpans(x, 1);
+  const fail = async () => { throw Object.assign(Error("full"), { code: "ENOSPC" }); };
+  x.engine.saveFusedRestoreAsync = x.engine.saveShadowAsync = fail;
+  x.engine.summarizeOfficial = async () => ({ summary: [{ type: "text", text: "Continue." }],
+    provider: "fixture", model: "summary" });
+  await x.engine.commitOfficialRegion(span.start, span.end, x.agent, x.signal);
+  const text = x.session.snapshotEvents().find(e => e.type === "compaction/summary").data.summary.map(b => b.text).join(" ");
+  assert.doesNotMatch(text, /official:/);
+  assert.match(text, /Never invent.*definitions.*parent agent/);
+});
+
+for (const full of [true, false]) {
+  test(`#187 #208 fold:index ignores a quoted old footer after ${full ? "ENOSPC" : "a successful backup"}`, async t => {
+    const x = await setup(t);
+    const [span] = nativeSpans(x, 1);
+    const old = "official:1234567890000-1234abcd";
+    const quote = `Previous notes: [shadow:${old}]\n[Live Compact official backup: archived as ${old}.]`;
+    if (full) {
+      const fail = async () => { throw Object.assign(Error("full"), { code: "ENOSPC" }); };
+      x.engine.saveFusedRestoreAsync = x.engine.saveShadowAsync = fail;
+    }
+    x.engine.summarizeOfficial = async () => ({ summary: [{ type: "text", text: quote }],
+      provider: "fixture", model: "summary" });
+    await x.engine.commitOfficialRegion(span.start, span.end, x.agent, x.signal);
+    const { data } = x.session.snapshotEvents().find(e => e.type === "compaction/summary");
+    assert.equal(data.summary[0].text, quote);
+    const index = await x.context({ action: "read", target: "fold:index" });
+    const rows = index.lines.map(row => row.text).join("\n");
+    assert.ok(!rows.includes(old));
+    if (full) {
+      assert.equal(data.officialBackup, null);
+      assert.match(data.summary.at(-1).text, /No verified backup.*Never invent.*definitions.*parent agent/);
+      assert.doesNotMatch(rows, /official:|Official compaction backup/);
+    } else {
+      assert.match(data.officialBackup, /^official:\d+-[a-f0-9]{8}$/);
+      assert.ok(data.summary.at(-1).text.includes(`[shadow:${data.officialBackup}]`));
+      assert.ok(rows.endsWith(data.officialBackup));
+    }
+  });
+}

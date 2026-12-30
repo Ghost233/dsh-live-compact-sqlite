@@ -66,7 +66,7 @@
           "hit": 0.9294267070789837
         }
       },
-      "step5": {
+      "modelA": {
         "1.1.20": {
           "n_checks": 391,
           "n_passed": 386,
@@ -237,7 +237,7 @@
     },
     "cases": [
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-11057",
         "baseline": {
           "n_checks": 30,
@@ -289,7 +289,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-00732",
         "baseline": {
           "n_checks": 24,
@@ -341,7 +341,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-03875",
         "baseline": {
           "n_checks": 22,
@@ -393,7 +393,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-09595",
         "baseline": {
           "n_checks": 21,
@@ -445,7 +445,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-11860",
         "baseline": {
           "n_checks": 21,
@@ -497,7 +497,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-04806",
         "baseline": {
           "n_checks": 21,
@@ -549,7 +549,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-12054",
         "baseline": {
           "n_checks": 21,
@@ -601,7 +601,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-13500",
         "baseline": {
           "n_checks": 20,
@@ -653,7 +653,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-00841",
         "baseline": {
           "n_checks": 20,
@@ -705,7 +705,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-12954",
         "baseline": {
           "n_checks": 19,
@@ -757,7 +757,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-11099",
         "baseline": {
           "n_checks": 18,
@@ -809,7 +809,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-06559",
         "baseline": {
           "n_checks": 18,
@@ -861,7 +861,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-06972",
         "baseline": {
           "n_checks": 18,
@@ -913,7 +913,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-09805",
         "baseline": {
           "n_checks": 18,
@@ -965,7 +965,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-12059",
         "baseline": {
           "n_checks": 17,
@@ -1017,7 +1017,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-05683",
         "baseline": {
           "n_checks": 17,
@@ -1069,7 +1069,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-14033",
         "baseline": {
           "n_checks": 17,
@@ -1121,7 +1121,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-10340",
         "baseline": {
           "n_checks": 17,
@@ -1173,7 +1173,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-08083",
         "baseline": {
           "n_checks": 16,
@@ -1225,7 +1225,7 @@
         }
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "id": "webuniverse-00219",
         "baseline": {
           "n_checks": 16,
@@ -3361,7 +3361,7 @@
   "cutEvents": {
     "1.1.20": [
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-00732",
         "prior": 386,
         "start": 387,
@@ -3378,7 +3378,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-00732",
         "prior": 386,
         "start": 391,
@@ -3395,7 +3395,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-00732",
         "prior": 386,
         "start": 395,
@@ -3412,7 +3412,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-03875",
         "prior": 177,
         "start": 178,
@@ -3429,7 +3429,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-09595",
         "prior": 226,
         "start": 227,
@@ -3446,7 +3446,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-11860",
         "prior": 94,
         "start": 95,
@@ -3463,7 +3463,7 @@
         "after": 36386
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-11860",
         "prior": 340,
         "start": 341,
@@ -3480,7 +3480,7 @@
         "after": 42453
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-11860",
         "prior": 425,
         "start": 426,
@@ -3497,7 +3497,7 @@
         "after": 49563
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-11860",
         "prior": 585,
         "start": 586,
@@ -3514,7 +3514,7 @@
         "after": 53863
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-11860",
         "prior": 655,
         "start": 656,
@@ -3531,7 +3531,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-04806",
         "prior": 368,
         "start": 369,
@@ -3548,7 +3548,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-04806",
         "prior": 368,
         "start": 373,
@@ -3565,7 +3565,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-04806",
         "prior": 368,
         "start": 377,
@@ -3582,7 +3582,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-12054",
         "prior": 204,
         "start": 205,
@@ -3599,7 +3599,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-12054",
         "prior": 204,
         "start": 209,
@@ -3616,7 +3616,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-13500",
         "prior": 184,
         "start": 185,
@@ -3633,7 +3633,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-13500",
         "prior": 184,
         "start": 189,
@@ -3650,7 +3650,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-13500",
         "prior": 184,
         "start": 193,
@@ -3667,7 +3667,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-00841",
         "prior": 179,
         "start": 180,
@@ -3684,7 +3684,7 @@
         "after": 39376
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-11099",
         "prior": 371,
         "start": 372,
@@ -3701,7 +3701,7 @@
         "after": 37035
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-11099",
         "prior": 416,
         "start": 417,
@@ -3718,7 +3718,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-06559",
         "prior": 219,
         "start": 220,
@@ -3735,7 +3735,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-09805",
         "prior": 168,
         "start": 169,
@@ -3752,7 +3752,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-09805",
         "prior": 168,
         "start": 173,
@@ -3769,7 +3769,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-12059",
         "prior": 229,
         "start": 230,
@@ -3786,7 +3786,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-14033",
         "prior": 156,
         "start": 157,
@@ -3803,7 +3803,7 @@
         "after": 35216
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-14033",
         "prior": 258,
         "start": 259,
@@ -3820,7 +3820,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-10340",
         "prior": 204,
         "start": 205,
@@ -3837,7 +3837,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-08083",
         "prior": 242,
         "start": 243,
@@ -3854,7 +3854,7 @@
         "after": 29703
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-08083",
         "prior": 434,
         "start": 435,
@@ -3871,7 +3871,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-00219",
         "prior": 216,
         "start": 217,
@@ -3888,7 +3888,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-00219",
         "prior": 216,
         "start": 221,
@@ -4536,7 +4536,7 @@
     ],
     "1.1.21": [
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-09595",
         "prior": 208,
         "start": 209,
@@ -4553,7 +4553,7 @@
         "after": 34433
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-11860",
         "prior": 204,
         "start": 205,
@@ -4570,7 +4570,7 @@
         "after": 39287
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-11860",
         "prior": 301,
         "start": 302,
@@ -4587,7 +4587,7 @@
         "after": 40798
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-11860",
         "prior": 353,
         "start": 354,
@@ -4604,7 +4604,7 @@
         "after": 43905
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-11860",
         "prior": 513,
         "start": 514,
@@ -4621,7 +4621,7 @@
         "after": 59031
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-04806",
         "prior": 236,
         "start": 237,
@@ -4638,7 +4638,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-12054",
         "prior": 194,
         "start": 195,
@@ -4655,7 +4655,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-12054",
         "prior": 194,
         "start": 199,
@@ -4672,7 +4672,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-00841",
         "prior": 158,
         "start": 159,
@@ -4689,7 +4689,7 @@
         "after": 30713
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-11099",
         "prior": 274,
         "start": 275,
@@ -4706,7 +4706,7 @@
         "after": 37050
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-06559",
         "prior": 226,
         "start": 227,
@@ -4723,7 +4723,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-09805",
         "prior": 203,
         "start": 204,
@@ -4740,7 +4740,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-09805",
         "prior": 203,
         "start": 208,
@@ -4757,7 +4757,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-09805",
         "prior": 203,
         "start": 212,
@@ -4774,7 +4774,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-12059",
         "prior": 194,
         "start": 195,
@@ -4791,7 +4791,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-12059",
         "prior": 194,
         "start": 199,
@@ -4808,7 +4808,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-05683",
         "prior": 162,
         "start": 163,
@@ -4825,7 +4825,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-05683",
         "prior": 162,
         "start": 167,
@@ -4842,7 +4842,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-14033",
         "prior": 265,
         "start": 266,
@@ -4859,7 +4859,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-08083",
         "prior": 264,
         "start": 265,
@@ -4876,7 +4876,7 @@
         "after": 48088
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-08083",
         "prior": 322,
         "start": 323,
@@ -4893,7 +4893,7 @@
         "after": null
       },
       {
-        "model": "step5",
+        "model": "modelA",
         "case": "webuniverse-00219",
         "prior": 190,
         "start": 191,
@@ -5752,8 +5752,8 @@
   ],
   "charts": [
     {
-      "step5": {
-        "arm": "step5",
+      "modelA": {
+        "arm": "modelA",
         "commit": "84f257f35912bb99a420e874a85f706a46f58150",
         "tree": "d8b1afc99ce5a267904422f20ab133cff5988e9c",
         "archiveSHA256": "d5e36d343a5f0d6baaad7d2f45d311f60ee83dd731df2558137f5a9d9053dea5",
@@ -5961,8 +5961,8 @@
       }
     },
     {
-      "step5": {
-        "arm": "step5",
+      "modelA": {
+        "arm": "modelA",
         "commit": "a0266e309eb566f6bd8f8a73423a95ac4eae1c35",
         "tree": "17a6c5ada215929388d7593a13e9e65c44a1fd01",
         "archiveSHA256": "47f54149bc91cf39409956d51a684ae37bdab784ffa74983849e21695211d67a",
@@ -6170,8 +6170,8 @@
       }
     },
     {
-      "step5": {
-        "arm": "step5",
+      "modelA": {
+        "arm": "modelA",
         "commit": "e37ceca084e10e71b09bd9b177e333a0dea97da2",
         "tree": "73a9f4d832a02fb9a1802dddc1f70897ee1d01a1",
         "archiveSHA256": "8f90ebe478a0e9826426b0aec06725ef8c125dd0f02532109faeee56b4883e8d",
@@ -6379,8 +6379,8 @@
       }
     },
     {
-      "step5": {
-        "arm": "step5",
+      "modelA": {
+        "arm": "modelA",
         "commit": "8919019574fad599d97725a36b0d9cfc1b7b7603",
         "tree": "984046a699e88b1e015b14236b5157f4a723ccf5",
         "archiveSHA256": "89ee8dc4d53a22b53c1aee56a09bd1c3ab91822f2641e5b588c7120ca462b036",
@@ -6613,7 +6613,7 @@
       "betweenRewrite": 0,
       "terminalSaved": 15955,
       "terminalRewrite": 16930,
-      "model": "step5",
+      "model": "modelA",
       "id": "webuniverse-09595",
       "retained": true,
       "usagePct": 86.70862294973193,
@@ -6652,7 +6652,7 @@
       "betweenRewrite": 0,
       "terminalSaved": 13505,
       "terminalRewrite": 13550,
-      "model": "step5",
+      "model": "modelA",
       "id": "webuniverse-08083",
       "retained": true,
       "usagePct": 91.09131445857997,
@@ -6730,7 +6730,7 @@
       "betweenRewrite": 0,
       "terminalSaved": 38503,
       "terminalRewrite": 18240,
-      "model": "step5",
+      "model": "modelA",
       "id": "webuniverse-09595",
       "retained": true,
       "usagePct": 95.21687000434397,
@@ -6769,7 +6769,7 @@
       "betweenRewrite": 0,
       "terminalSaved": 19822,
       "terminalRewrite": 13034,
-      "model": "step5",
+      "model": "modelA",
       "id": "webuniverse-08083",
       "retained": true,
       "usagePct": 90.6354947949329,

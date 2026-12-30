@@ -329,6 +329,21 @@ function snapshotAncestorChain(dir, dirStat) {
   return [...byPath.values()];
 }
 
+// Both members of the pair can disappear between discovery and either
+// Windows ACL probe. Only beforeAcl can confirm absence under this parent.
+function tightenRawPair(file, access, rawParentId) {
+  if (tightenShadow(file, "file", { ...access, rawParentId }) === false) return false;
+  const meta = `${file}.meta.json`;
+  const absent = pathDefinitelyAbsent(meta);
+  if (absent && ((access.platform ?? process.platform) !== "win32" || access.runner)) return true;
+  // Even a first-probe miss needs beforeAcl's parent check on Windows.
+  // Do not read a sidecar that appeared only after that miss.
+  const secured = tightenShadow(meta, "file", {
+    ...access, rawParentId, allowSharedFileDisplacement: !isShadowRootOwned(),
+  });
+  return secured !== false && !absent;
+}
+
 // Restart recovery is read-only: never manufacture an original from the surface.
 // Resolve only the requested ID, with the same permissions/meta checks as capture.
 export function readRawToolResult({
@@ -357,13 +372,8 @@ export function readRawToolResult({
         const readBase = join(`/proc/self/fd/${dirFd}`, base);
         if (tighten) {
           ensureShadowDir(dir, access);
-          tightenShadow(file, "file", access);
-          if (!pathDefinitelyAbsent(`${file}.meta.json`)) {
-            tightenShadow(`${file}.meta.json`, "file", {
-              ...access,
-              allowSharedFileDisplacement: !isShadowRootOwned(),
-            });
-          }
+          if (!tightenRawPair(file, access, expectedDirIdentity))
+            return { ok: false, reason: "missing-file", toolCallId, retryable: true };
         }
         const result = readExistingSafe(readBase, toolCallId, { includeText });
         if (result.ok) return { ...result, path: file };
@@ -409,13 +419,8 @@ export function readRawToolResult({
             return { ok: false, reason: "missing-file", toolCallId, retryable: true };
           }
           ensureShadowDir(dir, access);
-          tightenShadow(file, "file", access);
-          if (!pathDefinitelyAbsent(`${file}.meta.json`)) {
-            tightenShadow(`${file}.meta.json`, "file", {
-              ...access,
-              allowSharedFileDisplacement: !isShadowRootOwned(),
-            });
-          }
+          if (!tightenRawPair(file, access, expectedDirIdentity))
+            return { ok: false, reason: "missing-file", toolCallId, retryable: true };
         }
         const result = readExistingSafe(file, toolCallId, { includeText });
         let higherAncestorTouched = false;
@@ -463,8 +468,9 @@ export function readRawToolResult({
     }
   }
   if (tighten) {
-    let preInfo;
+    let preInfo, rawParentId;
     try {
+      if ((access.platform ?? process.platform) === "win32") rawParentId = directoryIdentity(dir);
       preInfo = lstatSync(file, { bigint: true });
     } catch (error) {
       if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
@@ -481,13 +487,8 @@ export function readRawToolResult({
       return { ok: false, reason: "unreadable-file", toolCallId, retryable: false };
     }
     ensureShadowDir(dir, access);
-    tightenShadow(file, "file", access);
-    if (!pathDefinitelyAbsent(`${file}.meta.json`)) {
-      tightenShadow(`${file}.meta.json`, "file", {
-        ...access,
-        allowSharedFileDisplacement: !isShadowRootOwned(),
-      });
-    }
+    if (!tightenRawPair(file, access, rawParentId))
+      return { ok: false, reason: "missing-file", toolCallId, retryable: true };
   }
   return readExistingSafe(file, toolCallId, { includeText });
 }
@@ -1088,7 +1089,10 @@ function captureToolResultLocked({
       if (pathDefinitelyAbsent(file)) {
         return { ok: false, reason: "missing-file", toolCallId, retryable: true };
       }
-      if (!isShadowRootOwned() && pathDefinitelyAbsent(metaPath)) {
+      // EEXIST means another writer published the body, even if we own
+      // the rotation lock. A first miss is a publication race. Do not let
+      // Windows ACL recovery classify it as loss of the whole pair.
+      if (pathDefinitelyAbsent(metaPath)) {
         return { ok: false, reason: "missing-meta", toolCallId, retryable: true };
       }
       const existing = readProtectedExisting();

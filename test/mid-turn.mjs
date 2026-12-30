@@ -383,6 +383,7 @@ test("a successful mid-turn cut requires both step spacing and fresh growth", as
 
 test("a long tool turn stays bounded and a new turn receives its own budget", async t => {
   const env = setup(t, { tokens: 90000 });
+  env.agent.options.contextWindow = 1000000;
   env.engine.prestepWaitTimeoutMs = 15000;
   const { f, run, h } = env;
   await run();
@@ -409,6 +410,7 @@ test("a long tool turn stays bounded and a new turn receives its own budget", as
 
 test("mid-turn rewrite budget limits repeated high-volume tool steps before the cut cap", async t => {
   const env = setup(t, { tokens: 90000 });
+  env.agent.options.contextWindow = 1000000;
   const { f, run, h } = env;
   await run();
   for (let step = 9; step <= 36; step += 4) await moreSteps(env, step, 4, 6800);

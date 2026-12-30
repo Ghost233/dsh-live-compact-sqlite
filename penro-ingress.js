@@ -439,11 +439,18 @@ function pressureCandidate(exec, result, text, dispatches) {
     return searches.has(exec.name) || shellExitMarker(exec.name, result, text) === "\n[exit code: 0]";
   }
   if (!dispatches.length) return false;
-  const pending = new Set();
+  const pending = new Map(), seen = new Set();
   for (const { type, data } of dispatches) {
-    if (!searches.has(data.name) || !data.subCallId) return false;
-    if (type === "tool/ptc-dispatch-start") pending.add(data.subCallId);
-    else if (data.isError !== false || data.error || !pending.delete(data.subCallId)) return false;
+    const { name, subCallId } = data;
+    if (!searches.has(name) || typeof subCallId !== "string" || !subCallId.trim()) return false;
+    if (type === "tool/ptc-dispatch-start") {
+      if (seen.has(subCallId)) return false;
+      seen.add(subCallId);
+      pending.set(subCallId, name);
+    } else {
+      if (type !== "tool/ptc-dispatch" || data.isError !== false || data.error || pending.get(subCallId) !== name) return false;
+      pending.delete(subCallId);
+    }
   }
   return pending.size === 0;
 }
@@ -548,12 +555,13 @@ export function prepareOffload(engine, exec, result, controller, settings, revis
     (terminal && (!interrupted || terminal.code !== 0) ? "\n" + terminal.marker : "");
   // Lexical sampling is safe for an unsuccessful command. Only a successful
   // observation may supply numeric evidence or a revision comparison.
-  const eligible = modern && !result.isError && !interrupted && (!marker || marker === "\n[exit code: 0]") &&
-    (!terminal || terminal.code === 0);
+  const successful = !marker || marker === "\n[exit code: 0]" ||
+    (terminal?.code === 0 && marker === "\n" + terminal.marker);
+  const eligible = modern && !result.isError && !interrupted && successful && (!terminal || terminal.code === 0);
   const raw = terminal ? terminal.body : text;
   const rawLines = raw === text ? lines : raw.split("\n");
   const sample = modern
-    ? (!result.isError || terminal) && structured(raw, rawLines, settings, controller.estimate, eligible)
+    ? structured(raw, rawLines, settings, controller.estimate, eligible)
     : !result.isError && structured(text, lines, settings);
   const withoutStatus = text => marker && text.trimEnd().endsWith(marker)
     ? text.trimEnd().slice(0, -marker.length).replace(/\r$/, "") : text;
@@ -623,6 +631,10 @@ export function prepareOffload(engine, exec, result, controller, settings, revis
       if (!notice && !candidate && total <= tableBudget(controller.contextWindow) &&
           engine.tableFits?.(agent, controller, total)) return;
       gap = incomplete;
+      if (!table.complete && revisionNotice?.compared && notice && sample) {
+        const combined = price([notice, sample, gap].join("\n"));
+        if (combined.cost <= budget) selected = combined;
+      }
     }
   } else if (eligible && large && sample) {
     gap = "[incomplete large result: read the original before using omitted rows]";

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 // Literal package imports freeze every named/default export on every public
 // subpath in 88f7563. Relative imports would miss package export-map failures.
+import { DEFAULTS } from "../settings.js";
 import Entry, { preflightConfig } from "dsh-live-compact";
 import Engine, {
   BIG_GATE, freshShadowFile, isCheckpoint, planMessages, saveShadow,
@@ -22,7 +23,7 @@ test("88f7563 public subpaths and named imports remain compatible", () => {
   for (const value of [Entry, preflightConfig, Engine, freshShadowFile, isCheckpoint,
     planMessages, saveShadow, saveShadowImpl, spineCheckpointSource, Gate,
     packageLoadable, rewritePresetConfig, searchShadow]) assert.equal(typeof value, "function");
-  assert.equal(BIG_GATE, 650000);
+  assert.equal(BIG_GATE, DEFAULTS.bigGate);
   assert.equal(GATE_SERVICE, "liveCompactPresetGate");
   assert.equal(typeof PRESET_ENGINE_CONFIG, "object");
   assert.equal(saveShadow, saveShadowImpl);

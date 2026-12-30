@@ -1,7 +1,10 @@
 // Derived from Penro Loop v1.2.0 by Xiangjin Xie (muzhi-xie/penro-loop).
 // Apache-2.0, see NOTICE and LICENSE-PENRO. Adapted for DSH Live Compact.
 import { agentLoopMarkers } from "./adapter.js";
-import { hybridSettings } from "./settings.js";
+import { compactPrefixMessages } from "./compact-prefix.js";
+import { confirmedPrefix, leavePrefix, mayProject, stagePrefix } from "./penro-prefix-state.js";
+import { continuation as continuing, opaquePrefixMessage, prefixRoute } from "./penro-route.js";
+import { hybridSettings, routeSettings } from "./settings.js";
 import { isBridgeCallId, MAX_FOLD_CHANGES, PenroSessionController } from "./penro-fold.js";
 import { changeControls, controlStatus, paused } from "./penro-controls.js";
 import { registerLiveCompactDock } from "./penro-dock.js";
@@ -103,6 +106,17 @@ export function currentAgent(engine, agent, pairing) {
   return !registered || original(registered) === original(agent);
 }
 
+const otherEngine = "This session is managed by another compaction engine (other-compaction-engine)";
+function externallyManaged(engines, agent) {
+  const active = activeCompaction(agent);
+  return active != null && original(active) === original(activeCompaction(agent)) &&
+    ![...engines].some(candidate => original(active) === original(candidate));
+}
+
+function unavailable(engines, agent) {
+  return externallyManaged(engines, agent) ? otherEngine : "No active Live Compact session";
+}
+
 function register(tools, engines, pairing) {
   function owner(agent) {
     for (const engine of engines) if (currentAgent(engine, agent, pairing) && owns(engine, agent)) return engine;
@@ -111,24 +125,26 @@ function register(tools, engines, pairing) {
     name: "live_compact_context",
     host: "independent",
     description:
-      `Read exact archived lines from Live Compact shadow items (action='read', target='ingress:<id>'|'cut:<id>'|'fold:<id>'|'official:<id>'|'<toolCallId>', optional offset/limit/query), search completed context groups (action='find', queries=[...]), or fold completed multi-stage history ranges (action='fold' or 'replace', changes=[{start_id, end_id?, text}], 1–${MAX_FOLD_CHANGES} changes) ONLY when a <live_compact_notice> is present. Call alone. Use text:null to archive and delete a span. To merge non-adjacent summaries, delete the earlier summary and supply reconciled text for the later span in the same call. Only a single experimental append-only factual correction may proceed without a notice.`,
+      `Read exact archived lines from Live Compact shadow items (action='read', target='ingress:<id>'|'cut:<id>'|'fold:<id>'|'official:<id>'|'<toolCallId>', optional offset/limit/query), search completed context groups (action='find', queries=[...]), or fold completed multi-stage history ranges (action='fold' or 'replace', changes=[{start_id, end_id?, text}], 1–${MAX_FOLD_CHANGES} changes, subject to the notice limit) ONLY when a <live_compact_notice> is present. Send queries only for find and changes only for fold or replace. Call alone. Use text:null to archive and delete a span. To merge non-adjacent summaries, delete the earlier summary and supply reconciled text for the later span in the same call. Only a single experimental append-only factual correction may proceed without a notice.`,
     parameters,
     isConcurrencySafe: () => false,
     output: { schema: { type: "string" }, render: (_args, text) => [{ type: "text", text }] },
     async execute(args, exec) {
       const engine = owner(exec.agent);
-      if (!engine) throw Error("No active Live Compact session");
+      if (!engine) throw Error(unavailable(engines, exec.agent));
       const session = exec.agent.session;
-      // Reads and folds can synchronously rotate the same root as a sibling
-      // session's metrics. Wait here, never after accepting a preview.
-      let metrics;
-      while ((metrics = pendingIngressMetrics())) {
-        await metrics;
+      // A deferred metrics receipt can wake this read while the next archive
+      // is already writing. A synchronous recall log must not steal its lock.
+      const action = Object.prototype.hasOwnProperty.call(args, "action") ? args.action ?? null : null;
+      let pending;
+      while ((pending = pendingIngressMetrics() ?? (action === "read" && engine.pendingIngressWrites?.()))) {
+        await pending;
+        exec.signal?.throwIfAborted();
         if (owner(exec.agent) !== engine || exec.agent.session !== session)
-          throw Error("No active Live Compact session");
+          throw Error(unavailable(engines, exec.agent));
       }
       const controller = sessionController(engine, exec.agent, pairing);
-      return JSON.stringify(await controller.execute(args, exec));
+      return JSON.stringify(await controller.execute(args, exec, action));
     },
   });
   let stop, stopGuard, stopCapture;
@@ -225,29 +241,136 @@ function sessionController(engine, agent, pairing) {
   return (state.penro ??= new PenroSessionController(engine, state, pairing).configure(agent));
 }
 
+const liveStreams = new WeakMap();
+const legacyScope = Object.freeze({ first: 0 });
+
+// A native Responses compaction route owns its wire prefix, including the
+// first request before it returns a signed item. Check the exact route only.
+function nativeRoute(config, options) {
+  const rows = config?.responsesCompactionRoutes;
+  const list = typeof rows?.get === "function" ? rows.get() : rows;
+  return Array.isArray(list) && list.some(row =>
+    row?.provider === options.provider && row?.model === options.model);
+}
+
+function permitPrefix(engine, agent, state, options) {
+  if (paused(state) || state.guardedRequest || !hybridSettings(engine.liveConfig).firstStepPrefix ||
+      options.signal?.aborted || options.sessionId !== agent.session.id ||
+      routeSettings(engine.liveConfig).appendOnlyReasoningGuard === "on" ||
+      nativeRoute(engine.liveConfig, options) || continuing(options) || continuing(agent.options) ||
+      continuing(agent.session.requestHeader?.()?.config) || continuing(agent.session.requestContext?.()) ||
+      options.messages.some((m, i) => opaquePrefixMessage(m, options.messages, i, options))) return false;
+  return prefixRoute(engine, agent, options);
+}
+
+function prefixRequest(engine, agent, state, options, request, markers, active, scope) {
+  const { session } = agent;
+  const checkpoint = options.messages[1];
+  if (checkpoint?.source?.kind !== "compact-checkpoint" || !markers.markAgentLoopRequest) return request;
+  // A suffix-only grant cannot move the head. Never recompute that decision
+  // at a different point in the host's stream or issue an extra model call.
+  const route = scope?.first === 0 && active(engine) && permitPrefix(engine, agent, state, options);
+  if (!route) {
+    leavePrefix(session, checkpoint, "guarded", original(engine));
+    return request;
+  }
+  if (!mayProject(session, checkpoint, original(engine))) return request;
+  const ordered = compactPrefixMessages(session, options.messages, stable =>
+    stable.every(item => options.messages.some(message => message.id === item.id)));
+  if (ordered === options.messages) {
+    leavePrefix(session, checkpoint, "unchanged", original(engine));
+    return request;
+  }
+  const stable = ordered.slice(1, ordered.indexOf(checkpoint));
+  // Penro may already have appended a notice. Leave it, the original
+  // request marker and the prepared registration in their own roles.
+  const messages = request === options ? ordered : Object.freeze([...ordered, ...request.messages.slice(options.messages.length)]);
+  let projected;
+  try {
+    projected = Object.freeze(markers.markAgentLoopRequest({ ...request, messages }));
+  } catch { /* A host marker that cannot be copied must not alter dispatch. */ }
+  if (projected?.messages !== messages || projected.sessionId !== session.id) {
+    leavePrefix(session, checkpoint, "guarded", original(engine));
+    return request;
+  }
+  if (!stagePrefix(session, checkpoint, stable, route, {
+    owner: new WeakRef(original(engine)), active: new WeakRef(active), agent: new WeakRef(original(agent)),
+    signal: options.signal && new WeakRef(options.signal),
+  })) return request;
+  return projected;
+}
+
+export function prefixSummary(engine, agent, session, selected, options) {
+  try {
+    const checkpoint = selected?.[1];
+    if (checkpoint?.source?.kind !== "compact-checkpoint" || options.messages?.length !== selected.length + 1 ||
+        agent.session !== session || !owns(engine, agent)) return options;
+    // Manual compact commands arrive through a Cordis proxy. Ask the
+    // registered engine for the real service before checking the stream slot.
+    const llm = original(original(engine).hostService("llm"));
+    const live = liveStreams.get(llm.streamWithRegistration ?? llm.stream);
+    const state = engine.sessionState.get(session.id);
+    if (!state || !live?.active(engine) || !currentAgent(engine, agent, live.pairing)) return options;
+    const route = permitPrefix(engine, agent, state, options);
+    if (!route) return options;
+    const history = options.messages.slice(0, -1);
+    if (!history.every((m, i) => m === selected[i])) return options;
+    const ordered = compactPrefixMessages(session, history, stable =>
+      confirmedPrefix(session, checkpoint, stable, route, original(engine), original(agent)));
+    if (ordered === history || (engine.historyEditScope &&
+        engine.historyEditScope(agent, undefined, "request")?.first !== 0)) return options;
+    return { ...options, messages: [...ordered, options.messages.at(-1)] };
+  } catch {
+    return options;
+  }
+}
+
+// A prepared dispatch owns this call's model capabilities before the session
+// has a usage anchor. Do not add internal budget fields to the wire request.
+function preparedOptions(options, prepared) {
+  const { config, modelInfo } = prepared ?? {};
+  if (!modelInfo || (config && (config.provider !== options.provider || config.model !== options.model))) return options;
+  const contextWindow = modelInfo.context?.contextWindow ?? options.contextWindow;
+  // Basic reserves zero when neither the prepared call nor the adapter
+  // supplies a cap. Carry that zero through later header/context lookups.
+  const maxTokens = config?.maxTokens ?? options.maxTokens ?? modelInfo.defaultMaxTokens ?? 0;
+  return { ...options, contextWindow, maxTokens };
+}
+
 // Cordis waterfall next() takes *no* arguments. Changing the request inside a
 // listener cannot change the final closure. Intercept the one instance dispatch
 // immediately before the waterfall, preserving the host's prepared registration.
-function wrap(llm, engines, pairing, markers) {
+function wrap(llm, engines, pairing, brands) {
   const key = typeof llm.streamWithRegistration === "function" ? "streamWithRegistration" : "stream";
   const descriptor = Object.getOwnPropertyDescriptor(llm, key);
   const dispatch = llm[key];
+  const active = (owner, agent) => llm[key] === wrapped &&
+    (engines.has(owner) || Array.from(engines).some(e => original(e) === original(owner))) &&
+    (!agent || (currentAgent(owner, agent, pairing) && owns(owner, agent)));
   function wrapped(options, ...rest) {
     let request = options;
-    if (options?.sessionId && Array.isArray(options.messages) && markers.isAgentLoopRequest?.(options)) {
+    const markers = options?.sessionId && Array.isArray(options.messages) &&
+      (brands.pairs ?? [brands]).find(pair => pair.isAgentLoopRequest?.(options));
+    if (markers) {
       for (const engine of engines) {
         const state = engine.sessionState.get(options.sessionId);
         const agent = pairing.liveAgent(state);
         if (!currentAgent(engine, agent, pairing) || !owns(engine, agent)) continue;
         let controller;
+        // The legacy guard records its decision on state.guardedRequest.
+        // A scoped engine must supply its own grant inside this dispatch.
+        const scope = engine.historyEditScope ? null : legacyScope;
         try {
           controller = sessionController(engine, agent, pairing);
-          if (paused(state) || engine.appendOnlyGuard(agent, options) || !hybridSettings(engine.liveConfig).stageFold) {
+          const policyOptions = preparedOptions(options, key === "streamWithRegistration" ? rest[0] : undefined);
+          // A paused request can start a server-side continuation that survives resume.
+          if (engine.appendOnlyGuard(agent, policyOptions) || paused(state) || !hybridSettings(engine.liveConfig).stageFold) {
             controller.invalidateGrant();
-            controller.configure(agent, options);
+            controller.configure(agent, policyOptions);
+            request = prefixRequest(engine, agent, state, options, request, markers, active, scope);
             break;
           }
-          const text = controller.notice(agent, options);
+          const text = controller.notice(agent, policyOptions);
           if (text) {
             const notice = pairing.createUserMessage({
               content: [{ type: "text", text }],
@@ -257,6 +380,7 @@ function wrap(llm, engines, pairing, markers) {
             request = Object.freeze(markers.markAgentLoopRequest({ ...options, messages }));
             controller.l3SinceAttach.notices++;
           }
+          request = prefixRequest(engine, agent, state, options, request, markers, active, scope);
         } catch (error) {
           engine.ctx.logger?.warn?.("Live Compact notice unavailable: " + error.message);
         } finally {
@@ -269,7 +393,9 @@ function wrap(llm, engines, pairing, markers) {
     return Reflect.apply(dispatch, this, [request, ...rest]);
   }
   Object.defineProperty(llm, key, { configurable: true, writable: true, value: wrapped });
+  if (brands.isAgentLoopRequest && brands.markAgentLoopRequest) liveStreams.set(wrapped, { active, pairing });
   return () => {
+    liveStreams.delete(wrapped);
     if (llm[key] !== wrapped) return;
     if (descriptor) Object.defineProperty(llm, key, descriptor);
     else delete llm[key];
@@ -356,6 +482,30 @@ function controlsFor(engines, pairing) {
     const session = agent ? agent.session : engine.hostService("sessions")?.get?.(id);
     if (session?.id === id && isChild(session.header, id)) return session;
   }
+  function writable(engine, agent, controller) {
+    const { session } = agent;
+    if (!controller?.state || controller.state.retired ||
+        [controller, controller.state, session, agent].some(x => x.readOnly || x.writable === false)) return false;
+    const { header, id } = session;
+    const addresses = [agent.subagent?.address, session.subagent?.address].filter(Boolean);
+    const modes = [agent.subagent?.mode, session.subagent?.mode, header?.subagentMode].filter(m => m != null);
+    if (header?.origin !== "subagent" && !addresses.length && !modes.length) return true;
+    if (!isChild(header, id)) return false;
+    for (const address of addresses) {
+      if (address.childSessionId !== id || address.parentSessionId !== header.parentSession) return false;
+      modes.push(address.mode);
+    }
+    // A fork may inherit the parent's descriptor. Only the child's own
+    // projected descriptor can authorize writes without a live address.
+    try {
+      const identity = engine.hostService("sessionProjections")?.getProjections?.(session, ["subagent"])?.values?.subagent;
+      if (identity) {
+        if (!Number.isSafeInteger(identity.seq) || session.isOwnSeq?.(identity.seq) !== true) return false;
+        modes.push(identity.mode);
+      }
+    } catch { /* Older hosts may only expose a live address. */ }
+    return modes.length > 0 && modes.every(mode => mode === "continuable");
+  }
   function run(sessionId, request, invokingAgent, details = false) {
     if (!sessionId) return null;
     let resident = false, unmanaged = false;
@@ -369,14 +519,14 @@ function controlsFor(engines, pairing) {
       if (agent.session?.id !== sessionId) continue;
       if (invokingAgent && !currentAgent(engine, agent, pairing)) continue;
       if (!owns(engine, agent)) {
-        const active = activeCompaction(agent);
-        // Missing or unstable lookups cannot establish a competing owner.
-        if (active != null && original(active) === original(activeCompaction(agent)) &&
-            ![...engines].some(candidate => original(active) === original(candidate))) unmanaged = true;
+        if (externallyManaged(engines, agent)) unmanaged = true;
         continue;
       }
       const controller = sessionController(engine, agent, pairing);
-      if (request) changeControls(controller.state, agent, request.action, request.preset);
+      if (request) {
+        if (!writable(engine, agent, controller)) return null;
+        changeControls(controller.state, agent, request.action, request.preset);
+      }
       const session = agent.session;
       const result = controlStatus(engine, agent, controller, { dock: !invokingAgent });
       if (details !== "1") return result;
@@ -460,7 +610,7 @@ function controlsFor(engines, pairing) {
         const status = await run(agent?.session?.id, action === "status" ? null : { action, preset }, agent);
         return status
           ? { kind: "success", text: "Live Compact " + JSON.stringify(status, null, 2) }
-          : { kind: "error", text: "No active Live Compact session" };
+          : { kind: "error", text: unavailable(engines, agent) };
       } catch {
         return { kind: "error", text: "Live Compact could not access session controls" };
       }

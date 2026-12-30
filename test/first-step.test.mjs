@@ -63,6 +63,26 @@ test("first step: opt-in moves only existing messages, including an independent 
   assert.equal(x.session.seq, before);
 });
 
+test("first step: check the live controls again after pre-step listeners finish", async t => {
+  const x = await setup(t, { firstStepPrefix: true, localCut: false });
+  const state = x.engine.stateFor(x.agent);
+  state.frozen = true;
+  assert.equal(await preStep(x, batch), batch);
+  state.frozen = false;
+  for (const [object, key, value] of [
+    [state, "frozen", true], [state, "enabled", false], [x.engine.liveConfig, "firstStepPrefix", false],
+  ]) {
+    const original = object[key];
+    assert.equal(await preStep(x, async () => {
+      await Promise.resolve();
+      object[key] = value;
+      return batch;
+    }), batch);
+    object[key] = original;
+    assert.deepEqual((await preStep(x, batch)).messages, [rules, skills, task, runtime, time]);
+  }
+});
+
 function status(x, dock = true) {
   const controller = x.controller() ?? new PenroSessionController(x.engine, x.engine.stateFor(x.agent)).configure(x.agent);
   return controlStatus(x.engine, x.agent, controller, { dock });
@@ -91,6 +111,39 @@ async function request(x, turn, step, input, blocks, usage) {
   publish(x, "step/end", at);
   return decision.messages;
 }
+
+test("first step: do not transfer an admitted batch to a reopened session with the same id", async t => {
+  const x = await setup(t, { firstStepPrefix: true, localCut: false });
+  const original = x.agent.session;
+  const reopened = {
+    id: original.id, header: original.header, inheritedEventCount: 0,
+    surface: { nodes: [] }, requestHeader: () => undefined,
+  };
+  try {
+    assert.equal(await preStep(x, async () => {
+      await Promise.resolve();
+      x.agent.session = reopened;
+      return batch;
+    }), batch);
+  } finally {
+    x.agent.session = original;
+  }
+  assert.deepEqual((await preStep(x, batch)).messages, [rules, skills, task, runtime, time]);
+});
+
+test("first step: a new agent can take over the same session while the previous callback is pending", async t => {
+  const x = await setup(t, { firstStepPrefix: true, localCut: false });
+  const successor = { ...x.agent };
+  const result = await preStep(x, async () => {
+    await Promise.resolve();
+    x.engine.stateFor(successor, { created: true });
+    return batch;
+  });
+  assert.equal(result, batch);
+  // Looking up the outgoing agent must not bind it back to the session.
+  const next = await preStep(x, batch, { agent: successor });
+  assert.deepEqual(next.messages, [rules, skills, task, runtime, time]);
+});
 
 test("first step: restoring under a disabled preset preserves actual zero reads in the dock only", async t => {
   const x = await setup(t, { firstStepPrefix: true, localCut: false, stageFold: false });

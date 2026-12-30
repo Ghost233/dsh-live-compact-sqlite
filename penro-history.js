@@ -6,13 +6,14 @@ import { backgroundJobReceipt } from "./plan.js";
 
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const totals = ["ingressOffloadCount", "ingressSavedTokens", "localCutCount", "cutSavedTokens",
-  "stageFoldCount", "foldSavedTokens", "nativeCompactions", "cacheReads", "promptTokens"];
+  "stageFoldCount", "foldCallCount", "foldSavedTokens", "nativeCompactions", "cacheReads", "promptTokens"];
 
 // Several compaction engines can maintain one live Session. Only the writer
 // sees the commit, while the status route may belong to another engine.
 // Snapshots contain only live deltas, never replayed totals or messages.
 const liveCuts = new WeakMap();
 const liveNative = new WeakMap();
+const countedNative = new WeakMap();
 // Session.append may synchronously bind a sibling engine before recordLocalCut.
 // Exclude that replacement from its prefix so it belongs only to the live delta.
 const pendingCuts = new WeakMap();
@@ -75,9 +76,18 @@ function syncNative(state, session) {
   prefix.native = current;
 }
 
-export function recordNativeCompaction(state, session) {
+export function recordNativeCompaction(state, session, seq, compactionId) {
+  if (!Number.isSafeInteger(seq) || seq < 1 || !compactionId) return false;
+  const event = session.eventAt(seq);
+  if (event?.seq !== seq || event.type !== "user/message" || event.data?.source?.compactionId !== compactionId ||
+      replacementKind(event, session.eventAt(seq - 1)) !== "native") return false;
+  let seen = countedNative.get(session);
+  if (!seen) countedNative.set(session, seen = new Set());
+  if (seen.has(seq)) return false;
+  seen.add(seq);
   liveNative.set(session, (liveNative.get(session) ?? 0) + 1);
   syncNative(state, session);
+  return true;
 }
 
 function syncLive(state, session) {
@@ -244,7 +254,7 @@ function ingressReceipt(event, estimate) {
 
 // The host and Live Compact use different sources for native summaries.
 // A deterministic local extract can use the same source as a native rewrite.
-function replacementKind(event, previous) {
+export function replacementKind(event, previous) {
   const src = event.data?.source, op = event.surfaceOp, refs = event.sourceEventSeqs;
   if (typeof src?.compactionId !== "string" || !src.compactionId || !Array.isArray(refs)) return;
   if (op?.op !== "replace" || !["compaction/prune", "compaction/summary"].includes(previous?.type)) return;
@@ -315,6 +325,7 @@ function checkpoint(stats, event, previous, lastTool, estimate) {
   // event can be interleaved in the log. Corrections do not save tokens.
   if (fold && op === "append" && refs.length >= 3 && lastTool != null && refs[1] === lastTool) {
     stats.stageFoldCount++;
+    stats.foldCallCount++;
     return;
   }
   const kind = replacementKind(event, previous);
@@ -330,7 +341,7 @@ function checkpoint(stats, event, previous, lastTool, estimate) {
       const change = price.shadowedTokenCount - card;
       if (fold) return change;
       stats.cutSavedTokens += Math.max(0, change);
-    }
+    } else if (fold) return 0;
   } else if (kind === "native") {
     stats.nativeCompactions++;
     stats.afterCompact = { state: "pending" };
@@ -371,6 +382,7 @@ async function summarize(session, end, meter, classify) {
       const change = checkpoint(stats, event, previous, lastTool, estimate);
       if (change !== undefined) {
         if (lastFoldSeq !== seq - 2) {
+          stats.foldCallCount++;
           stats.foldSavedTokens += Math.max(0, foldNet);
           foldNet = 0;
         }

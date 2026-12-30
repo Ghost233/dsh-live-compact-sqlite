@@ -7,7 +7,7 @@ import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { skipLiveOfficialCompaction } from "../cooldown.js";
 import { contentHash } from "../raw.js";
 import { resolveEngine, resolveProviderBaseURL, selectCutIndexes } from "../plan.js";
-import { DEFAULTS } from "../settings.js";
+import { DEFAULTS, cutSettings } from "../settings.js";
 import { fixture, runtime } from "./helpers/runtime.mjs";
 
 const inheritedEnv = new Map(["SPINE_ENGINE", "DEEPSEEK_BASE_URL"].map((key) => [key, process.env[key]]));
@@ -339,7 +339,7 @@ test("#29 once-only cooldown survives LRU eviction, engine replacement and actua
   assert.equal(reload.skipLiveOfficialCompaction(f.session), false);
   const reloaded = (await import("../index.js?issue29-hot-reload")).default;
   const lastPair = work(f, "after-module-reload");
-  const hotEngine = h.engine({}, "local", reloaded).engine;
+  const hotEngine = h.engine({ billingMode: "metered", minTokens: 20000 }, "local", reloaded).engine;
   h.capture(hotEngine, f);
   await hotEngine.finishTurn(f.agent());
   assert.deepEqual(f.summaries().at(-1).data.shadowedSeqs, lastPair);
@@ -374,7 +374,7 @@ test("#29 restored recent card still respects the optional timing setting and sp
   await engine.finishTurn(f.agent());
   await engine.finishTurn(f.agent());
   assert.equal(hash(f), before, "time window applies independently to restored cards");
-  engine.liveConfig = { cooldownMs: 0 };
+  engine.liveConfig = { ...engine.liveConfig, cooldownMs: 0 };
   await engine.finishTurn(f.agent());
   assert.deepEqual(f.summaries().at(-1).data.shadowedSeqs, pair);
   const next = work(f, "after-spine");
@@ -476,8 +476,11 @@ test("#49 disposed CLI maintenance still finishes an already-started local cut",
 });
 
 test("#29 defaults preserve the 1000 chunk minimum, 32000 rail, and 48000 cloud urgent line", () => {
-  assert.deepEqual(DEFAULTS, { minTokens: 20000, keepRounds: 3, keepRoundTokens: 32000, pointerTokens: 0,
-    chunkMin: 1000, turnEndMinGain: 0, chunkMax: 32000, bigGate: 650000, cooldownMs: 0 });
+  const { bigGate, minTokens, ...fixed } = DEFAULTS;
+  assert.deepEqual(fixed, { keepRounds: 3, keepRoundTokens: 32000, pointerTokens: 0,
+    chunkMin: 1000, turnEndMinGain: 0, chunkMax: 32000, cooldownMs: 0 });
+  assert.equal(cutSettings({}, {}).bigGateExplicit, false);
+  assert.equal(cutSettings({ bigGate, minTokens }, {}).bigGateExplicit, true);
   const items = (tokens) => [{ type: "user", tokens: 80 }, { type: "tool", tokens }];
   assert.equal(selectCutIndexes(items(999), { engine: "local" }), null);
   assert.ok(selectCutIndexes(items(1000), { engine: "local" }));
@@ -487,8 +490,9 @@ test("#29 defaults preserve the 1000 chunk minimum, 32000 rail, and 48000 cloud 
   assert.ok(selectCutIndexes(items(3000), { engine: "cloud", totalTokens: 48000 }));
 });
 
-test("#29 restored account history still obeys the minTokens and absolute bigGate boundaries", async (t) => {
+test("#29 restored account history obeys explicit minTokens and bigGate boundaries", async (t) => {
   const h = routing(t);
+  h.engine.liveConfig = { ...h.engine.liveConfig, minTokens: 20000, bigGate: 650000 };
   for (const [totalTokens, cut] of [[19999, false], [20000, true], [649999, true], [650000, false]]) {
     const f = fixture();
     official(f);

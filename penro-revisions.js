@@ -2,6 +2,7 @@ import { jsonFields } from "./penro-json-fields.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { exitCodeOf } from "./plan.js";
+import { terminalStatus } from "./penro-tables.js";
 import { validArchiveId, validId } from "./penro-ids.js";
 import { loadArchive } from "./penro-vault.js";
 
@@ -14,11 +15,12 @@ const revision = n => Number.isSafeInteger(n) && n >= 0;
 // Preserve all bytes between outer separators. JSON.parse validates only;
 // numeric spellings, duplicate fields and whitespace come from the source.
 function rows(text) {
-  if (typeof text !== "string" || text.length > maxChars || !text.isWellFormed() ||
-      text[0] !== "[" || !text.endsWith("]")) return;
+  if (typeof text !== "string" || text.length > maxChars || !text.isWellFormed()) return;
   let length;
   try { length = JSON.parse(text).length; } catch { return; }
-  if (!length) return text === "[]" ? [] : undefined;
+  text = text.trim();
+  if (text[0] !== "[" || !text.endsWith("]")) return;
+  if (!length) return [];
   if (length > 8192) return;
   const values = [];
   let depth = 0, quoted = false, start = 1;
@@ -51,8 +53,19 @@ function splice(values, changes) {
   return output.concat(values.slice(cursor));
 }
 
+function arrayFrame(text) {
+  const open = text.indexOf("["), close = text.lastIndexOf("]");
+  const empty = !text.slice(open + 1, close).trim();
+  return [text.slice(0, empty ? close : open + 1), text.slice(close)];
+}
+
+function reconstruct(values, changes, frame) {
+  const [open, close] = changes[0]?.frame ?? frame;
+  return open + splice(values, changes).join(",") + close;
+}
+
 export function applyDelta(text, changes) {
-  return "[" + splice(rows(text), changes).join(",") + "]";
+  return reconstruct(rows(text), changes, arrayFrame(text));
 }
 
 // A unique literal row is a resynchronization point, not an object ID.
@@ -96,14 +109,19 @@ function differences(a, b) {
 }
 
 export function tableDelta(before, after) {
-  return verifiedEdits(rows(before), after);
+  return verifiedEdits(rows(before), before, after);
 }
 
-function verifiedEdits(a, after) {
+function verifiedEdits(a, before, after) {
   const b = rows(after);
   if (!a || !b) return;
   const changes = differences(a, b);
-  if ("[" + splice(a, changes).join(",") + "]" === after) return changes;
+  const original = arrayFrame(before), current = arrayFrame(after);
+  if (!isDeepStrictEqual(original, current)) {
+    if (!changes.length) changes.push({ start: 0, remove: 0, insert: [] });
+    changes[0].frame = current;
+  }
+  if (reconstruct(a, changes, original) === after) return changes;
 }
 
 function predecessor(event, session, callId) {
@@ -259,6 +277,14 @@ function resolve(session, name, ref) {
 // Dependency declarations are event links, not instructions to read files.
 // Each edge must point backward to the current revision of that object.
 function currentInputs(session, name, table, prior) {
+  // Edges are unordered, but each must still name the very same result.
+  const edges = ({ dependsOn = [] }) => {
+    if (!Array.isArray(dependsOn) || dependsOn.length > 8) return;
+    return dependsOn.map(ref => [ref?.id, ref?.revision, ref?.callId])
+      .sort(([a], [b]) => typeof a === "string" && typeof b === "string" ? (a < b ? -1 : a > b ? 1 : 0) : 0);
+  };
+  const previous = edges(prior.declared);
+  if (!previous || !isDeepStrictEqual(previous, edges(table))) return false;
   const pending = [[table, session.seq], [prior.declared, prior.start]];
   const resolved = new Map();
   let left = 16;
@@ -360,7 +386,9 @@ function absentPaths(before, after, raw) {
 }
 
 function tables(raw) {
-  const text = raw.trim().replace(/\r?\n\[exit code: 0\]$/, "").trimEnd();
+  const status = terminalStatus(raw);
+  if (status && status.code !== 0) return;
+  const text = (status?.body ?? raw).trim();
   if (text.startsWith("[")) return { kind: "array", data: new Map([["", rows(text)]]) };
   if (!text.startsWith("{")) return;
   const fields = jsonFields(text);
@@ -593,6 +621,7 @@ function declaredText(request, changes, original) {
   if (changes.length > 24 || summary.items.length !== summary.count || summary.items.some(item => !item.line)) return summary;
   const edits = changes.map(({ start, remove, insert }) =>
     `start ${start}, delete ${remove}, insert [${insert.join(",")}]`);
+  if (changes[0]?.frame) edits.push("outer delimiters " + JSON.stringify(changes[0].frame));
   const title = `Table delta ${label} from ${base.id}@${base.revision} (tool ${base.callId}, event ${seq}).`;
   return { ...summary, full: `${title} Original zero-based positions, apply last first: ${edits.join("; ") || "unchanged"}.` };
 }
@@ -672,6 +701,6 @@ export function revisionText(sessionKey, request, text) {
   if (typeof before !== "string" || before.length > maxChars || !before.isWellFormed() ||
       text.length > maxChars || !text.isWellFormed()) return;
   if (request.observation) return observedText(before, text, request.file);
-  const original = rows(before), edits = verifiedEdits(original, text);
+  const original = rows(before), edits = verifiedEdits(original, before, text);
   if (edits) return declaredText(request, edits, original);
 }

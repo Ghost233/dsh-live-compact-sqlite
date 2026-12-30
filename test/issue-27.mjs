@@ -14,7 +14,7 @@ import { Worker } from "node:worker_threads";
 import { saveShadow } from "../index.js";
 import { shadowSections } from "../plan.js";
 import { captureOwnedToolResult, captureToolResult } from "../raw.js";
-import { CUTS_NAME, ensureShadowDir, flushDrainStats, listShadowEntries, noteShadowWarning, readCutStats, resetShadowAccessState, rotateShadow, shadowFileBody, tightenShadow, withShadowRoot, writeShadowFile } from "../shadow.js";
+import { appendDecision, CUTS_NAME, DECISIONS_NAME, ensureShadowDir, flushDrainStats, listShadowEntries, noteShadowWarning, readCutStats, resetShadowAccessState, recoverTimedOutShadowWorker, rotateShadow, shadowFileBody, tightenShadow, withShadowRoot, writeShadowFile } from "../shadow.js";
 
 const LOCK = ".spine-rotation.lock";
 const OWNER = ".spine-rotation.owner";
@@ -489,6 +489,266 @@ test("recovery requires a durable shared marker and cannot proceed after its flu
   });
   assert.equal(existsSync(join(f.dir, RECOVERED)), false);
   assert.equal(readFileSync(join(f.dir, LOCK), "utf8"), holder());
+});
+
+function deadFence(t, f) {
+  const pid = 190000001, kill = process.kill;
+  const fence = holder(pid, "e".repeat(48));
+  writeFileSync(join(f.dir, LOCK), fence);
+  t.mock.method(process, "kill", (id, signal) => {
+    if (id === pid && signal === 0) throw Object.assign(Error("fixture dead owner"), { code: "ESRCH" });
+    return kill.call(process, id, signal);
+  });
+  return { pid, fence };
+}
+
+test("recovered capacity: reclaim only a verified dead sibling while keeping the original fence", t => {
+  const f = fixture(t);
+  configure(t, f, false);
+  const { pid, fence } = deadFence(t, f);
+  const dead = plant(f, "old/cut-1-11111111.txt", 700);
+  writeFileSync(join(f.dir, "old", "owner"), String(pid));
+  const live = plant(f, "live/cut-2-11111111.txt", 80);
+  writeFileSync(join(f.dir, "live", "owner"), String(process.pid));
+  const missing = plant(f, "unknown/cut-3-11111111.txt", 80);
+  const current = plant(f, "mine/raw-1111111111111111.txt", 80);
+  const preserved = plant(f, "old/cut-4-11111111.txt", 80);
+  const pending = plant(f, "writing/cut-5-11111111.txt", 80);
+  writeFileSync(join(f.dir, "writing", "owner"), String(pid));
+  writeFileSync(pending + ".pending", "1");
+  const saved = backup(f, 200, { protectPaths: [preserved] });
+  assert.equal(statSync(saved.file).size, 200);
+  assert.equal(existsSync(dead), false);
+  for (const file of [live, missing, current, preserved, pending, pending + ".pending"]) assert.ok(existsSync(file), file);
+  assert.equal(readFileSync(join(f.dir, LOCK), "utf8"), fence);
+  assert.equal(readFileSync(join(f.dir, RECOVERED), "utf8"), fence);
+  assert.equal(rotation(f).estimated, undefined);
+});
+
+test("recovered capacity: protect unverified, live and replaced files while reclaiming known orphans", t => {
+  for (const kind of ["revived", "replaced", "unknown", "linked", "pending", "legacy-orphan", "current"]) {
+    const f = fixture(t);
+    configure(t, f, false);
+    const { pid, fence } = deadFence(t, f);
+    const file = plant(f, "old/cut-1-11111111.txt", 950), owner = join(f.dir, "old", "owner");
+    writeFileSync(owner, String(pid));
+    if (kind === "linked") fs.linkSync(file, join(f.base, "other"));
+    if (kind === "pending") writeFileSync(file + ".pending", "{");
+    if (kind === "legacy-orphan") writeFileSync(file + ".pending", "1");
+    let probes = 0;
+    const alive = id => {
+      if (id !== pid) return true;
+      probes++;
+      if (kind === "unknown") return undefined;
+      if (probes === 3 && kind === "revived") writeFileSync(owner, String(process.pid));
+      if (probes === 3 && kind === "replaced") {
+        renameSync(file, join(f.base, "old-body"));
+        writeFileSync(file, "new");
+      }
+      return false;
+    };
+    const result = rotation(f, 100, { sessionKey: kind === "current" ? "old" : "mine", alive });
+    if (kind === "legacy-orphan") {
+      assert.ok(result.ok);
+      assert.ok(!existsSync(file) && !existsSync(file + ".pending"));
+      assert.equal(readFileSync(join(f.dir, LOCK), "utf8"), fence);
+      continue;
+    }
+    assert.equal(result.ok, false, kind);
+    assert.deepEqual(f.calls.unlink, [], kind);
+    assert.ok(existsSync(file));
+    if (kind === "revived" || kind === "replaced") assert.ok(probes >= 3);
+    assert.equal(readFileSync(join(f.dir, LOCK), "utf8"), fence);
+  }
+});
+
+test("recovered capacity: a session directory alias cannot turn the current session into a dead sibling", t => {
+  const f = fixture(t);
+  configure(t, f, false);
+  const { pid, fence } = deadFence(t, f);
+  const file = plant(f, "original/cut-1-11111111.txt", 950);
+  writeFileSync(join(f.dir, "original", "owner"), String(pid));
+  symlinkSync(join(f.dir, "original"), join(f.dir, "mine"), process.platform === "win32" ? "junction" : "dir");
+  assert.equal(rotation(f, 100, { sessionKey: "mine" }).ok, false);
+  assert.deepEqual(f.calls.unlink, []);
+  assert.equal(statSync(file).size, 950);
+  assert.equal(readFileSync(join(f.dir, LOCK), "utf8"), fence);
+});
+
+test("recovered capacity: a changed token on the same claim inode revokes authority, including release", t => {
+  const f = fixture(t);
+  configure(t, f, false);
+  const { pid, fence } = deadFence(t, f);
+  const file = plant(f, "retired/cut-1-11111111.txt", 950);
+  writeFileSync(join(f.dir, "retired", "owner"), String(pid));
+  const claim = join(f.dir, ".spine-rotation.claim-rotation");
+  const peer = `${process.pid}:${"b".repeat(48)}\n`;
+  withShadowRoot(f.dir, () => {
+    writeFileSync(claim, peer);
+    assert.throws(() => rotation(f, 100, { sessionKey: "mine" }), { code: "ESHADOWBUSY" });
+  });
+  assert.deepEqual(f.calls.unlink, []);
+  assert.equal(statSync(file).size, 950);
+  assert.equal(readFileSync(claim, "utf8"), peer);
+  assert.equal(readFileSync(join(f.dir, LOCK), "utf8"), fence);
+});
+
+test("recovered capacity: concurrent module cannot write under a peer recovery claim", async t => {
+  const f = fixture(t);
+  configure(t, f, false);
+  const { fence } = deadFence(t, f);
+  const peer = await import(`../shadow.js?capacity=${Date.now()}`);
+  withShadowRoot(f.dir, () => {
+    assert.throws(() => peer.withShadowRoot(f.dir, () => assert.fail("peer entered")), { code: "ESHADOWBUSY" });
+  });
+  assert.equal(peer.rotateShadow({ dir: f.dir, cap: 1000, incomingBytes: 5 }).ok, true);
+  assert.equal(readFileSync(join(f.dir, LOCK), "utf8"), fence);
+});
+
+test("recovered capacity: protecting either member keeps the archive pair together", t => {
+  const f = fixture(t);
+  configure(t, f, false);
+  const { pid, fence } = deadFence(t, f);
+  const key = "ingress-" + "a".repeat(64);
+  const raw = plant(f, `closed/${key}.raw`, 810);
+  const meta = plant(f, `closed/${key}.json`, 170);
+  const owner = join(f.dir, "closed", "owner");
+  writeFileSync(owner, String(pid));
+  const denied = rotation(f, 100, { sessionKey: "mine", protectPaths: [meta] });
+  assert.equal(denied.ok, false);
+  assert.equal(existsSync(raw) && existsSync(meta), true);
+  const accepted = rotation(f, 100, { sessionKey: "mine" });
+  assert.equal(accepted.ok, true);
+  assert.equal(accepted.deleted, 2);
+  assert.equal(existsSync(raw) || existsSync(meta), false);
+  assert.equal(readFileSync(join(f.dir, LOCK), "utf8"), fence);
+});
+
+test("recovered capacity: refuse a changed body even with the same size and inode", t => {
+  const f = fixture(t);
+  configure(t, f, false);
+  const { pid } = deadFence(t, f);
+  const file = plant(f, "closed/cut-1-aaaaaaaa.txt", 950);
+  writeFileSync(join(f.dir, "closed", "owner"), String(pid));
+  let probes = 0;
+  const result = rotation(f, 150, { sessionKey: "mine", alive(id) {
+    if (id !== pid) return true;
+    if (++probes === 3) {
+      writeFileSync(file, "b".repeat(950));
+      utimesSync(file, 2, 2);
+    }
+    return false;
+  } });
+  assert.equal(result.ok, false);
+  assert.deepEqual(f.calls.unlink, []);
+  assert.equal(readFileSync(file, "utf8"), "b".repeat(950));
+});
+
+test("recovered capacity: a foreign same-PID claim does not grant recovery", t => {
+  const f = fixture(t);
+  configure(t, f, false);
+  const { fence } = deadFence(t, f);
+  const claim = join(f.dir, ".spine-rotation.claim-rotation");
+  const peer = `${process.pid}:${"b".repeat(48)}\n`;
+  writeFileSync(claim, peer);
+  assert.throws(() => withShadowRoot(f.dir, () => assert.fail("no proof of peer death")), { code: "ESHADOWBUSY" });
+  assert.equal(readFileSync(claim, "utf8"), peer);
+  assert.equal(readFileSync(join(f.dir, LOCK), "utf8"), fence);
+});
+
+test("recovered capacity: terminating a managed worker releases only its exact claim", t => {
+  const f = fixture(t);
+  configure(t, f, false);
+  const { fence } = deadFence(t, f);
+  const token = "b".repeat(48);
+  const claim = join(f.dir, ".spine-rotation.claim-rotation");
+  writeFileSync(claim, `${process.pid}:${token}\n`);
+  assert.equal(recoverTimedOutShadowWorker(f.dir, "c".repeat(48)), false);
+  assert.equal(existsSync(claim), true);
+  assert.equal(recoverTimedOutShadowWorker(f.dir, token), true);
+  assert.equal(rotation(f).ok, true);
+  assert.equal(readFileSync(join(f.dir, LOCK), "utf8"), fence);
+});
+
+test("decision journal: rollover survives a prior oversized log, torn line and full backup store", t => {
+  const f = fixture(t);
+  configure(t, f, false, 512);
+  const { fence } = deadFence(t, f);
+  const log = join(f.dir, DECISIONS_NAME);
+  const original = JSON.stringify({ old: "备".repeat(360000) }) + "\n";
+  const keep = JSON.stringify({ retain: "可恢复" }) + "\n";
+  const archive = plant(f, "other/cut-1-aaaaaaaa.txt", 4096);
+  writeFileSync(log, original + keep + '{"partial":');
+  withFsMock(t, "readdirSync", () => () => { throw Error("unexpected archive scan"); }, () => {
+    assert.equal(appendDecision(f.dir, { phase: "engine", sid: "mine" }), true);
+  });
+  const rows = readFileSync(log, "utf8").trimEnd().split("\n").map(JSON.parse);
+  assert.deepEqual(rows[0], { retain: "可恢复" });
+  assert.equal(rows[1].phase, "engine");
+  assert.equal(rows.length, 2);
+  assert.ok(statSync(log).size <= 1024 * 1024);
+  assert.equal(statSync(archive).size, 4096);
+  assert.equal(readFileSync(join(f.dir, LOCK), "utf8"), fence);
+});
+
+test("decision journal: recovered writes do not depend on a busy statistics writer", t => {
+  const f = fixture(t);
+  configure(t, f, false);
+  const { fence } = deadFence(t, f);
+  const lock = join(f.dir, "spine-stats.lock");
+  writeFileSync(lock, String(process.pid));
+  assert.equal(appendDecision(f.dir, { no: 1 }), true);
+  assert.equal(JSON.parse(readFileSync(join(f.dir, DECISIONS_NAME), "utf8")).no, 1);
+  assert.equal(readFileSync(lock, "utf8"), String(process.pid));
+  assert.equal(readFileSync(join(f.dir, LOCK), "utf8"), fence);
+});
+
+test("decision journal: never publish or unlink a replacement for the staged file", t => {
+  const f = fixture(t);
+  configure(t, f, false);
+  const log = join(f.dir, DECISIONS_NAME);
+  const first = JSON.stringify({ payload: "before".repeat(50) }) + "\n";
+  writeFileSync(log, first);
+  let swapped;
+  const result = withFsMock(t, "closeSync", close => fd => {
+    close(fd);
+    if (swapped) return;
+    const tmp = readdirSync(f.dir).find(name => name.startsWith(`${DECISIONS_NAME}.`) && name.endsWith(".tmp"));
+    if (!tmp) return;
+    swapped = join(f.dir, tmp);
+    renameSync(swapped, join(f.dir, "staged"));
+    writeFileSync(swapped, "peer");
+  }, () => appendDecision(f.dir, { no: 2 }, { logCap: 340 }));
+  assert.ok(swapped);
+  assert.equal(result, false);
+  assert.equal(readFileSync(log, "utf8"), first);
+  assert.equal(readFileSync(swapped, "utf8"), "peer");
+});
+
+test("decision journal: interrupted rotation preserves all prior records and unwinds the temporary file", t => {
+  const f = fixture(t);
+  configure(t, f, false);
+  if (process.platform !== "win32") fs.chmodSync(f.dir, 0o755);
+  const log = join(f.dir, DECISIONS_NAME);
+  const first = JSON.stringify({ payload: "before".repeat(50) }) + "\n";
+  writeFileSync(log, first);
+  let attempted = false;
+  withFsMock(t, "renameSync", rename => (src, dst) => {
+    if (dst === log) {
+      attempted = true;
+      throw Object.assign(Error("injected failure"), { code: "EIO" });
+    }
+    return rename(src, dst);
+  }, () => assert.equal(appendDecision(f.dir, { no: 2 }, { logCap: 340 }), false));
+  assert.equal(attempted, true, "the EIO must reach publication, not fail during staging");
+  assert.equal(readFileSync(log, "utf8"), first);
+  assert.equal(readdirSync(f.dir).some(name => name.endsWith(".tmp")), false);
+  assert.equal(appendDecision(f.dir, { no: 3 }, { logCap: 340 }), true);
+  assert.equal(JSON.parse(readFileSync(log, "utf8")).no, 3);
+  if (process.platform !== "win32") {
+    assert.equal(statSync(f.dir).mode & 0o777, 0o700);
+    assert.equal(statSync(log).mode & 0o777, 0o600);
+  }
 });
 
 test("a recovered fence stays shared across module instances and later PID reuse; other live identities remain closed", async (t) => {
@@ -1587,6 +1847,37 @@ function child(t, root, optIn, defaultRoot = false) {
     return take("result", command);
   } };
 }
+
+test("recovered capacity: two processes serialize on the stale fence and survive a second crash", { timeout: 30000 }, async t => {
+  const f = fixture(t);
+  configure(t, f, false);
+  const a = child(t, f.dir, false), b = child(t, alias(f), false), c = child(t, f.dir, false);
+  await Promise.all([a.take("ready"), b.take("ready"), c.take("ready")]);
+  a.proc.send({ command: "crash" });
+  await a.exit;
+  const lock = join(f.dir, LOCK), held = readFileSync(lock, "utf8");
+  const key = JSON.parse(held);
+  assert.equal(key.pid, a.proc.pid);
+  const file = plant(f, "retired/cut-1-aaaaaaaa.txt", 940);
+  writeFileSync(join(f.dir, "retired", "owner"), String(key.pid));
+  const barrier = join(f.base, "release");
+  const saving = b.request("save", { barrier });
+  await b.take("admitted");
+  try {
+    assert.equal((await c.request("inspect")).error?.code, "ESHADOWBUSY");
+    assert.equal((await c.request("raw")).error?.code, "ESHADOWBUSY");
+  } finally { writeFileSync(barrier, "go"); }
+  const saved = await saving;
+  assert.equal(saved.error, undefined);
+  assert.equal(saved.result.bytes, 120);
+  assert.equal(existsSync(file), false);
+  b.proc.send({ command: "crash" });
+  await b.exit;
+  assert.equal((await c.request("inspect")).result.bytes, 120);
+  assert.equal((await c.request("raw")).result.bytes, 320);
+  assert.equal(readFileSync(lock, "utf8"), held);
+  assert.equal(readFileSync(join(f.dir, RECOVERED), "utf8"), held);
+});
 
 for (const useAlias of [false, true]) {
   test(`two OS processes with late raw writer${useAlias ? " via alias" : ""}: 600 + 320 + 120 finishes at 440`, { timeout: 15000 }, async (t) => {

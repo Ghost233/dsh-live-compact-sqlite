@@ -304,6 +304,13 @@ test("only completed, successful PTC searches qualify for the pressure exception
     dispatch(id, name, settled, error);
     assert.equal((await x.ingress(id, "run_code")).content, undefined);
   }
+  for (const id of ["duplicate", "reused", "mismatch"]) {
+    dispatch(id, "grep", id === "reused");
+    if (id === "mismatch") x.append("tool/ptc-dispatch", { rootCallId: id, parentCallId: id,
+      subCallId: id + ":ptc:1", name: "glob", isError: false, content: [] });
+    else dispatch(id, "grep", true);
+    assert.equal((await x.ingress(id, "run_code")).content, undefined);
+  }
   dispatch(x.id, "grep", true);
   assert.ok((await x.ingress(x.id, "run_code")).content);
 });
@@ -332,7 +339,7 @@ test("prepared request protects a delayed commit before its durable header catch
 });
 
 const responses = { provider: "magpie-responses", model: "project/gpt-6.3" };
-const replayConfig = { appendOnlyReasoningGuard: "auto", statelessResponsesRoutes: [responses] };
+const replayConfig = { bigGate: 100000, appendOnlyReasoningGuard: "auto", statelessResponsesRoutes: [responses] };
 
 async function replayFixture(t, config = replayConfig) {
   const x = await setup(t, config);

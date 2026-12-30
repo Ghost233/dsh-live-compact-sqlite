@@ -22,9 +22,17 @@ test("tighter switch range bypasses pressure re-entry and resets native state on
   const signal = new AbortController().signal;
   const context = { target: { provider: "fixture", model: "next" } };
   const surface = { nodes: [1, 2], contentGeneration: 0, replaceGeneration: 0 };
+  const events = Array.from({ length: 3 }, (_, seq) => ({
+    seq, type: "user/message", data: { source: { kind: "user" } },
+  }));
   const session = {
-    id: "switch", seq: 3, surface,
-    eventAt: (seq) => ({ seq, type: "user/message", data: { source: { kind: "user" } } }),
+    id: "switch", seq: events.length, surface,
+    eventAt: seq => events[seq],
+    append(type, data, options = {}) {
+      const event = { seq: this.seq++, type, data, ...options };
+      events.push(event);
+      return event;
+    },
   };
   const native = t.mock.fn();
   const engine = Object.assign(Object.create(Spine.prototype), {
@@ -46,8 +54,18 @@ test("tighter switch range bypasses pressure re-entry and resets native state on
     assert.equal(args.at(-1), signal);
     assert.equal(engine.pressureContexts.get(signal).target, context.target);
     assert.equal(context.retained, undefined, "must not select or guard the tighter span a second time");
+    const compactionId = "tighter-switch";
+    session.append("compaction/start", { compactionId });
+    const summary = session.append("compaction/summary", {
+      compactionId, shadowedSeqs: [start], shadowedRange: { start, end }, shadowedTokenCount: 1000,
+      provider: "fixture", model: "next",
+    });
+    session.append("user/message", {
+      source: { kind: "compact-checkpoint", compactionId }, content: [{ type: "text", text: "Summary" }],
+    }, { surfaceOp: { op: "replace", startSeq: start, endSeq: end }, sourceEventSeqs: [summary.seq, start] });
     surface.contentGeneration++;
     surface.replaceGeneration++;
+    session.append("compaction/end", { compactionId });
     return "committed";
   });
   const result = await engine.checkSwitchBudget({ session }, {}, signal, context, new Error("above threshold"));

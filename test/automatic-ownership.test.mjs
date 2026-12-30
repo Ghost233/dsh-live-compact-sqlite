@@ -202,6 +202,46 @@ test("no-shrink: a rejected prefix is not sent again on each step and the hold e
   assert.equal(x.calls.length, 2);
 });
 
+test("no-shrink: Thunder holds the same dispatch, not a changed mode or prefix", async t => {
+  const prior = new Map(["SPINE_THUNDER", "SPINE_THUNDER_MODEL"].map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const [key, value] of prior) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.SPINE_THUNDER = "1";
+  process.env.SPINE_THUNDER_MODEL = "flash";
+  const x = await unchangedPrefix(t);
+  const requests = [];
+  const stream = x.llm.stream;
+  x.llm.stream = function (options) {
+    requests.push(options.messages.length);
+    return stream.call(this, options);
+  };
+  const state = x.engine.stateFor(x.agent);
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  for (let i = 0; i < 4; i++) {
+    x.round("added-" + i, "test".repeat(1000));
+    assert.equal(await x.pressure(), null);
+  }
+  assert.equal(x.calls.length, 1);
+  assert.equal(x.starts(), 1);
+  state.lastPrefix = "Analyze the service";
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  assert.equal(await x.pressure(), null);
+  assert.ok(requests[1] > requests[0], "attach must send the original selected prefix");
+  process.env.SPINE_THUNDER_MODEL = "27b";
+  state.lastPrefixTokens = 80001;
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  assert.equal(requests[2], requests[0], "the 27b budget picks send-less");
+  assert.equal(await x.pressure(), null);
+  delete process.env.SPINE_THUNDER;
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  assert.equal(x.calls.length, 4);
+  assert.equal(x.session.surface.replaceGeneration, 0);
+});
+
 test("no-shrink: newly eligible work can be summarized before the timeout", async t => {
   const x = await unchangedPrefix(t);
   await assert.rejects(x.pressure(), /summary is not smaller/);
@@ -1005,4 +1045,32 @@ test("#237 no-shrink hold follows effective limits on the same dedicated summary
     assert.equal(await x.pressure(), null);
   }
   assert.deepEqual(x.calls, [8192, 1024, 1024]);
+});
+
+test("#237 normal pressure hold cannot suppress a new Thunder dispatch", async t => {
+  const prior = process.env.SPINE_THUNDER;
+  t.after(() => { if (prior === undefined) delete process.env.SPINE_THUNDER; else process.env.SPINE_THUNDER = prior; });
+  delete process.env.SPINE_THUNDER;
+  const x = await unchangedPrefix(t);
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  assert.equal(await x.pressure(), null);
+  process.env.SPINE_THUNDER = "1";
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  assert.equal(await x.pressure(), null);
+  assert.equal(x.calls.length, 2);
+});
+
+for (const change of ["window", "reserve"]) test("#237 dedicated summary retries after live main " + change, async t => {
+  const x = await unchangedPrefix(t, { summarizationProvider: "separate", summarizationModel: "summary" });
+  const { provider, model } = x.route;
+  x.append("request/header", { header: { config: { provider, model } }, reason: "change" });
+  const main = { context: { contextWindow: 146000 }, defaultMaxTokens: 32000 };
+  x.llm.resolveModelInfo = async p => p === provider ? main : { context: { contextWindow: 262000 } };
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  assert.equal(await x.pressure(), null);
+  if (change === "window") main.context.contextWindow = 145000;
+  else main.defaultMaxTokens = 33000;
+  await assert.rejects(x.pressure(), /summary is not smaller/);
+  assert.equal(await x.pressure(), null);
+  assert.equal(x.calls.length, 2);
 });

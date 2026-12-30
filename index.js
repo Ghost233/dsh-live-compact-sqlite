@@ -13,9 +13,13 @@ import { sqliteOptions } from "./settings.js";
  * message. Under 1000 tokens, skip. Do not walk back to manufacture a cut.
  * Above 650000, small cuts stop for the host gate.
  */
-import { appendOnlyReason } from "./penro-route.js";
+import { appendOnlyReason, hasProtectedReplay } from "./penro-route.js";
+import { isLocalEndpointUrl } from "./penro-rates.js";
 import { pendingIngressMetrics } from "./penro-ingress.js";
-import { attachedTo, currentAgent, installHybrid, installControls, owns, ownsAutomatic as ownsProvider } from "./penro-host.js";
+import { penroContext } from "./penro-fold.js";
+import { POLICY_PRIORS, SessionEstimators } from "./penro-estimators.js";
+import { attachedTo, currentAgent, installHybrid, installControls, owns, ownsAutomatic as ownsProvider, prefixSummary } from "./penro-host.js";
+import { observePrefix } from "./penro-prefix-state.js";
 import { evidenceBindings } from "./penro-evidence.js";
 import { retainedTables } from "./penro-tables.js";
 import { bindControls as bindSessionControls, paused, readControls } from "./penro-controls.js";
@@ -32,8 +36,8 @@ import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { observeBatch, observeUsage } from "./penro-economics.js";
 import { contextProperty, desktopRuntimeManifest, loadBase, loadCompaction, loadLlm, rootContext, usesWindowPressure } from "./adapter.js";
-import { DEFAULTS, ENGINE_DEFAULTS, configSnapshot, engineConfig, finite, forceCurrentModel, hybridSettings, normalizeRetryConfig, readSettings, routeSettings, turnEndGainSetting } from "./settings.js";
-import { isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
+import { DEFAULTS, ENGINE_DEFAULTS, configSnapshot, cutSettings, engineConfig, finite, forceCurrentModel, hybridSettings, normalizeRetryConfig, readSettings, routeSettings, turnEndGainSetting } from "./settings.js";
+import { hybridL2Start, isCheckpointKind, checkpointPointers, attachBackupHint, backgroundJobId, backupClaimOk, buildCard, collectJobs, cutLongReadRound, finishedToolRounds, indexToolCalls, insertCardUsageLine, isToolFailure, jobCutDecision, keptToolRounds, messageText, parseToolArguments, planMessages, pointerOnlyText, pointerSpanAllowed, RAIL_TOKENS, readResultLabel, reservedCutEnd, resolveEngine, resolveProviderBaseURL, roundHasLongRead, selectCutIndexes, shadowSections, takeLocalCut, withoutFullBackupClaim } from "./plan.js";
 import { captureOwnedToolResult, contentHash, hasPruneMarker, prunedTextContradictsOriginal, rawExcerptText, rawName, rawRecordExists, readRawToolResult, restoreToolText, runPruneAfterCapture, verifiedRaw, verifyRawText } from "./raw.js";
 import { bindCompactStorage, SQLITE_BUSY, closeAllSqliteStores, isSqliteManagedDir, isSqliteUnavailableDir, sqliteReadCursor, sqliteWriteCursor } from "./sqlite-store.js";
 import { sqliteMigrationHold } from "./sqlite-migrate.js";
@@ -44,7 +48,7 @@ import {
   ensureShadowDirIdentity,
   ensureRecoveryDirectory,
   withSqliteSessionOwner,
-  appendDecision,
+  appendDecisionResult,
   appendMaintenanceStatus,
   clearSessionCutPending,
   directoryIdentity,
@@ -63,8 +67,7 @@ import {
   saveShadowTransaction,
   shadowDirectory,
   shadowFileBody,
-  ingressIdentity,
-  shadowFileIdentity,
+  shadowFileIdentity, shadowFileStamp,
   shadowMaxBytes,
   sessionDir,
   shadowAccessFused,
@@ -89,6 +92,28 @@ const PI_AI_PACKAGE = "@earendil-works/pi-ai";
 function shadowBackupExists(file) {
   const root = shadowDirectory();
   return archiveReady(root) ? archiveStat(file) !== null : existsSync(file);
+}
+
+// The journal owns maintenance events. Deduplicate UI warnings per engine.
+const blockedDecisionLogs = new WeakMap();
+function observeDecisionWrite(engine, root, result) {
+  const owner = engine[cordisOriginal] ?? engine;
+  if (result === true) {
+    if (blockedDecisionLogs.get(owner) === root) blockedDecisionLogs.delete(owner);
+    return true;
+  }
+  if (result?.reason === "log-write-failed" && result.stage) {
+    try { engine.ctx.logger?.warn?.("Live Compact: decision-write-blocked " + result.stage + " " + result.code); } catch {}
+    return false;
+  }
+  if (result?.reason !== "decision-capacity") return false;
+  if (blockedDecisionLogs.get(owner) === root) return false;
+  blockedDecisionLogs.set(owner, root);
+  const { reason, used, cap } = result;
+  try {
+    engine.ctx.logger?.warn?.(`Live Compact: ${reason}，单条决策记录 ${used} 字节超过日志上限 ${cap}，已跳过该条。`);
+  } catch { /* Diagnostics cannot make maintenance fail. */ }
+  return false;
 }
 
 function startMaintenanceStatus(state, turn, turnEndSeq, stepEndSeq) {
@@ -256,10 +281,14 @@ function firstStepKind(message) {
   return initialTask(message.source) ? "task" : initialContextKind(message);
 }
 
-function orderFirstStep(engine, event, decision) {
+function orderFirstStep(engine, event, decision, agent, session) {
   try {
-    if (decision?.kind !== "enter" || event.signal?.aborted || !owns(engine, event.agent)) return decision;
-    const session = event.agent.session;
+    // Downstream listeners can await I/O. Recheck the original owner and live
+    // controls before touching the batch, without rebinding a stale session.
+    if (decision?.kind !== "enter" || event.signal?.aborted || event.agent !== agent ||
+        agent.session !== session || !currentAgent(engine, agent, lifecyclePairing) || !owns(engine, agent)) return decision;
+    const state = engine.sessionState.get(session.id);
+    if (!state || paused(state) || !hybridSettings(engine.liveConfig).firstStepPrefix) return decision;
     if (session.header?.isSeeded !== false || session.inheritedEventCount !== 0 ||
         session.surface?.nodes?.length !== 0 || session.requestHeader() !== undefined) return decision;
     const input = decision.messages;
@@ -488,20 +517,29 @@ function lowGainBatch(batch, guard) {
 }
 
 const cacheObservations = new WeakMap();
-function observedCache(session, events) {
-  const seen = cacheObservations.get(session) ?? 0;
-  if (seen === true) return true;
-  for (let i = seen <= events.length ? seen : 0; i < events.length; i++) {
-    const event = events[i];
+function observedCache(session, events, route) {
+  let history = cacheObservations.get(session);
+  if (!history || (events && history.next > events.length)) {
+    history = { next: 0, routes: new Set() };
+    cacheObservations.set(session, history);
+  }
+  const endpoint = r => r?.baseURL || r?.baseUrl || r?.endpoint || r?.url || "";
+  const key = (r, url) => contentHash(JSON.stringify([r.provider, r.model, url]));
+  // Consume the append-only log once. A later route must never re-attribute
+  // old usage to itself, even when its endpoint has no public URL.
+  for (; events && history.next < events.length; history.next++) {
+    const event = events[history.next];
+    if (event?.type === "request/header") history.route = event.data?.header?.config;
     if (event?.type !== "assistant/message" || event.data?.interrupted) continue;
     const usage = event.data?.usage;
-    if ([usage?.cacheReadTokens, usage?.cacheWriteTokens].some(n => Number.isSafeInteger(n) && n > 0)) {
-      cacheObservations.set(session, true);
-      return true;
-    }
+    if (![usage?.cacheReadTokens, usage?.cacheWriteTokens].some(n => Number.isSafeInteger(n) && n > 0)) continue;
+    const source = event.data?.message?.source ?? event.data;
+    const origin = modelRoute(source) ?? modelRoute(history.route) ?? route;
+    // Endpoint-free history is evidence only for an endpoint-free lookup.
+    const url = endpoint(source) || (sameRoute(history.route, origin) ? endpoint(history.route) : "");
+    history.routes.add(key(origin, url));
   }
-  cacheObservations.set(session, events.length);
-  return false;
+  return history.routes.has(key(route, endpoint(route)));
 }
 
 // Mirror only the host's numeric pressure inputs. Do not log headers, policy
@@ -532,7 +570,9 @@ function sessionPressureFields(config, session) {
   } catch { return {}; }
 }
 
-function implicitPressureDefaults(engine, route) {
+function implicitPressureDefaults(engine, route, guardMode = routeSettings(engine.liveConfig).appendOnlyReasoningGuard) {
+  // Continuations still protect history in off mode, but Basic keeps its original headroom.
+  if (guardMode === "off") return;
   const policy = engine.config.modelPolicies?.find(entry => sameRoute(entry, route));
   const live = configSnapshot(engine.liveConfig);
   if (policy?.headroomTokens != null || engine.config.headroomTokens !== ENGINE_DEFAULTS.headroomTokens ||
@@ -596,16 +636,83 @@ function routePressureLimit(agent, engine, request) {
   if (!matchesPressureBudget(request, route, window, reserve)) return 0;
   if (!Number.isSafeInteger(window) || window <= 0 || !Number.isSafeInteger(reserve) || reserve < 0) return 0;
 
-  // Match the host pressure line only when the route and its budget are known.
+  return resolveDshPressureLimit(agent, engine, route, window, reserve);
+}
+
+// A prepared first request has a window and a route before requestContext settles.
+export function resolveDshPressureLimit(agent, engine, route, window, reserve = route?.reserveTokens ?? route?.maxTokens ?? 0,
+  { penro = false } = {}) {
+  if (!engine.config || engine.config.auto === false) return 0;
   const base = pressureFields(engine.config, route, window, reserve);
   const config = effectivePressureConfig(engine, agent, implicitPressureDefaults(engine, route), base, window);
-  return config === engine.config ? base.thresholdTokens : pressureFields(config, route, window, reserve).thresholdTokens;
+  const fields = config === engine.config ? base : pressureFields(config, route, window, reserve);
+  const limit = fields.thresholdTokens;
+  // Output larger than the configured headroom must still leave that
+  // headroom inside the input budget. Neither the 0.4 window-based line
+  // nor Basic's temporary append-only adjustment can raise this ceiling.
+  if (penro && limit > 0 && reserve > base.headroomTokens) {
+    const room = base.messageBudgetTokens - base.headroomTokens;
+    if (room > 0) return Math.min(limit, room);
+  }
+  return limit > 0 ? limit : 0;
+}
+
+export { hybridL2Start };
+
+export function effectiveCutSettings(settings, usableWindow, brakingMargin, stageFoldActive) {
+  const pressureStart = Math.max(0, usableWindow - brakingMargin);
+  const start = stageFoldActive ? hybridL2Start(usableWindow, brakingMargin) :
+    Math.min(pressureStart, Math.max(20000, Math.floor(0.15 * usableWindow)));
+  return {
+    ...settings, usableWindow, brakingMargin, pressureStart,
+    minTokens: settings.minTokensExplicit ? settings.minTokens : start,
+    bigGate: settings.bigGateExplicit ? settings.bigGate : usableWindow,
+  };
+}
+
+function localCutPolicy(agent, engine, state, resolved, guarded = engine.appendOnlyGuard(agent)) {
+  const hybrid = hybridSettings(engine.liveConfig);
+  const controller = state.penro;
+  const header = agent.session.requestHeader?.()?.config;
+  const prepared = controller?.configureOptions && (!header?.model || sameRoute(controller, header))
+    ? { ...controller.configureOptions, provider: controller.provider } : {};
+  const { usableWindow, regime } = penroContext(engine, agent, state, prepared, hybrid, resolved);
+  const est = controller?.policy?.est ?? new SessionEstimators(hybrid.penroPreset);
+  const brakingMargin = est.getBrakingMargin(usableWindow, POLICY_PRIORS.DEFAULT_READ_HARD_CAP);
+  const stageFoldActive = hybrid.stageFold && !controller?.foldPaused?.() && !guarded;
+  const settings = effectiveCutSettings(cutSettings(engine.liveConfig), usableWindow, brakingMargin, stageFoldActive);
+  const preserve = regime === "local" || regime === "flat";
+  return { ...settings, preserve, regime, stageFoldActive };
+}
+
+function preserveLocalWindow(agent, engine, state, midTurn, events) {
+  // A host without a meter cannot establish that the session is below pressure.
+  if (!engine.ctx?.tokenMeter?.measure || hybridSettings(engine.liveConfig).billingMode === "metered") return false;
+  const policy = localCutPolicy(agent, engine, state, engine.engineFor(agent, events, undefined, { billing: true }));
+  if (!policy.preserve) return false;
+  if (midTurn) return true;
+  const { totalTokens } = engine.ctx.tokenMeter.measure(agent.session);
+  if (totalTokens >= policy.pressureStart) return false;
+  state.turnBase = totalTokens;
+  state.maxTurnGrowth = 0;
+  return true;
+}
+
+function guardedPressureFallback(agent, engine, state, midTurn) {
+  // A route-level L3 hold can leave a local session without relief. Never
+  // rewrite signed or encrypted replay, even when the host budget is tight.
+  if (midTurn || state.guardReason !== "responses" || hasProtectedReplay(agent.session)) return false;
+  const settings = localCutPolicy(agent, engine, state, undefined, true);
+  if (!settings.preserve) return false;
+  const { totalTokens } = engine.ctx.tokenMeter.measure(agent.session);
+  return totalTokens >= Math.max(settings.minTokens, settings.pressureStart) &&
+    totalTokens < Math.min(settings.bigGate, settings.usableWindow);
 }
 
 // A large window can have ample slack even above the fixed emergency line.
 function roomToDefer(agent, engine, settings, total, growth) {
   const limit = Math.min(routePressureLimit(agent, engine), settings.bigGate);
-  if (limit === 0) return total < URGENT_TOKENS;
+  if (!(limit > 0)) return total < URGENT_TOKENS;
   return total + Math.max(growth, limit * 0.1) < limit;
 }
 
@@ -613,6 +720,7 @@ function turnEndGainFloor(agent, engine, settings, total, growth) {
   const floor = settings.turnEndMinGain;
   if (!(floor > 0)) return 0;
   const limit = Math.min(routePressureLimit(agent, engine), settings.bigGate);
+  if (!(limit > 0)) return 0;
   return total + Math.max(growth, floor) < limit ? floor : 0;
 }
 
@@ -670,6 +778,7 @@ function maintenanceState() {
     localOnly: false,
     stepCheck: null,
     noShrink: undefined,
+    guardReason: null,
     guardedRequest: undefined,
     guardedRequestRevision: 0,
     lastMidStepSeq: undefined,
@@ -822,6 +931,29 @@ const SHADOW_WORKER_MAX_INFLIGHT_BYTES = 128 * 1024 * 1024;
 
 const shadowWorkers = new Map();
 
+// A caller deadline can expire (and the FIFO can retire) while the worker
+// still holds the rotation lock. Keep dispatched writes visible across pool
+// replacement until the corresponding reply or confirmed worker exit.
+const ingressWrites = new Map();
+
+function beginIngressWrite(entry, id) {
+  let writes = ingressWrites.get(entry.root);
+  if (!writes) ingressWrites.set(entry.root, writes = new Set());
+  const { promise, resolve } = Promise.withResolvers();
+  writes.add(promise);
+  entry.ingress.set(id, () => {
+    entry.ingress.delete(id);
+    writes.delete(promise);
+    if (!writes.size) ingressWrites.delete(entry.root);
+    resolve();
+  });
+}
+
+function recoverExitedWorker(entry) {
+  for (const finish of entry.ingress.values()) finish();
+  recoverTimedOutShadowWorker(entry.root, entry.ownerToken);
+}
+
 function shadowWorkerFor(root) {
   const key = String(root);
   let entry = shadowWorkers.get(key);
@@ -854,7 +986,7 @@ function shadowWorkerFor(root) {
   }
   entry = {
     worker, root: key, ownerToken, owners: new Set(), retiring: false, retired: false,
-    nextId: 1, pending: new Map(), waiters: [], inflightTasks: 0, inflightBytes: 0,
+    nextId: 1, pending: new Map(), ingress: new Map(), waiters: [], inflightTasks: 0, inflightBytes: 0,
     idleTimer: null, recoveryTimer: null, timedOut: false,
   };
   const removeEntry = () => {
@@ -869,7 +1001,7 @@ function shadowWorkerFor(root) {
       entry.retired = true;
       removeEntry();
       worker.terminate()
-        .then(() => recoverTimedOutShadowWorker(entry.root, entry.ownerToken))
+        .then(() => recoverExitedWorker(entry))
         .catch(() => {});
     }, SHADOW_WORKER_IDLE_MS);
     entry.idleTimer.unref?.();
@@ -895,10 +1027,11 @@ function shadowWorkerFor(root) {
     failShadowWaiters(entry, error);
     removeEntry();
     worker.terminate()
-      .then(() => recoverTimedOutShadowWorker(entry.root, entry.ownerToken))
+      .then(() => recoverExitedWorker(entry))
       .catch(() => {});
   };
   worker.on("message", (message) => {
+    entry.ingress.get(message?.id)?.();
     const task = entry.pending.get(message?.id);
     const needsReclaimAck = Boolean(message?.ok && message?.result?.reason === "retry-main-thread-reclaim");
     if (!task) {
@@ -911,6 +1044,7 @@ function shadowWorkerFor(root) {
     entry.pending.delete(message.id);
     if (entry.timedOut && entry.pending.size === 0) {
       entry.timedOut = false;
+      if (entry.waiters.length) entry.worker.ref?.();
       if (entry.recoveryTimer) {
         clearTimeout(entry.recoveryTimer);
         entry.recoveryTimer = null;
@@ -954,6 +1088,7 @@ function shadowWorkerFor(root) {
   });
   worker.on("error", (error) => fail(error));
   worker.on("exit", (code) => {
+    for (const finish of entry.ingress.values()) finish();
     if (entry.pending.size || entry.waiters.length || (!entry.retired && code !== 0)) {
       fail(Object.assign(new Error(`spine: shadow worker exited ${code}`), { code: "ESHADOWWORKER" }));
     } else {
@@ -1022,7 +1157,10 @@ function dispatchShadowTask(entry, payload, task) {
       entry.recoveryTimer = setTimeout(() => {
         if (entry.retired) return;
         entry.retired = true;
-        entry.timedOut = false;
+        // terminate() is asynchronous. A blocked rename can still complete
+        // until the worker actually exits, even though its caller timed out.
+        const finishingReceipt = [...entry.pending.values()].some(task => task.prefixReceipt);
+        entry.timedOut = finishingReceipt;
         for (const pending of entry.pending.values()) {
           if (pending.timer) clearTimeout(pending.timer);
           pending.reject(Object.assign(new Error("spine: shadow worker recovery expired"), { code: "ESHADOWWORKER" }));
@@ -1030,9 +1168,12 @@ function dispatchShadowTask(entry, payload, task) {
         entry.pending.clear();
         resetShadowWindow(entry);
         failShadowWaiters(entry, Object.assign(new Error("spine: shadow worker recovery expired"), { code: "ESHADOWWORKER" }));
-        entry.removeEntry?.();
+        if (!finishingReceipt) entry.removeEntry?.();
         entry.worker.terminate()
-          .then(() => recoverTimedOutShadowWorker(entry.root, entry.ownerToken))
+          .then(() => {
+            entry.removeEntry?.();
+            recoverExitedWorker(entry);
+          })
           .catch(() => {});
       }, SHADOW_WORKER_RECOVERY_MS);
       entry.recoveryTimer.unref?.();
@@ -1043,8 +1184,10 @@ function dispatchShadowTask(entry, payload, task) {
   task.timer = timer;
   entry.pending.set(id, task);
   try {
+    if (task.ingress) beginIngressWrite(entry, id);
     postShadowTaskMessage(entry, id, { ...payload, sqliteOptions: sqliteOptions() });
   } catch (error) {
+    entry.ingress.get(id)?.();
     clearTimeout(timer);
     entry.pending.delete(id);
     task.reject(error);
@@ -1069,7 +1212,7 @@ function drainShadowWaiters(entry) {
   if (!entry || entry.retired) return;
   while (entry.waiters.length && entry.inflightTasks < SHADOW_WORKER_MAX_INFLIGHT_TASKS) {
     const waiter = entry.waiters[0];
-    if (waiter.deferred) return;
+    if (waiter.deferred || (entry.timedOut && waiter.task.prefixReceipt)) return;
     // An oversized head may run alone once the window is empty.
     if (entry.inflightTasks > 0 && entry.inflightBytes + waiter.bytes > SHADOW_WORKER_MAX_INFLIGHT_BYTES) return;
     entry.waiters.shift();
@@ -1097,9 +1240,19 @@ function shadowWorkerTasks(entry) {
   return [...entry.pending.values(), ...entry.waiters.map(waiter => waiter.task)];
 }
 
-// Close admission synchronously. Already accepted waiters (including deferred
-// metrics) still dispatch on this FIFO until it drains or the worker fails.
+// Archive-only workers can hand off to a fresh FIFO immediately. An accepted
+// prefix receipt (including a retirement) must not land after its successor.
+// Keep that FIFO discoverable until this snapshot drains. Do not wait for
+// later arrivals or terminate a worker another owner has picked up.
 async function retireShadowWorkerEntry(entry) {
+  // Hard recovery owns the barrier until a terminating writer actually exits.
+  if (entry.retired) return;
+  const backlog = shadowWorkerTasks(entry);
+  if (backlog.some(task => task.prefixReceipt)) {
+    await Promise.allSettled(backlog.map(task => task.promise));
+    if (entry.retired || entry.retiring || entry.timedOut || entry.owners.size ||
+        entry.pending.size || entry.waiters.length) return;
+  }
   entry.retiring = true;
   entry.removeEntry();
   while (entry.pending.size || entry.waiters.length) {
@@ -1112,7 +1265,7 @@ async function retireShadowWorkerEntry(entry) {
   if (entry.idleTimer) clearTimeout(entry.idleTimer);
   entry.idleTimer = null;
   await entry.worker.terminate()
-    .then(() => recoverTimedOutShadowWorker(entry.root, entry.ownerToken))
+    .then(() => recoverExitedWorker(entry))
     .catch(() => {});
 }
 
@@ -1135,7 +1288,10 @@ function runShadowWorker(engine, payload, onMainThreadReclaim = null) {
     return Promise.reject(Object.assign(new Error("spine: engine disposed"), { code: "ESHADOWWORKER" }));
   }
   const entry = shadowWorkerFor(payload.shadow);
-  if (entry.timedOut) {
+  const prefixReceipt = payload.operation === "prefix-receipt";
+  // A later receipt may wait for a late acknowledgement. Never post it
+  // while the transaction is unresolved or accept work during termination.
+  if (entry.retired || (entry.timedOut && !prefixReceipt)) {
     return Promise.reject(Object.assign(new Error("spine: shadow worker is finishing a timed-out transaction"), { code: "ESHADOWWORKER" }));
   }
   entry.owners.add(engine.shadowWorkerOwner);
@@ -1145,7 +1301,8 @@ function runShadowWorker(engine, payload, onMainThreadReclaim = null) {
     entry.worker.ref?.();
   }
   const bytes = Buffer.byteLength(payload?.body ?? "");
-  const task = { owner: engine.shadowWorkerOwner, timer: null, timedOut: false, bytes, released: false, onMainThreadReclaim };
+  const task = { owner: engine.shadowWorkerOwner, timer: null, timedOut: false, bytes, released: false,
+    prefixReceipt, ingress: payload.operation === "ingress", onMainThreadReclaim };
   const promise = new Promise((resolve, reject) => {
     task.resolve = resolve;
     task.reject = reject;
@@ -1182,7 +1339,7 @@ function failShadowWorker(entry, error) {
     if (value === entry) shadowWorkers.delete(key);
   }
   entry.worker.terminate()
-    .then(() => recoverTimedOutShadowWorker(entry.root, entry.ownerToken))
+    .then(() => recoverExitedWorker(entry))
     .catch(() => {});
 }
 
@@ -1408,7 +1565,7 @@ function eventRole(session, seq) {
   return "other";
 }
 
-// progress-rules 0.2.1's pre-step contract plus the host's explicit bookkeeping kinds.
+// Only the exact progress-rules and Windows Computer Use contracts plus host bookkeeping.
 // Session source metadata does not authenticate producer identity. Unknown/extra metadata
 // stays a boundary; neither body text nor the raw role is used as a substitute. A real
 // user event that is not the complete contract is therefore a hard boundary for the
@@ -1420,19 +1577,18 @@ function classifyUserEvent(session, seq) {
   const source = data?.source;
   const content = data?.content;
   const isUserMessage = event?.type === "user/message";
-  const progressNotice = isUserMessage && !isCheckpoint(session, seq)
-    && source?.kind === "progress-rules" && source.form === "notice";
-  const pluginNotice = progressNotice
+  const progressNotice = source?.kind === "progress-rules" && source.form === "notice"
+    && source.summary === "过程纪律：要求正文通报" && exactKeys(source, ["kind", "form", "summary"]);
+  const workingAnchor = source?.kind === "plugin:windows-computer-use" && source.form === "working-anchor"
+    && exactKeys(source, ["kind", "form"]);
+  const pluginNotice = isUserMessage && !isCheckpoint(session, seq) && (progressNotice || workingAnchor)
     && data?.role === "user"
     && typeof data.id === "string" && data.id.length > 0
     && !Object.hasOwn(event, "source")
-    && Object.keys(data).every((key) => ["id", "role", "content", "source"].includes(key))
-    && source?.kind === "progress-rules" && source.form === "notice"
-    && source.summary === "过程纪律：要求正文通报"
-    && Object.keys(source).length === 3
+    && exactKeys(data, ["id", "role", "content", "source"])
     && Array.isArray(content) && content.length === 1
     && content[0]?.type === "text" && typeof content[0].text === "string"
-    && Object.keys(content[0]).length === 2;
+    && exactKeys(content[0], ["type", "text"]);
   const hostInjectedNotice = isUserMessage && !pluginNotice && isHostInjectedSource(source);
   const genuineUserBoundary = isUserMessage && !pluginNotice && !hostInjectedNotice;
   return {
@@ -1803,6 +1959,7 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     totalTokens: context.totalTokens,
     drain: context.drain === true,
     urgentTokens: URGENT_TOKENS,
+    protectRecentTurns: context.protectRecentTurns,
   };
   let longPicked = null;
   const forceLongRead = context.forceLongRead === true;
@@ -2423,17 +2580,17 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
     return skip(protectedRows ? "numeric-evidence" : "open-todo");
   };
 
-  // A local or addressless route can drain its previous completed phase
-  // under urgent pressure. Keep the current user phase on the surface.
+  // Below pressure, remove both protected phases from the historical
+  // search space, including the oversized-pointer path.
   if (forceLongRead || cutOptions.engine !== "local" || !cutOptions.drain ||
       !context.historicalEvents || !context.canRestoreHistorical) return selectOrdinary();
-  const latestUser = classifications.findLastIndex((item) => item.isGenuineUserBoundary);
-  const maxEnd = Math.min(end, latestUser - 1);
+  const retainedIndex = historicalBoundary(classifications, cutOptions.protectRecentTurns);
+  const maxEnd = Math.min(end, retainedIndex - 1);
   if (maxEnd < first || maxEnd <= floorCard) return selectOrdinary();
-  const boundaryItems = items.slice(0, latestUser);
+  const boundaryItems = items.slice(0, retainedIndex);
   const previousUser = boundaryItems.findLastIndex((item) => item.isGenuineUserBoundary);
   const floor = Math.max(first - 1, floorCard, previousUser);
-  const retainAfter = nodes[latestUser];
+  const retainAfter = nodes[retainedIndex];
   const completedTurns = new Map();
   for (const event of context.historicalEvents) {
     if (event.seq >= retainAfter) break;
@@ -2485,21 +2642,35 @@ export function selectNewestChunk(session, measurement, key = DEFAULT_KEY, conte
   return selectOrdinary();
 }
 
+function historicalBoundary(items, protectRecentTurns) {
+  const last = items.findLastIndex(item => item.isGenuineUserBoundary);
+  return protectRecentTurns ? items.findLastIndex((item, i) => i < last && item.isGenuineUserBoundary) : last;
+}
+
+// In Thunder the same selected nodes can produce either an attached prefix
+// or a compact request. Snapshot only the inputs to that decision.
+function thunderKey(state, mode) {
+  const active = process.env.SPINE_THUNDER === "1";
+  if (!active) return [false, "normal"];
+  const small = process.env.SPINE_THUNDER_MODEL === "27b";
+  return [true, mode, small, small ? state.lastPrefixTokens : null, contentHash(state.lastPrefix || "")];
+}
+
 class DeferredPressureRange extends Error {}
 
 // Basic selects immutable surface nodes. Appending to the retained tail
 // changes session.seq but not the selected prefix or its projections.
 // Keep only a digest, never the header, tool definitions or endpoint.
-function pressureRangeKey(engine, agent, route, window, start, end) {
+function pressureRangeKey(engine, agent, route, window, start, end, thunder, mainBudget) {
   const { session } = agent;
   const generation = session.surface.contentGeneration;
   if (!Number.isSafeInteger(generation) || !route || !Number.isSafeInteger(window) || window <= 0) return;
   try {
     const header = session.requestHeader();
-    if (!modelRoute(header?.config)) return;
+    if (!modelRoute(header?.config) || !mainBudget?.every(Number.isSafeInteger) || mainBudget[0] <= 0) return;
     return contentHash(JSON.stringify([
-      start, end, generation, header.config, header.tools, session.toolHistory?.(),
-      session.requestContext?.()?.contextWindow, engine.pressureBudget,
+      start, end, generation, thunder, header.config, header.tools, session.toolHistory?.(),
+      session.requestContext?.()?.contextWindow, mainBudget,
       route.provider, route.model, route.baseURL, window,
       route.maxTokens ?? engine.config.maxTokens, route.minSummaryTokens ?? engine.config.minSummaryTokens,
       engine.config.headroomTokens,
@@ -2598,10 +2769,15 @@ function assertCompactionOwner(engine, agent, session) {
   if (!ownsCompaction(engine, agent, session)) throw new Error("spine: compaction ownership lost");
 }
 
+// Basic forwards the summary array but drops extra fields from the result.
+// Bind the receipt to that exact array until the durable summary is appended.
+// An explicit null distinguishes a failed backup from a legacy checkpoint.
+const officialBackupTargets = new WeakMap();
+
 // Basic publishes compaction/summary synchronously, after its last stability
 // check. A listener can rebind the preset before Basic appends the checkpoint.
 // Keep the real Session identity for projections, observers and generation counts.
-function guardOfficialCommit(engine, agent, session) {
+function guardOfficialCommit(engine, agent, session, receipt) {
   const descriptor = Object.getOwnPropertyDescriptor(session, "append");
   const append = session.append;
   let id;
@@ -2615,9 +2791,15 @@ function guardOfficialCommit(engine, agent, session) {
       assertCompactionOwner(engine, agent, session);
       id = data.compactionId;
     }
+    if (id !== undefined && type === "compaction/summary" && data.compactionId === id &&
+        officialBackupTargets.has(data.summary)) {
+      data = { ...data, officialBackup: officialBackupTargets.get(data.summary) };
+    }
     if (id !== undefined && type === "user/message" && data.source?.kind === "compact-checkpoint" &&
         data.source.compactionId === id && options[0]?.surfaceOp?.op === "replace") {
       assertCompactionOwner(engine, agent, session);
+      receipt.id = id;
+      receipt.seq = session.seq;
     }
     // Leave the close event and any later transaction to the host.
     if (type === "compaction/end" && data.compactionId === id) release();
@@ -2629,10 +2811,10 @@ function guardOfficialCommit(engine, agent, session) {
 
 // Check the final 0.3 envelope, including the host's appended instruction.
 // Neither a failed capacity check nor a failed stream may re-route old history.
-function guardedSummaryContext(ctx, selected, assertOwner, checkCapacity) {
+function guardedSummaryContext(ctx, selected, assertOwner, checkCapacity, project) {
   if (!checkCapacity) return summaryStreams(ctx, dispatch => (options, ...args) => {
     assertOwner();
-    return dispatch(options, ...args);
+    return dispatch(project(options), ...args);
   });
   const llm = ctx.llm;
   return summaryStreams(ctx, dispatch => async function* (options, ...args) {
@@ -2664,7 +2846,7 @@ function guardedSummaryContext(ctx, selected, assertOwner, checkCapacity) {
       throw new Error("spine: summary exceeds the selected model's context window; select a larger window or a dedicated summary model");
     }
     assertOwner();
-    yield* dispatch(options, ...args);
+    yield* dispatch(project(options), ...args);
   });
 }
 
@@ -2807,6 +2989,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   catalogCache = [];
   catalogPromise = null;
   disposed = false;
+
+  prefixReceiptBlocked(shadow) {
+    return shadowWorkers.get(String(shadow))?.timedOut === true;
+  }
+
+  writePrefixReceipt(shadow, sessionKey, receipt) {
+    return runShadowWorker(this, { operation: "prefix-receipt", shadow, sessionKey, receipt });
+  }
 
   get rawSeen() {
     if (this.rawSeenOverride) return this.rawSeenOverride;
@@ -3048,6 +3238,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           }
           this.noteEvent(session, event);
           observeNativeStep(state, session, event);
+          observePrefix(session, event, this[cordisOriginal] ?? this);
           observeUsage(state, session, event);
           observePrompt(state, event, session);
           const penro = state?.penro;
@@ -3147,14 +3338,15 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       ctx.on("agent/pre-step", async (event, next) => {
         const { agent, signal } = event;
         if (!ownsAutomatic(this, agent) || this.stateFor(agent).enabled === false) return next?.();
+        const session = agent.session;
         await this.waitForMaintenance(agent, signal);
         if (typeof next !== "function") return;
-        if (!ownsAutomatic(this, agent)) return next();
+        if (!ownsAutomatic(this, agent, session)) return next();
         const settings = hybridSettings(this.liveConfig);
         // Order the admitted batch once, even in pure Penro mode. Let downstream
         // errors propagate and never mutate the claimed inbox or committed history.
         const admit = settings.firstStepPrefix && event.turn === 1 && event.step === 1
-          ? async () => orderFirstStep(this, event, await next())
+          ? async () => orderFirstStep(this, event, await next(), agent, session)
           : next;
         if (!settings.localCut || process.env.SPINE_MID_TURN === "0" || !this.config.auto || !signal || signal.aborted ||
             agent.status !== "running" || this.standDown()) return admit();
@@ -3228,6 +3420,11 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     finally { clearTimeout(timer); }
   }
 
+  pendingIngressWrites() {
+    const writes = ingressWrites.get(String(shadowDirectory()));
+    if (writes?.size) return Promise.all(writes);
+  }
+
   // Archive on the managed FIFO. No synchronous retry: a lost reply may still mean a committed pair.
   async saveIngressAsync(agent, archive) {
     if (this.disposed || this.standDown() || shadowAccessFused()) return;
@@ -3243,18 +3440,25 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         protection: this.shadowProtection(state, session),
       });
       if (!pair?.fileId || !pair.metaId) return;
+      const matches = (path, id, size, mtimeNs) => {
+        const stamp = shadowFileStamp(path, shadow);
+        return stamp?.identity === id && stamp.size === size && stamp.mtimeNs === mtimeNs;
+      };
       return {
         current: () => !this.disposed && agent.session === session && session.id === sessionKey &&
           this.sessionState.get(sessionKey) === state && liveAgentOf(state) === agent &&
           shadowDirectory() === shadow && shadowMaxBytes() === cap && !shadowAccessFused() &&
-          ingressIdentity(shadow, pair.file) === pair.fileId && ingressIdentity(shadow, pair.meta) === pair.metaId,
+          matches(pair.file, pair.fileId, pair.size, pair.mtimeNs) &&
+          matches(pair.meta, pair.metaId, pair.metaSize, pair.metaMtimeNs),
         // Stage a write without dispatching it. Only the adopting hook may commit.
         record: (details) => {
-          const protection = this.shadowProtection(state, session);
-          protection.protectPaths.push(pair.file, pair.meta);
           const warn = () => this.ctx.logger?.warn?.("Live Compact metrics unavailable");
-          return () => runShadowWorker(this, { operation: "ingress-metrics", shadow, cap, sessionKey, details, protection })
-            .then((ok) => { if (!ok) warn(); }, warn);
+          return () => runShadowWorker(this, { operation: "ingress-metrics", shadow, cap, sessionKey, details })
+            .then(result => {
+              if (this.disposed || shadow !== shadowDirectory() || cap !== shadowMaxBytes()) return;
+              if (!result) warn();
+              else observeDecisionWrite(this, shadow, result);
+            }, warn);
         },
       };
     } finally {
@@ -3282,8 +3486,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   recordDecision(state, record = {}) {
     if (this.archiveUpgrade?.hold) return false;
     const key = state?.key || DEFAULT_KEY;
-    const session = liveAgentOf(state)?.session;
-    return appendDecision(shadowDirectory(), { sid: key, ...record }, this.shadowProtection(state, session));
+    const shadow = shadowDirectory();
+    return observeDecisionWrite(this, shadow, appendDecisionResult(shadow, { sid: key, ...record }));
   }
 
   shadowProtection(state, session, cardRawPaths = []) {
@@ -3551,8 +3755,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const charges = budget.charges.filter(entry => step - entry.step < MID_TURN_WINDOW);
     const spent = charges.reduce((sum, entry) => sum + entry.rewrite, 0);
     if (charges.length >= MID_TURN_MAX_CUTS || spent >= MID_TURN_REWRITE_LIMIT) return;
-    const settings = readSettings(this.liveConfig);
+    const settings = localCutPolicy(agent, this, state);
+    if (settings.preserve) return false;
     const { totalTokens } = this.ctx.tokenMeter.measure(session);
+    if (totalTokens < settings.pressureStart && state.penro?.defersLocalCut) return false;
     if (budget.after !== null && totalTokens < budget.after + MID_TURN_MIN_GAIN) return;
     if (!(totalTokens >= URGENT_TOKENS && totalTokens >= settings.minTokens &&
           totalTokens > settings.keepRoundTokens && totalTokens < settings.bigGate) ||
@@ -3582,6 +3788,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   async runTurnStoppingMaintenance(agent, signal, turn) {
+    if (!hybridSettings(this.liveConfig).localCut || !ownsAutomatic(this, agent) ||
+        this.standDown?.() || signal?.aborted) return false;
+    const state = this.stateFor(agent);
+    if (paused(state)) return false;
+    if (!state.warming && preserveLocalWindow(agent, this, state, false)) {
+      await this.flushPendingCaptures(agent.session);
+      return false;
+    }
     return this.runDriverMaintenance(agent, signal, turn);
   }
 
@@ -4192,10 +4406,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       setObservationReason(options.observation, "stand-down");
       return null;
     }
-    const settings = readSettings(this.liveConfig);
+    const captureSettings = readSettings(this.liveConfig);
     const state = this.stateFor(agent);
     if (paused(state)) return false;
-    if (this.appendOnlyGuard(agent)) {
+    if (this.appendOnlyGuard(agent) && !guardedPressureFallback(agent, this, state, midTurn)) {
       setObservationReason(options.observation, "append-only");
       return false;
     }
@@ -4245,7 +4459,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       } else if (deferCapture) {
         state.pendingMaintenance = true;
         try {
-          catchup = this.scheduleCaptureCatchup(agent, ev, settings, { maintenanceRequested: true });
+          catchup = this.scheduleCaptureCatchup(agent, ev, captureSettings, { maintenanceRequested: true });
         } catch (error) {
           state.pendingMaintenance = false;
           state.warming = false;
@@ -4253,11 +4467,11 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         }
       } else {
         if (ev.length > CAPTURE_EVENT_BATCH) {
-          catchup = this.scheduleCaptureCatchup(agent, ev, settings, { freezeSnapshot: true });
+          catchup = this.scheduleCaptureCatchup(agent, ev, captureSettings, { freezeSnapshot: true });
         } else {
           await this.flushPendingCaptures(session);
           if (agent.session !== session || !ownsAutomatic(this, agent)) return false;
-          this.captureNew(session, ev, settings);
+          this.captureNew(session, ev, captureSettings);
         }
       }
       // Never enter the host's maintenance gate while another session's
@@ -4276,6 +4490,15 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       }
       await this.flushPendingCaptures(session);
       if (agent.session !== session || !ownsAutomatic(this, agent)) return false;
+      // Keep capture and retry bookkeeping live, but leave the host's
+      // maintenance gate free while a local session is below pressure.
+      if (this.catalogPromise) await this.catalogPromise;
+      if (agent.session !== session || !ownsAutomatic(this, agent) || signal.aborted) return false;
+      if (preserveLocalWindow(agent, this, state, midTurn, ev)) {
+        setObservationReason(observation, "preserve-kv");
+        outcome = true;
+        return outcome;
+      }
       const jobs = collectJobs(ev);
       const calls = indexToolCalls(ev);
       let enteredMaintenance = false;
@@ -4309,6 +4532,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           const markCompleted = () => {
             if (!op.aborted && !signal.aborted) maintenanceCompleted = true;
           };
+          const guarded = this.appendOnlyGuard(agent);
+          if (guarded && !guardedPressureFallback(agent, this, state, midTurn)) return;
+          const resolved = this.engineFor(agent, ev, undefined, { billing: true });
+          const settings = localCutPolicy(agent, this, state, resolved, guarded);
           let measurement = this.ctx.tokenMeter.measure(agent.session);
           const settleTurnBaseline = () => {
             if (midTurn) return;
@@ -4317,11 +4544,17 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           };
           if (midTurn && (agent.session.seq !== options.stepEndSeq + 1 || agent.status !== "running" ||
               measurement.totalTokens < URGENT_TOKENS || measurement.totalTokens <= settings.keepRoundTokens)) return;
-          if (measurement.totalTokens < settings.minTokens || measurement.totalTokens >= settings.bigGate) {
+          const pressure = measurement.totalTokens >= settings.pressureStart;
+          const preserve = settings.preserve && (midTurn || !pressure || measurement.totalTokens >= settings.usableWindow ||
+            (settings.stageFoldActive && state.penro?.hasFoldableSpan?.(session, measurement)));
+          const deferL2 = !pressure && state.penro?.defersLocalCut;
+          if (preserve || deferL2 || measurement.totalTokens < settings.minTokens || measurement.totalTokens >= settings.bigGate) {
             this.recordDecision(state, {
               phase: "maintenance-skip",
-              reason: measurement.totalTokens < settings.minTokens ? "below-min-tokens" : "above-big-gate",
-              totalTokens: measurement.totalTokens,
+              reason: preserve ? "preserve-kv" : deferL2 ? "stage-fold-cooldown" :
+                measurement.totalTokens < settings.minTokens ? "below-min-tokens" : "above-big-gate",
+              totalTokens: measurement.totalTokens, billingRegime: settings.regime,
+              usableWindow: settings.usableWindow, minTokens: settings.minTokens, bigGate: settings.bigGate,
             });
             settleTurnBaseline();
             markCompleted();
@@ -4343,12 +4576,6 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             return;
           }
           this.ensurePruneGuard();
-          // The pi-ai catalog is loaded asynchronously so ESM-only providers are
-          // discoverable. Do not classify the first request as local merely
-          // because catalogProviders() was called before the import settled.
-          if (this.catalogPromise) await this.catalogPromise;
-          if (agent.session !== session || !ownsAutomatic(this, agent) || this.appendOnlyGuard(agent)) return;
-          const resolved = this.engineFor(agent, ev);
           if (state.engine !== resolved.engine || state.engineSource !== resolved.source) {
             this.ctx.logger?.info?.(`spine engine=${resolved.engine} source=${resolved.source}`);
             state.engine = resolved.engine;
@@ -4364,10 +4591,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           // Cache billing and the local emergency boundary are independent.
           // Reuse the captured log so resumed sessions keep observed cache evidence.
           const local = resolved.engine === "local";
-          const proxy = local && resolved.source === "address" && observedCache(agent.session, ev);
+          const proxy = local && resolved.source === "address" && observedCache(agent.session, ev, this.providerRoute(agent));
           const cacheEconomicsActive = !local || proxy;
           const urgentLocal = local && last >= URGENT_TOKENS && last > settings.keepRoundTokens;
-          const drain = local ? urgentLocal || (proxy && projected) : projected || last >= URGENT_TOKENS;
+          const drain = pressure || (local ? urgentLocal || (proxy && projected) : projected || last >= URGENT_TOKENS);
           const configuredTurnEndMinGain = settings.turnEndMinGain;
           const effectiveTurnEndMinGain = midTurn ? 0 :
             turnEndGainFloor(agent, this, settings, last, state.maxTurnGrowth);
@@ -4380,7 +4607,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             phase: "engine", trigger: midTurn ? "mid-turn" : "turn-end",
             ...sessionPressureFields(this.config, agent.session),
             stepEndSeq: options.stepEndSeq ?? reservation?.seq,
-            cacheEconomicsActive, appendOnlyGuard: false,
+            cacheEconomicsActive, appendOnlyGuard: guarded, billingRegime: settings.regime,
+            minTokens: settings.minTokens, bigGate: settings.bigGate, usableWindow: settings.usableWindow,
             configuredTurnEndMinGain, effectiveTurnEndMinGain, gainGuardReason, maxRewriteRatio,
             engine: resolved.engine,
             source: resolved.source,
@@ -4396,6 +4624,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           let maintenanceFailed = false;
           for (let pass = 0; pass < 8; pass += 1) {
             const measured = measurement;
+            const belowPressure = measured.totalTokens < settings.pressureStart;
+            if (belowPressure && (settings.preserve || state.penro?.defersLocalCut)) break;
             if (drain && measured.totalTokens <= settings.keepRoundTokens) {
               if (!pass) skipPass("keep-round-tokens");
               break;
@@ -4416,6 +4646,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
               performanceFix: this.hostService?.("ghostPerformanceFix"),
               midTurn,
               turnEnd,
+              protectRecentTurns: belowPressure,
               settings,
               retainedTables: tables,
               engine: proxy && !urgentLocal ? "cloud" : resolved.engine,
@@ -4518,7 +4749,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
                 drain, turn: options.stoppingTurn, totalTokens: before, stepEndSeq: options.stepEndSeq,
                 midTurnBudget: budget, reservation, turnEnd,
                 retainedTables: tables,
-                afterCommittedCut: drainNotes.length > 0,
+                protectRecentTurns: belowPressure, guardedPressure: guarded, afterCommittedCut: drainNotes.length > 0,
               });
               if (agent.session !== session || !ownsAutomatic(this, agent)) return;
               if (committed === CUT_SKIPPED || !hybridSettings(this.liveConfig).localCut) break;
@@ -4706,7 +4937,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       if (state?.frozen) return "frozen";
       if (!hybridSettings(this.liveConfig).localCut) return "local-cut-disabled";
       if (this.standDown?.()) return "stand-down";
-      if (this.appendOnlyGuard?.(agent)) return "append-only";
+      if (this.appendOnlyGuard?.(agent) &&
+          !(options.guardedPressure && guardedPressureFallback(agent, this, state, midTurn))) return "append-only";
       if (shadowAccessFused()) return "shadow-fused";
     };
     const initialBlock = blocked();
@@ -4741,7 +4973,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       }));
       const floor = items.findLastIndex(item => item.checkpoint);
       const engine = this.engineFor(agent).engine;
-      const retainedIndex = retaining ? items.findLastIndex(item => item.isGenuineUserBoundary) : -1;
+      const retainedIndex = retaining ? historicalBoundary(items, options.protectRecentTurns) : -1;
       if (retaining && (options.drain !== true || engine !== "local" ||
           retainedIndex <= end || nodes[retainedIndex] !== chunk.retainAfter)) {
         throw new Error("spine: historical drain lost its retained user boundary");
@@ -5134,6 +5366,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         const priceEvent = localPrune ? session.append("compaction/prune", price) : session.append("compaction/summary", {
           compactionId,
           summary,
+          ...officialBackupTargets.has(summarized.summary) ? { officialBackup: officialBackupTargets.get(summarized.summary) } : {},
           ...rawOutput === undefined ? {} : { rawOutput },
           ...price,
           provider: summarized.provider,
@@ -5150,8 +5383,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         }
         if (deterministic) appendCutCheckpoint(session, checkpointMessage, replacement);
         else withPendingNativeCompaction(session, () => {
-          session.append("user/message", checkpointMessage, replacement);
-          recordNativeCompaction(state, session);
+          const checkpoint = session.append("user/message", checkpointMessage, replacement);
+          recordNativeCompaction(state, session, checkpoint.seq, compactionId);
         });
         replaced = true;
         if (options.reservation) options.reservation.committed = true;
@@ -5313,7 +5546,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   // Detached host sessions need not emit session/event. A failed flush can
-  // still leave the replacement visible, so check the generation in finally.
+  // still leave a committed checkpoint, so verify its receipt in finally.
   async commitOfficialRegion(start, end, agent, signal, options) {
     // On 0.4 the region wrapper re-enters compactRange with host options.
     // Count only that inner write, even for direct region callers.
@@ -5328,17 +5561,16 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const { session } = agent;
     return withPendingNativeCompaction(session, async () => {
       assertCompactionOwner(this, agent, session);
-      const generation = session.surface.replaceGeneration;
-      const release = guardOfficialCommit(this, agent, session);
+      const receipt = {};
+      const release = guardOfficialCommit(this, agent, session, receipt);
       try {
         return await commit();
       } finally {
         release();
-        if (session.surface.replaceGeneration > generation) {
-          const state = this.sessionState.get(session.id);
-          recordNativeCompaction(state, session);
+        const state = this.sessionState.get(session.id);
+        if (receipt.seq < session.seq && session.eventAt(receipt.seq)?.data?.source?.kind === "compact-checkpoint" &&
+            recordNativeCompaction(state, session, receipt.seq, receipt.id))
           state?.penro?.onNativeCompacted?.(session);
-        }
       }
     });
   }
@@ -5359,8 +5591,23 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     context.retained = nodes[nodes.indexOf(end) + 1];
     if (!context.legacy && loneCheckpoint(session, start, end)) throw new LoneCheckpointCompactionError();
     const { state, retry } = context;
+    // An adjusted receiver already carries the exact price. Otherwise read
+    // the live conversation budget only once a range actually needs work.
+    context.mainBudget = this.pressureBudget;
+    const main = session.requestHeader()?.config;
+    if (state && !context.mainBudget && modelRoute(main)) {
+      try {
+        const info = await this.ctx.llm.resolveModelInfo(main.provider, main.model, signal);
+        context.mainBudget = [info?.context?.contextWindow, main.maxTokens ?? info?.defaultMaxTokens ?? 0];
+      } catch { /* Unknown capacity disables the hold. */ }
+      signal.throwIfAborted();
+      assertCompactionOwner(this, agent, session);
+    }
+    // For the same immutable range and generation, the dispatched mode
+    // remains valid only while all of its prefix inputs still match.
     if (retry && state.noShrink === retry.hold && Date.now() < retry.hold.until &&
-        retry.hold.key === pressureRangeKey(this, agent, retry.route, retry.window, start, end)) {
+        retry.hold.key === pressureRangeKey(this, agent, retry.route, retry.window, start, end,
+          thunderKey(state, retry.hold.mode), context.mainBudget)) {
       context.deferred = true;
       throw new DeferredPressureRange();
     }
@@ -5377,7 +5624,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       if (state && context.usableKey && noShrink(error) && !this.officialSummaryFailures.has(error) &&
           !signal.aborted && !state.retired && ownsCompaction(this, agent, session)) {
         const until = Date.now() + PRESSURE_SUMMARY_RETRY_MS;
-        state.noShrink = { key: context.usableKey, until };
+        state.noShrink = { key: context.usableKey, mode: context.thunder[1], until };
         try {
           this.recordDecision(state, { phase: "official-compaction", trigger: "pressure", result: "deferred",
             reason: "pressure-no-shrink", retryNotBefore: new Date(until).toISOString() });
@@ -5502,7 +5749,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     // Without a prepared request or an agent reader, defer the headless
     // event scan until we know that the pressure threshold can move.
     const checkSelection = !!prepared || typeof agent.model?.current === "function";
-    const protect = guardMode !== "off" && implicitPressureDefaults(this, target) &&
+    const protect = implicitPressureDefaults(this, target, guardMode) &&
       (!checkSelection || pressureRouteSelected(agent, target));
     const { provider, model, maxTokens } = target;
     const { seq, surface } = session;
@@ -5543,7 +5790,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (!current) return null;
     if (!matchesSnapshot(current)) return this;
     const base = pressureFields(this.config, current, window, reserve);
-    const config = effectivePressureConfig(this, agent, implicitPressureDefaults(this, current), base, window);
+    const config = effectivePressureConfig(this, agent, implicitPressureDefaults(this, current, guardMode), base, window);
     if (config === this.config) return this;
     if (!checkSelection && !pressureRouteSelected(agent, current)) return null;
     let priced = false;
@@ -5729,7 +5976,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     };
     if (readLayers) Object.defineProperty(sources, "layers", { get: readLayers });
     Object.assign(sources, { provider, model,
-      headerURL: target && !sameRoute(target, header) ? "" : header.baseURL || context.baseURL || "",
+      headerURL: target && !sameRoute(target, header) ? "" : header.baseURL || header.baseUrl || header.endpoint || header.url ||
+        context.baseURL || context.baseUrl || context.endpoint || context.url || "",
     });
     const baseURL = resolveProviderBaseURL(sources);
     return { provider, model, baseURL };
@@ -5748,7 +5996,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   appendOnlyGuard(agent, options, readLayers) {
     const { appendOnlyReasoningGuard: mode, statelessResponsesRoutes } = routeSettings(this.liveConfig);
     let selected;
-    if (mode === "auto" && (!options || statelessResponsesRoutes.length)) {
+    if (!options || statelessResponsesRoutes.length) {
       try { selected = agent.model?.current?.() ?? pendingModel(agent.session); }
       catch { selected = null; }
     }
@@ -5760,6 +6008,8 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       state.guardedRequestRevision++;
       state.guardedRequest = reason ? { provider, model, contextWindow, maxTokens, reserveTokens, messageBudgetTokens } : undefined;
     }
+    // Authorization must not depend on whether diagnostics could be written.
+    if (state) state.guardReason = reason;
     if (reason) state?.penro?.invalidateGrant();
     if (state && (state.appendOnlyReason ?? null) !== reason) {
       try {
@@ -5774,14 +6024,24 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     return !!reason;
   }
 
-  engineFor(agent, events, readLayers) {
+  resolveDshPressureLimit(agent, route, window, reserve) {
+    return resolveDshPressureLimit(agent, this, route, window, reserve, { penro: true });
+  }
+
+  engineFor(agent, events, target, { billing = false } = {}) {
+    let readLayers;
+    if (typeof target === "function") { readLayers = target; target = undefined; }
     if (typeof events === "function") { readLayers = events; events = undefined; }
     const { engineMode } = routeSettings(this.liveConfig);
-    if ((engineMode === "local" || engineMode === "cloud") && this.hostService?.("ghostPerformanceFix")?.enabled("compactRoutes")) return resolveEngine({ engineMode });
-    const route = this.providerRoute(agent, undefined, readLayers);
+    if (!billing && (engineMode === "local" || engineMode === "cloud") && this.hostService?.("ghostPerformanceFix")?.enabled("compactRoutes")) return resolveEngine({ engineMode });
+    const route = this.providerRoute(agent, target, readLayers);
     const resolved = resolveEngine({ ...route, engineMode });
+    // An engine override selects the planner independently of billing.
+    // Pass only the local signal so diagnostics never carry endpoint URLs.
+    if (billing && resolved.engine === "cloud" && isLocalEndpointUrl(route.baseURL))
+      return { ...resolved, transport: "local" };
     if (resolved.source !== "unknown") return resolved;
-    const cacheObserved = events ? observedCache(agent.session, events) : cacheObservations.get(agent.session) === true;
+    const cacheObserved = observedCache(agent.session, events, route);
     return cacheObserved ? resolveEngine({ ...route, engineMode, cacheObserved }) : resolved;
   }
 
@@ -7460,12 +7720,19 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     try {
       assertCompactionOwner(this, agent, session);
       let officialResult;
-      if (process.env.SPINE_THUNDER !== "1") {
-        const estimatedInputTokens = this.estimateOfficialSummaryInput(input.messages);
-        const windowLimit = await this.officialSummaryWindow(agent, signal);
-        const pressure = this.pressureContexts?.get(signal);
-        if (pressure) pressure.summaryWindow = windowLimit;
+      const pressure = this.pressureContexts?.get(signal);
+      const thunder = process.env.SPINE_THUNDER === "1";
+      let windowLimit;
+      if (!thunder || pressure?.state) {
+        windowLimit = await this.officialSummaryWindow(agent, signal);
         assertCompactionOwner(this, agent, session);
+        if (pressure) {
+          pressure.summaryWindow = windowLimit;
+          if (!thunder) pressure.thunder = [false, "normal"];
+        }
+      }
+      if (!thunder) {
+        const estimatedInputTokens = this.estimateOfficialSummaryInput(input.messages);
         let slimmed = false;
         const preSlim = () => {
     if (!officialSaved || !shadowBackupExists(officialShadowFile)) {
@@ -7492,6 +7759,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           modelKind: process.env.SPINE_THUNDER_MODEL === "27b" ? "27b" : "flash",
           prefixTokens: state.lastPrefixTokens || 0,
         });
+        if (pressure) pressure.thunder = thunderKey(state, mode);
         if (mode === "attach") {
           officialResult = await this.summarizeOfficial(input, agent, signal, session);
         } else {
@@ -7510,12 +7778,13 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         }
       }
       assertCompactionOwner(this, agent, session);
+      let officialTarget = null;
       if (officialSaved && shadowBackupExists(officialShadowFile)) {
         state.lastCardPath = officialShadowFile;
         officialCompleted = true;
         const match = /^official-(\d+-[a-f0-9]{8})\.txt$/.exec(basename(officialShadowFile));
         if (match && officialResult && Array.isArray(officialResult.summary) && officialResult.summary.length) {
-          const officialTarget = `official:${match[1]}`;
+          officialTarget = `official:${match[1]}`;
           const alreadyTagged = officialResult.summary.some((block) => {
             const text = typeof block === "string" ? block : typeof block?.text === "string" ? block.text : "";
             return text.includes(`[shadow:${officialTarget}]`);
@@ -7531,7 +7800,11 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
             };
           }
         }
+      } else if (Array.isArray(officialResult?.summary) && officialResult.summary.length) {
+        officialResult = { ...officialResult, summary: [...officialResult.summary, { type: "text",
+          text: "[Live Compact: No verified backup. Never invent or redefine missing codes, definitions, schemas or mappings. Inspect the original or ask the user/parent agent.]" }] };
       }
+      if (Array.isArray(officialResult?.summary)) officialBackupTargets.set(officialResult.summary, officialTarget);
       return officialResult;
     } finally {
       if (officialShadowFile) {
@@ -7665,12 +7938,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     let result;
     const profile = await this.summaryProfile();
     assertOwner();
-    const attempt = pressure?.state && pressureRangeKey(this, agent, route, pressure.summaryWindow, pressure.start, pressure.end);
+    const attempt = pressure?.state && pressureRangeKey(this, agent, route, pressure.summaryWindow,
+      pressure.start, pressure.end, pressure.thunder, pressure.mainBudget);
     try {
       // Guard both stream entry points even when Basic owns the capacity check.
       // The instruction hook runs first, then pricing and the final owner check.
       const checkCapacity = this.adjustedPressure || (selected && this.answeredRoute != null);
-      const ctx = guardedSummaryContext(this.ctx, selected, assertOwner, checkCapacity);
+      const ctx = guardedSummaryContext(this.ctx, selected, assertOwner, checkCapacity,
+        options => prefixSummary(this, agent, session, input.messages, options));
       const overrides = { ctx: { value: summaryProfileContext(ctx, profile) } };
       if (selected) {
         const config = { ...this.config, modelPolicies: [], maxTokens: selected.maxTokens,

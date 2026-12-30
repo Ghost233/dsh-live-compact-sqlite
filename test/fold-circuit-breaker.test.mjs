@@ -290,9 +290,13 @@ function alwaysDue(t, x) {
   const c = x.controller();
   const decide = c.policy.decide.bind(c.policy);
   return t.mock.method(c.policy, "decide", (groups, pressure, opts) => {
+    // The fixture isolates pacing. The visible range itself must cover
+    // the routine minimum even after the first checkpoint is committed.
+    const first = groups.find(g => g.complete && g.kind === "work" && g.foldable !== false);
+    if (first) first.tokens = 16000;
     const d = decide(groups, pressure, opts);
     // Exercise the host gate even if a policy returns a fresh economic offer.
-    return { ...d, shouldNotify: true, urgent: false, mode: "done", removableTokens: 5000 };
+    return { ...d, shouldNotify: true, urgent: false, mode: "done", removableTokens: first?.tokens ?? 0 };
   });
 }
 
@@ -431,8 +435,7 @@ test("post-fold urgency prices only visible blocks and suppressed offers do not 
   assert.equal(x.notice(urgent).messages.length, 0);
   assert.equal(decide.mock.calls[0].result.urgent, true, "the untrimmed offer qualified");
   for (const [key, value] of Object.entries(initial)) {
-    if (key === "rentDone") assert.ok(c.policy.rentDone > value, "rent still accrues on a suppressed decision");
-    else assert.equal(c.policy[key], value, key);
+    assert.equal(c.policy[key], value, key);
   }
   assert.equal(delivered.mock.callCount(), 0);
   assert.equal(c.grant, null);
@@ -1081,7 +1084,8 @@ for (const mode of ["detached", "observed", "mixed"]) {
       }
       const offered = x.notice().messages.length;
       assert.equal(offered, Number(i === 8), "exchange " + i);
-      assert.equal(decide.mock.calls.at(-1).arguments[2].quiet, i < 8);
+      assert.equal(decide.mock.calls.at(-1).arguments[2].postCompaction, i < 8);
+      assert.equal(decide.mock.calls.at(-1).arguments[2].quiet, false);
       assert.equal(c.deadlineStep, baseline + i);
       assert.equal(x.notice().messages.length, offered);
       if (i === 8) break;
@@ -1230,8 +1234,8 @@ async function imageFixture(t, count, evidence, first) {
 
 test("12 images: previous provider usage cannot authorize another urgent fold after switching", async t => {
   const x = await imageFixture(t, 12, descriptions.slice(80), "evidence\n".repeat(2250));
-  const contextWindow = 31600;
-  x.notice({ contextWindow });
+  const budget = { contextWindow: 31600, maxTokens: 4740 };
+  x.notice(budget);
   const c = x.controller(), [first, second] = c.grant.allowed;
   const fold = outerCall(x);
   const usage = { inputTokens: 32386, outputTokens: 20 };
@@ -1241,7 +1245,7 @@ test("12 images: previous provider usage cannot authorize another urgent fold af
   assert.equal(c.latest, 27522);
   assert.equal(c.policy.cfg.usableWindow, 26860);
   assert.equal(c.measure(x.session, cheapRoute).totalTokens, 2374);
-  const options = { ...cheapRoute, contextWindow };
+  const options = { ...cheapRoute, ...budget };
   assert.equal(x.notice(options).messages.length, 0);
   assert.equal(c.latest, 0);
   assert.equal(c.grant, null);

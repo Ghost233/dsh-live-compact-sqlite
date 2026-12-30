@@ -3,14 +3,14 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
-import { Session, SessionStore } from "@deepseek-ai/dsh-session";
+import * as sessions from "@deepseek-ai/dsh-session";
 import { createAssistantMessage, createSystemMessage, createToolResultMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
 import Spine from "../../index.js";
 import { ENV } from "../../settings.js";
 import { resetShadowAccessState } from "../../shadow.js";
 
 let serial = 0;
-export function fixture({ totalTokens = 24000, id = `runtime-${++serial}`, session = Session.create(id), longLast = false, long = {} } = {}) {
+export function fixture({ totalTokens = 24000, id = `runtime-${++serial}`, session = sessions.Session.create(id), longLast = false, long = {} } = {}) {
   const prices = new Map();
   const f = { session, prices, rounds: [] };
   f.add = (type, data, tokens = 20, options = { surfaceOp: "append" }) => {
@@ -76,7 +76,7 @@ export function runtime(t, { liveSessions = false, modelTransport } = {}) {
     const ctx = new Context();
     contexts.push(ctx);
     ctx.logger = { info: (line) => h.infos.push(line), debug() {}, warn: (line) => h.warnings.push(line) };
-    if (liveSessions) new SessionStore(ctx);
+    if (liveSessions) new sessions.SessionStore(ctx);
     else ctx.sessions = {};
     ctx.sessions.flush = async () => {};
     ctx.tokenMeter = { measure: (session) => fixtures.get(session).measure(), estimateMessage: () => 200 };
@@ -84,7 +84,10 @@ export function runtime(t, { liveSessions = false, modelTransport } = {}) {
       ? { stream(options) { h.modelCalls++; return modelTransport(options); } }
       : new Proxy({}, { get: () => () => { h.modelCalls++; throw new Error("model calls forbidden"); } });
     ctx.provide("toolResultPruner", { pruneSession() { h.pruneCalls++; } });
-    const engine = new Engine(ctx.isolate("compaction"), { auto: false, ...config });
+    // Transaction fixtures exercise both span selectors on a metered route at 20K.
+    const engine = new Engine(ctx.isolate("compaction"), {
+      auto: false, ...(Engine === Spine && { billingMode: "metered", minTokens: 20000 }), ...config,
+    });
     engine.engineFor = () => ({ engine: engineKind, source: "fixture" });
     return { engine, ctx };
   };

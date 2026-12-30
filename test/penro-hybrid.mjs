@@ -80,7 +80,7 @@ test("hybrid: separate engines admit one mid-turn maintenance per session step",
   t.after(async () => otherScope.fiber.dispose());
   x.begin();
   let step = 0;
-  while (x.meter.measure(x.session).totalTokens < 52000 && step < 48)
+  while (x.meter.measure(x.session).totalTokens < 60000 && step < 48)
     x.round("concurrent" + step++);
   assert.ok(x.meter.measure(x.session).totalTokens >= 48000);
   x.agent.status = "running";
@@ -159,6 +159,12 @@ test("hybrid: unacknowledged or stale ingress never publishes or charges savings
     return receipt;
   });
   const cases = [
+    ["truncate", () => {
+      const dir = sessionDir(root, x.session.id);
+      const name = fs.readdirSync(dir).find(n => n.startsWith("ingress-") && n.endsWith(".raw"));
+      assert.ok(name);
+      fs.truncateSync(join(dir, name), 0);
+    }],
     ["abort", () => abort.abort()],
     ["freeze", () => { state.frozen = true; }],
     ["disable", () => { engine.liveConfig = { ingressOffload: false }; }],
@@ -249,6 +255,71 @@ for (const race of ["owner", "fuse", "session", "abort", "freeze", "disable"]) {
     assert.equal(fs.existsSync(join(root, DECISIONS_NAME)), false);
   });
 }
+
+test("decision capacity: a recovered fence keeps recording even when session archives cannot rotate", async t => {
+  const x = await setup(t);
+  const root = shadowDirectory(), dir = sessionDir(root, x.session.id);
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  t.after(() => {
+    if (previous == null) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+  });
+  process.env.SPINE_SHADOW_MAX_BYTES = "4096";
+  fs.mkdirSync(dir, { recursive: true });
+  const archive = join(dir, "cut-1-aaaaaaaa.txt");
+  fs.writeFileSync(archive, "x".repeat(4600));
+  const pid = 190000001, kill = process.kill;
+  t.mock.method(process, "kill", (id, signal) => {
+    if (id === pid && signal === 0) throw Object.assign(new Error("fixture dead owner"), { code: "ESRCH" });
+    return kill.call(process, id, signal);
+  });
+  const lock = join(root, ".spine-rotation.lock");
+  const holder = JSON.stringify({ v: 1, pid, id: "f".repeat(48) }) + "\n";
+  fs.writeFileSync(lock, holder);
+  const warnings = [], state = x.engine.stateFor(x.agent);
+  x.ctx.logger.warn = message => warnings.push(message);
+  const write = () => x.engine.recordDecision(state, { phase: "engine", detail: "private-fixture" });
+  for (let i = 0; i < 3; i++) assert.equal(write(), true);
+  assert.equal(warnings.length, 0);
+  assert.equal(readDecisionRows(root).length, 3);
+  assert.equal(fs.readFileSync(archive, "utf8"), "x".repeat(4600));
+  assert.equal(fs.readFileSync(lock, "utf8"), holder);
+  const oversized = () => x.engine.recordDecision(state, { detail: "x".repeat(1024 * 1024) });
+  assert.equal(oversized(), false);
+  assert.equal(oversized(), false);
+  assert.equal(warnings.length, 1);
+  assert.equal(write(), true);
+  assert.equal(write(), true);
+  assert.equal(oversized(), false);
+  assert.equal(warnings.length, 2);
+  const log = fs.readFileSync(join(root, "spine-maintenance.jsonl"), "utf8");
+  const events = log.trim().split("\n").map(JSON.parse).filter(r => r.phase === "decision-log");
+  assert.deepEqual(events.map(r => r.result), ["blocked", "resumed", "blocked"]);
+  assert.ok(events[0].incomingBytes > events[0].cap);
+  assert.equal(events[0].cap, 1024 * 1024);
+  assert.doesNotMatch(warnings.join("") + log, /private-fixture|ffffffffffff/);
+});
+
+test("decision capacity: a failed worker metric cannot be mistaken for a successful write", async t => {
+  const x = await setup(t);
+  x.begin();
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  t.after(() => {
+    if (previous == null) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+  });
+  process.env.SPINE_SHADOW_MAX_BYTES = "4096";
+  const warnings = [];
+  x.ctx.logger.warn = message => warnings.push(message);
+  const receipt = await x.engine.saveIngressAsync(x.agent, { target: "ingress:test", body: "fixture", extra: {} });
+  assert.ok(receipt?.current());
+  const commit = receipt.record({ phase: "engine", ingressSavedTokens: 2, payload: "x".repeat(1024 * 1024) });
+  await commit();
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /decision-capacity/);
+  assert.doesNotMatch(warnings[0], /xxx/);
+  assert.ok(receipt.current());
+});
 
 test("hybrid: immediate raw capture retains the adopted preview before metrics rotate the root", async t => {
   const x = await setup(t);
@@ -765,7 +836,7 @@ test("#207: an inherited official checkpoint reads only its verified source arch
 });
 
 async function evidenceFixture(t, { cut = false, preset = "latest", second = false, repeat = false, mention = false } = {}) {
-  const x = await setup(t, { penroPreset: preset, localCut: cut });
+  const x = await setup(t, { penroPreset: preset, localCut: cut, bigGate: 200000 });
   const query = "base-anchor-479";
   const target = "ingress:geometry";
   const value = `{"part":"${query}","y":-12.875,"id":9007199254740993}`;
@@ -1094,13 +1165,14 @@ test("numeric evidence: total protection is bounded, newest first, and ordinary 
   assert.ok(!keep.has(old.seq));
 });
 
-test("numeric evidence: reading a legacy folded preview needs no object name", async t => {
+for (const suffix of ["", "\nexit_code=0", "\n[Command finished with exit code 0]"])
+test("numeric evidence: reading a legacy folded preview needs no object name " + suffix.trim(), async t => {
   const x = await setup(t, { localCut: false });
   x.begin("collect");
   const { archive } = await import("../penro-vault.js");
   const { createHash } = await import("node:crypto");
   const preview = "JSON array (1501)\nFirst: {}\nLast: {}\n[shadow:ingress:old]\n[Live Compact ingress preview: historical]";
-  archive(x.engine, x.agent, "ingress:old", repeated, { resultFrom: x.session.seq,
+  archive(x.engine, x.agent, "ingress:old", repeated + suffix, { resultFrom: x.session.seq,
     previewSha256: createHash("sha256").update(preview).digest("hex") });
   x.round("old", preview);
   x.round("job", "healthy\n".repeat(8000));
@@ -1220,8 +1292,8 @@ function observeUsage(x, usage) {
   x.controller().observe({ type: "assistant/message", data: { usage } }, x.session);
 }
 
-test("hybrid: count prompt and cached input, reserve output only in the policy window", async (t) => {
-  const x = await setup(t);
+test("hybrid: count prompt and cached input, align the policy budget with the host", async (t) => {
+  const x = await setup(t, { auto: true, headroomTokens: 65536, thresholdRatio: 0.8 });
   x.begin();
   x.notice();
   const c = x.controller();
@@ -1240,16 +1312,19 @@ test("hybrid: count prompt and cached input, reserve output only in the policy w
   assert.equal(c.latest, 125, "invalid usage must not replace a valid provider baseline");
   for (const [window, maxTokens, reserved] of [
     [80000, 4096, 4096],
-    [80000, 40000, 12000],
+    [80000, 40000, 40000],
     [80000, Infinity, 12000],
     [80001, -1, 12000],
-    [200000, undefined, 16384],
-    [80000, 0, 12000],
+    [200000, undefined, 0],
+    [200000, 16384, 16384],
+    [80000, 0, 0],
   ]) {
     const agent = { session: { requestHeader: () => ({ config: { ...x.agent.options, maxTokens } }) } };
     c.configure(agent, { contextWindow: window });
     assert.equal(c.contextWindow, window);
-    assert.equal(c.policy.cfg.usableWindow, window - reserved);
+    const physical = window - reserved;
+    const host = Math.floor(Math.min(0.8 * window, (usesWindowPressure() ? window : physical) - 65536));
+    assert.equal(c.policy.cfg.usableWindow, host > 0 ? Math.min(physical, host) : physical);
   }
 });
 
@@ -1477,7 +1552,7 @@ test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
     floor = 2000, window = 256000, projected, route = "fixture", config = {}, shortTail = false,
     work = (x) => x.round("small", "ok\n".repeat(1500)), pending = false,
   } = {}) {
-    const x = await setup(t, { turnEndMinGain: floor, ...config });
+    const x = await setup(t, { auto: true, minTokens: 20000, bigGate: 256000, turnEndMinGain: floor, ...config });
     x.agent.options.maxTokens = 8192;
     x.begin("prior context\n".repeat(shortTail ? 16000 : 11000));
     work(x);
@@ -1616,7 +1691,7 @@ test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
 });
 
 test("hybrid: local cut references the exact archive and raw call", async (t) => {
-  const x = await setup(t);
+  const x = await setup(t, { bigGate: 150000 });
   x.begin();
   const preview = (await ingress(x, "huge", huge)).content[0].text;
   const bare = (target) => x.context({ action: "read", target });
@@ -1772,7 +1847,7 @@ function assertTiming(x, folds) {
 }
 
 test("hybrid: single group fold, checkpoint floor and separate lifecycle accounting", async (t) => {
-  const x = await setup(t);
+  const x = await setup(t, { bigGate: 150000 });
   x.begin();
   const tool = x.tool();
   assert.deepEqual(tool.parameters.properties.changes.items.required, ["start_id", "text"]);
@@ -1901,7 +1976,8 @@ for (const mode of ["hybrid", "pure"]) test(`${mode}: reject backwards and overl
   outer.finish();
 });
 
-test("L3 follows the agent loop ESM instance when the profile installs its own LLM peer", async t => {
+for (const dual of [false, true]) test("L3 follows the agent loop ESM instance with " +
+  (dual ? "both logical and physical peers" : "only the physical peer"), async t => {
   const root = fs.mkdtempSync(join(tmpdir(), "lc-request-brand-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const loop = join(root, "host", "agent-loop");
@@ -1919,7 +1995,8 @@ test("L3 follows the agent loop ESM instance when the profile installs its own L
   ].join("\n"));
   fs.writeFileSync(join(peer, "wrong.cjs"), 'throw Error("the loop uses the import condition");');
   fs.writeFileSync(join(loop, "main.js"), 'export * from "@deepseek-ai/dsh-llm";');
-  // A workspace link can see the LLM peer only from its physical parent.
+  const logical = join(root, "node_modules", "@deepseek-ai", "dsh-llm");
+  if (dual) fs.cpSync(peer, logical, { recursive: true });
   const linked = join(root, "linked-loop");
   fs.symlinkSync(loop, linked, process.platform === "win32" ? "junction" : "dir");
   const manifestPath = join(linked, "package.json");
@@ -1961,6 +2038,14 @@ test("L3 follows the agent loop ESM instance when the profile installs its own L
   const delivered = x.llm.stream(request);
   assert.match(delivered.messages.at(-1)?.content[0].text ?? "", /<live_compact_notice>/);
   assert.ok(host.isAgentLoopRequest(delivered), "the host must recognize the replacement too");
+  if (dual) {
+    const other = await import(pathToFileURL(join(logical, "brand.js")).href);
+    assert.ok(!other.isAgentLoopRequest(delivered));
+    const alternate = x.llm.stream(other.markAgentLoopRequest(Object.freeze({ ...options })));
+    assert.match(alternate.messages.at(-1)?.content[0].text ?? "", /<live_compact_notice>/);
+    assert.ok(other.isAgentLoopRequest(alternate));
+    assert.ok(!host.isAgentLoopRequest(alternate));
+  }
   assert.equal(request.messages.length, 0);
   assert.equal(x.session.seq, seq, "the notice itself is transient");
   assert.equal(x.llm.stream({ ...request }).messages.length, 0, "no identity by shape");
@@ -3497,10 +3582,10 @@ test("hybrid: one fresh fold notice after find or invalid arguments (#106)", asy
       const opts = { model: "glm-5.3-flash", priceRates: [1, 1, 1] };
       x.begin();
       x.notice(opts);
-      x.round("brief", "information\n".repeat(1500));
+      x.round("brief", "information\n".repeat(5500));
       x.end();
       x.begin();
-      observeUsage(x, { inputTokens: 13000 });
+      observeUsage(x, { inputTokens: 42000 });
       for (let i = 0; i < 30 && !x.notice(opts).messages.length; i++) x.round("carry" + i, "ok");
       const c = x.controller(), original = c.grant;
       assert.equal(original.decision.mode, "done");
@@ -3562,10 +3647,10 @@ test("hybrid: skipped-group validation earns only one immediate retry (#113, #12
       const opts = { model: "glm-5.3-flash", priceRates: [1, 1, 1], ...(contextWindow && { contextWindow }) };
       x.begin();
       x.notice(opts);
-      for (let i = 0; i < 3; i++) x.round("brief" + i, "information\n".repeat(500));
+      for (let i = 0; i < 3; i++) x.round("brief" + i, "information\n".repeat(contextWindow ? 500 : 1900));
       x.end();
       x.begin();
-      observeUsage(x, { inputTokens: 13000 });
+      observeUsage(x, { inputTokens: 42000 });
       for (let i = 0; i < 30 && !x.notice(opts).messages.length; i++) x.round("carry" + i, "ok");
       const c = x.controller(), original = c.grant;
       assert.ok(original);
@@ -3614,16 +3699,16 @@ test("hybrid: skipped-group validation earns only one immediate retry (#113, #12
   }
 });
 
-test("hybrid: small completed Flash turn emits the first earned notice with fidelity contract", async (t) => {
+test("hybrid: completed Flash turn emits the first earned notice with fidelity contract", async (t) => {
   const x = await setup(t);
   const opts = { model: "glm-5.3-flash", priceRates: [1, 1, 1] };
   x.begin();
   x.notice(opts);
-  x.round("brief", "information\n".repeat(1500), "bash", { command: "cat <file>.txt" });
+  x.round("brief", "information\n".repeat(5500), "bash", { command: "cat <file>.txt" });
   x.end();
   x.begin();
   const c = x.controller(), p = c.policy;
-  observeUsage(x, { inputTokens: 13000 });
+  observeUsage(x, { inputTokens: 42000 });
   let rent = 0;
   for (let step = 0; step < 30; step++) {
     const req = x.notice(opts);
@@ -3631,7 +3716,7 @@ test("hybrid: small completed Flash turn emits the first earned notice with fide
       assert.ok(rent > 0);
       assert.equal(p.rentDone, 0);
       assert.equal(c.grant.decision.mode, "done");
-      assert.ok(c.grant.decision.inventory.completedTokens < 10000);
+      assert.ok(c.grant.decision.inventory.completedTokens >= 13000);
       assert.equal(p.settings.lambda, 2);
       const text = req.messages.at(-1).content[0].text;
       assert.ok(text.includes(fidelityContract));
@@ -3646,7 +3731,7 @@ test("hybrid: small completed Flash turn emits the first earned notice with fide
     rent = p.rentDone;
     x.round("carry" + step, "ok");
   }
-  assert.fail("small completed work should amortize the fold");
+  assert.fail("completed work should amortize the fold");
 });
 
 test("Shadow admission checks protected bytes and metadata before eviction (#114)", async (t) => {
@@ -4022,8 +4107,12 @@ test("hybrid: suppress impossible ranges, coalesce small neighbors, keep standal
     // Reproduce the tiny metered entries from #135 while pricing the checkpoint with the real host.
     for (const group of work) if (group.messages[1].toolCallId === "tiny") group.tokens = 20;
     summaries[0].tokens = 216;
+    // Keep the two independently eligible summary blocks above the
+    // economic floor while testing the tiny entries and range boundaries.
+    for (const group of summaries.slice(1)) group.tokens = 16000;
     const authorizedWorkIds = work.map(g => g.id), authorizedSummaryIds = summaries.map(g => g.id);
-    return { shouldNotify: true, foldOnlyAuthorized: !work.length, removableTokens: 3000,
+    const removableTokens = summaries.reduce((sum, group) => sum + group.tokens, 0);
+    return { shouldNotify: true, foldOnlyAuthorized: !work.length, removableTokens,
       authorizedIds: [...authorizedWorkIds, ...authorizedSummaryIds], authorizedWorkIds, authorizedSummaryIds };
   });
   const summary = (text) => x.append("user/message", createUserMessage({
@@ -4402,3 +4491,95 @@ for (const penroPreset of ["paper-v1", "latest"]) {
     assert.equal(replay.ingressSavedTokens, saved);
   });
 }
+
+test("#226 JSON errors keep exact numbers without a success receipt or numeric promotion", async t => {
+  const x = await setup(t);
+  x.begin();
+  const raw = '{"x":"' + "a".repeat(465) + '","y":9007199254740993,"tail":"' + "b".repeat(110000) + '"}';
+  const view = rowText(await ingress(x, "failed-json", raw, "shell", { result: { isError: true } }));
+  assert.match(view, /"y":9007199254740993,/);
+  assert.doesNotMatch(view, /exit code: 0|Complete JSON rows|Table delta|Current rows/);
+});
+
+test("#233 a quoted complete preview cannot consume the real call's protection", async t => {
+  const { retainedTables } = await import("../penro-tables.js");
+  const x = await setup(t);
+  x.begin();
+  const preview = rowText(await ingress(x, "real", repeated));
+  assert.match(preview, /Complete JSON rows/);
+  const real = x.round("real", preview);
+  x.round("echo", preview);
+  x.round("echo2", preview.slice(preview.indexOf("Complete JSON rows")));
+  const measurement = x.meter.measure(x.session);
+  const pair = measurement.nodes.findIndex(n => n.seq === real.seq);
+  const room = measurement.nodes[pair].tokens + measurement.nodes[pair - 1].tokens;
+  assert.deepEqual([...retainedTables(x.session, measurement, room * 8)], [real.seq]);
+});
+
+test("#234 changed input edges invalidate deltas, reordered inputs and JSON whitespace do not", async t => {
+  const { tableDelta, applyDelta } = await import("../penro-revisions.js");
+  const a = { id: "depA", revision: 1, callId: "a" }, b = { id: "depB", revision: 1, callId: "b" };
+  for (const [prior, current, valid] of [[[], [a], false], [[a], [], false], [[a], [b], false], [[a,b], [b,a], true]]) {
+    const x = await setup(t);
+    x.begin();
+    x.notice({ contextWindow: 32000 });
+    for (const { callId, id } of [a, b]) await revisionResult(x, callId, "[0]", tableV(1, { id }));
+    const old = " \t" + encodeRows(revisionRows("-0")) + "\n";
+    const raw = "\n" + encodeRows(revisionRows("2.50")) + "\r\n";
+    assert.equal(applyDelta(old, tableDelta(old, raw)), raw);
+    await revisionResult(x, "prev", old, tableV(1, { dependsOn: prior }));
+    const { view } = await revisionResult(x, "next", raw, tableV(2, {
+      base: { callId: "prev", revision: 1 }, dependsOn: current,
+    }));
+    assert.equal(view.includes("Table delta"), valid, view.slice(0, 200));
+    assert.equal(view.includes("dependency changed"), !valid);
+  }
+});
+
+for (const status of ["exit_code=0", "[Command finished with exit code 0]"])
+test("#230 #235 incomplete revisions include the unique outlier with " + status, async t => {
+  const x = await setup(t);
+  x.begin();
+  x.notice({ contextWindow: 32000 });
+  const make = n => {
+    const rows = revisionRows("0");
+    rows[501] = '{"v":-0,"unique":9007199254740993}';
+    rows[30] = rows[0].replace('"row-0"', '"row-30"').replace('"n":0', '"n":' + n);
+    return encodeRows(rows) + "\n" + status;
+  };
+  await revisionResult(x, "prev", make(1), undefined, "shell");
+  const { view } = await revisionResult(x, "current", make(2), undefined, "shell");
+  assert.match(view, /Current rows vs previous observation/);
+  assert.match(view, /Different keys \[501\] \(line 1, column \d+\).*9007199254740993/);
+  assert.match(view, /incomplete numeric data/);
+});
+
+test("#232 merged folds follow visible [17, 15] and reject duplicate or discontinuous sources", async () => {
+  const { evidenceBindings } = await import("../penro-evidence.js");
+  const events = Array.from({ length: 20 }, (_, seq) => ({ seq, type: "step/end" }));
+  const session = { surface: { nodes: [19] }, eventAt: seq => events[seq] };
+  const fold = (seq, seqs) => {
+    const start = seqs[0], end = seqs.at(-1), id = "id-" + seq;
+    events[seq - 1] = { seq: seq - 1, type: "compaction/prune",
+      data: { shadowedSeqs: seqs, shadowedRange: { start, end } } };
+    events[seq] = { seq, type: "user/message", sourceEventSeqs: [seq - 1, ...seqs],
+      surfaceOp: { op: "replace", startSeq: start, endSeq: end },
+      data: { source: { kind: "spine-fold", foldId: id, compactionId: id } } };
+  };
+  for (const seq of [2, 5]) events[seq] = { seq, type: "assistant/message", surfaceOp: "append" };
+  const preview = "[shadow:ingress:original]\n[Live Compact ingress preview: original]";
+  for (const seq of [3, 6]) events[seq] = { seq, type: "tool/result", surfaceOp: "append",
+    data: { message: { toolCallId: seq === 3 ? "original" : "log", content: [block(preview)] } } };
+  fold(15, [5, 6]);
+  fold(17, [2, 3]);
+  fold(19, [17, 15]);
+  const bindings = () => evidenceBindings(session, "fold:id-19");
+  assert.deepEqual(bindings()?.map(p => p.target), ["ingress:original"]);
+  events[4].surfaceOp = "append";
+  assert.equal(bindings(), undefined);
+  delete events[4].surfaceOp;
+  fold(19, [17, 17]);
+  assert.equal(bindings(), undefined);
+  fold(19, [15, 17]);
+  assert.equal(bindings(), undefined);
+});

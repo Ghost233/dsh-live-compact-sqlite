@@ -167,7 +167,7 @@ test("#61 hard-fact failed diagnostics fit the budget without duplicate lines", 
   const excerpt = toolExcerpt([span]);
   assert.equal(excerpt.failureDiagnosticsComplete, true);
   assert.deepEqual(excerpt.incompleteFailures, []);
-  assert.equal((excerpt.text.match(/step-5 必须保留部署区域/g) || []).length, 1);
+  assert.equal((excerpt.text.match(/step-7 必须保留部署区域/g) || []).length, 1);
   const card = buildCard(text, "", [span]);
   assert.equal(card.ok, true);
   assert.equal(card.failureDiagnosticsComplete, true);

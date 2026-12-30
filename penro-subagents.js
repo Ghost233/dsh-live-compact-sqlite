@@ -125,7 +125,13 @@ export function prefixInspector(classify) {
   async function present(engine, id, result, enabled, includeChildren = false) {
     if (!result) return null;
     const view = result.view ? { ...result.view } : { firstStepPrefix: result.first, partial: true };
-    if (!enabled) delete view.afterCompact;
+    if (!enabled) {
+      delete view.afterCompact;
+      delete view.prefixOptimization;
+    } else if (view.prefixOptimization) {
+      // A stored snapshot proves usage, not who will own the next dispatch.
+      view.prefixOptimization = { state: "history", firstUsage: view.prefixOptimization.firstUsage };
+    }
     view.firstStepPrefixEnabled = enabled;
     if (!enabled && view.firstStepPrefix?.state !== "observed") {
       delete view.firstStepPrefix;

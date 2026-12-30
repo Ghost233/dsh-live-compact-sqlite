@@ -5,7 +5,7 @@
   "cells": 32,
   "models": {
     "ds41flash": "DeepSeek-V4.1-Flash",
-    "step5": "STEP-5",
+    "modelA": "modelA",
     "hy4flash": "HY4 Flash",
     "glm53": "GLM-5.3 Flash"
   },
@@ -48,14 +48,14 @@
   "best_mode": {
     "backend": {
       "ds41flash": "on",
-      "step5": "on",
+      "modelA": "on",
       "hy4flash": "off",
       "glm53": "off",
       "summary": "on"
     },
     "frontend": {
       "ds41flash": "on",
-      "step5": "off",
+      "modelA": "off",
       "hy4flash": "on",
       "glm53": "on",
       "summary": "on"
@@ -139,7 +139,7 @@
     "stock": {
       "native_by_model": {
         "ds41flash": 7,
-        "step5": 11,
+        "modelA": 11,
         "hy4flash": 6,
         "glm53": 6
       },
@@ -151,14 +151,14 @@
     "billion": {
       "native_by_model": {
         "ds41flash": 0,
-        "step5": 0,
+        "modelA": 0,
         "hy4flash": 0,
         "glm53": 0
       },
       "runs_with_native": 0,
       "overflows": [
         {
-          "model": "step5",
+          "model": "modelA",
           "task": "5-restore",
           "turns": [
             7
@@ -178,7 +178,7 @@
     "on": {
       "native_by_model": {
         "ds41flash": 0,
-        "step5": 1,
+        "modelA": 1,
         "hy4flash": 0,
         "glm53": 0
       },
@@ -344,7 +344,7 @@
         "contextFinalAverage": 79216.83333333333
       }
     },
-    "step5": {
+    "modelA": {
       "stock": {
         "n": 6,
         "full": 2,
@@ -1116,7 +1116,7 @@
         "contextFinalAverage": 48261.8
       }
     },
-    "step5": {
+    "modelA": {
       "stock": {
         "n": 20,
         "full": 17,
@@ -1734,7 +1734,7 @@
     }
   },
   "frontend_history": {
-    "step5": {
+    "modelA": {
       "1.1.23": {
         "n": 20,
         "full": 14,

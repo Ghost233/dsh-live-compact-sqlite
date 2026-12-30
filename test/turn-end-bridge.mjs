@@ -135,7 +135,8 @@ test("turn/end bridge keeps a boundary published after the callback", async (t) 
     return true;
   };
   f.user("任务边界发布时序回归。");
-  f.round("boundary-round", { tokens: 4000, turn: 2 });
+  // Leave a cuttable group before the three protected rounds in this turn.
+  for (let i = 0; i < 4; i++) f.round("boundary-round-" + i, { tokens: 4000, turn: 2 });
   const end = f.add("turn/end", { turn: 2, reason: { kind: "completed" } }, 0, {});
   const originalSnapshot = agent.session.snapshotEvents.bind(agent.session);
   let hidden = end;
