@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { exitCodeOf } from "./plan.js";
 import { terminalStatus } from "./penro-tables.js";
 import { validArchiveId, validId } from "./penro-ids.js";
-import { loadArchive } from "./penro-vault.js";
+import { loadWorkerIngress } from "./penro-vault.js";
 
 const maxChars = 200000;
 // At most three UTF-8 bytes per UTF-16 code unit (a surrogate pair uses four).
@@ -693,7 +693,7 @@ export function revisionText(sessionKey, request, text) {
   const { base, seq, start, preview } = request;
   let before = request.inline;
   if (preview) {
-    const { record, text: raw } = loadArchive({ id: sessionKey }, "ingress:" + base.callId, maxArchiveBytes);
+    const { record, text: raw } = loadWorkerIngress(sessionKey, "ingress:" + base.callId, maxArchiveBytes);
     if (!Number.isSafeInteger(record.resultFrom) || record.resultFrom <= start || record.resultFrom > seq ||
         record.previewSha256 !== preview) return;
     before = raw;
