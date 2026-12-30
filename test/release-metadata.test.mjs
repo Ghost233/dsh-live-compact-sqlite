@@ -155,8 +155,7 @@ test("public installation examples match this release and omit private fixture r
   assert.ok(readme.startsWith(`## ${manifest.version} · 上游 v${upstreamVersion}`));
   assert.ok(readme.includes(`当前同步上游 **${upstreamVersion}**`));
   assert.ok(readme.includes("当前 **`" + manifest.version + "`** 基于上游 `" + upstreamVersion + "`"));
-  const downloadVersion = readme.match(/下载链接仍指向已发布的 (\d+\.\d+\.\d+)/)?.[1] ?? manifest.version;
-  const asset = `/releases/download/v${downloadVersion}/dsh-live-compact-${downloadVersion}.tgz`;
+  const asset = `/releases/download/v${manifest.version}/dsh-live-compact-${manifest.version}.tgz`;
   assert.equal(readme.split(asset).length - 1, 2);
   const install = "dsh plugin --profile web add dsh-live-compact";
   for (const [path, heading] of [["README.md", "安装"], ["README.en.md", "Installation"]]) {
