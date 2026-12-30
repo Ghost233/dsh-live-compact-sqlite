@@ -605,6 +605,78 @@ test("recovered capacity: concurrent module cannot write under a peer recovery c
   assert.equal(readFileSync(join(f.dir, LOCK), "utf8"), fence);
 });
 
+for (const mode of ["owned", "recovered", "linkless"]) {
+  test(`archive batch capacity: ${mode} root checks the whole batch and observes subsequent growth`, async t => {
+    const { archiveBatch, loadArchive } = await import("../penro-vault.js");
+    const f = fixture(t);
+    configure(t, f, false, 50000);
+    if (mode === "recovered") deadFence(t, f);
+    const raw = plant(f, "mine/raw-0123456789abcdef.txt", 1000);
+    const engine = { stateFor() {}, shadowProtection() { return { protectPaths: [raw] }; } };
+    const session = { id: "mine" };
+    const items = Array.from({ length: 4 }, (_, i) => ({
+      target: "fold:" + String(i).repeat(36), text: "证据 " + i, extra: { catalog: "目录" },
+    }));
+    let scans = 0;
+    const save = entries => withFsMock(t, "readdirSync", read => (path, ...args) => {
+      if (path === f.dir && args[0]?.withFileTypes) scans++;
+      return read(path, ...args);
+    }, () => archiveBatch(engine, { session }, entries));
+    const check = () => {
+      assert.equal(save(items).length, items.length);
+      assert.equal(scans, mode === "owned" ? 1 : 2 * items.length);
+      // A different writer can grow an existing file without changing directory mtime.
+      writeFileSync(raw, "x".repeat(50000));
+      scans = 0;
+      assert.throws(() => save([{ target: "ingress:next", text: "no space" }]), /shadow backup is full/);
+      assert.equal(scans, 1);
+      assert.equal(statSync(raw).size, 50000);
+      for (const item of items) assert.equal(loadArchive(session, item.target).text, item.text);
+    };
+    if (mode !== "linkless") return check();
+    withFsMock(t, "linkSync", () => () => {
+      throw Object.assign(new Error("no hardlinks"), { code: "ENOTSUP" });
+    }, check);
+  });
+}
+
+test("archive batch capacity: nested writes invalidate the reservation", async t => {
+  const { archive, loadArchive } = await import("../penro-vault.js");
+  const f = fixture(t);
+  configure(t, f, false);
+  const agent = { session: { id: "mine" } };
+  const peer = { stateFor() {}, shadowProtection() { return {}; } };
+  // The same synchronous root scope can be re-entered between two writes.
+  // A second pair fits alongside the first body, but not both metadata files.
+  let writes = 0;
+  const engine = { stateFor() {}, shadowProtection() {
+    return { get rotationIO() {
+      if (++writes === 2) archive(peer, agent, "ingress:other", "b".repeat(400));
+      return {};
+    } };
+  } };
+  assert.throws(() => archive(engine, agent, "ingress:first", "a".repeat(400)), /shadow backup is full/);
+  assert.equal(loadArchive(agent.session, "ingress:other").text, "b".repeat(400));
+  assert.equal(listShadowEntries(f.dir).length, 2, "only the nested pair remains");
+});
+
+test("archive batch capacity: reject a replaced body and only roll back owned files", async t => {
+  const { archiveBatch } = await import("../penro-vault.js");
+  const f = fixture(t);
+  configure(t, f, false);
+  const dir = join(f.dir, "mine");
+  const engine = { stateFor() {}, shadowProtection() { return {}; } };
+  const items = [{ target: "ingress:old", text: "first" }, { target: "ingress:new", text: "later" }];
+  let replaced;
+  assert.throws(() => archiveBatch(engine, { session: { id: "mine" } }, items, () => {
+    replaced = join(dir, readdirSync(dir).find(name => name.endsWith(".raw")));
+    renameSync(replaced, join(dir, "moved"));
+    writeFileSync(replaced, "other");
+  }), /unavailable session archive/);
+  assert.equal(readFileSync(replaced, "utf8"), "other");
+  assert.deepEqual(listShadowEntries(f.dir).map(file => file.path), [replaced]);
+});
+
 test("recovered capacity: protecting either member keeps the archive pair together", t => {
   const f = fixture(t);
   configure(t, f, false);

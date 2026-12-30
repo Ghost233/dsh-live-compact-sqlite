@@ -13,6 +13,9 @@ import {
   shadowFileIdentity,
   withShadowRoot,
   ensureShadowDir,
+  shadowBatchWriteCount,
+  writeShadowFile,
+  shadowFileStamp,
 } from "./shadow.js";
 import { replacementKind } from "./penro-history.js";
 import { readRawToolResult } from "./raw.js";
@@ -173,18 +176,31 @@ function commitArchiveBatch(session, items, getProtection, verify) {
         throw Object.assign(Error("Unknown or unavailable session archive"), { code: "EEXIST" });
     }
     const created = [];
+    // The first admission includes all remaining bytes. Only a normal
+    // rotation lock excludes other writers until this synchronous batch
+    // ends. Recovered and linkless guards still need per-file admission.
+    const start = directoryIdentity(dir) ? shadowBatchWriteCount() : null;
     try {
       for (const [file, { body, bytes }] of writes) {
         remaining -= bytes;
-        const result = saveShadowTransaction({
+        const options = {
           ...protection, shadow: root, sessionKey: sid, file, body, reserveBytes: remaining, required: true, cap,
-        });
-        if (!result.ok) denied();
-        const identity = shadowFileIdentity(file);
-        if (!identity) denied();
-        created.push({ file, identity });
+        };
+        if (start !== null && created.length && shadowBatchWriteCount() === start + created.length) {
+          // Keep exclusive publication, ACLs, the root/parent identity
+          // checks and dedicated-root byte accounting on every write.
+          writeShadowFile(file, body, options.access, { root, exclusive: true, canRollbackPostPublish: () => true });
+        } else if (!saveShadowTransaction(options).ok) denied();
+        const stamp = shadowFileStamp(file);
+        if (!stamp) denied();
+        created.push({ file, ...stamp });
+        if (stamp.size !== bytes) denied();
       }
       verify?.();
+      for (const { file, identity, size, mtimeNs } of created) {
+        const current = shadowFileStamp(file);
+        if (current?.identity !== identity || current.size !== size || current.mtimeNs !== mtimeNs) denied();
+      }
       return destinations.map(({ file, meta }) => ({ file, meta }));
     } catch (error) {
       for (const { file, identity } of created.reverse()) {

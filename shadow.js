@@ -549,6 +549,13 @@ export function isShadowRootOwned() {
   return Boolean(rotationScope?.guard?.owned === true);
 }
 
+// A root lock also permits synchronous re-entry. Count capacity-bearing
+// writes only for the lifetime of a batch's lock, never across admissions.
+export function shadowBatchWriteCount() {
+  if (!isShadowRootOwned() || !rotationScope.identity) return null;
+  return rotationScope.batchWrites ??= 0;
+}
+
 // Synchronous and reentrant only within this module's current root transaction.
 // Different module instances/workers have different random owner tokens and use
 // the same filesystem lock, even when they share a PID or a path alias.
@@ -4559,8 +4566,10 @@ function writeShadowFileLocked(file, body, access, { exclusive, noLinklessFallba
     rememberShadowParent(dir);
     // Full replacement bytes are a conservative charge, even for overwrites,
     // partial writes and failed cleanup. Metadata/owner/stats are not capacity.
-    if (shadowUsage && basename(file) !== DECISIONS_NAME && isPluginShadowName(basename(file))) {
-      shadowUsage.bytes += typeof body === "string" ? Buffer.byteLength(body, "utf8") : body.byteLength;
+    if ((shadowUsage || rotationScope.batchWrites !== undefined) &&
+        basename(file) !== DECISIONS_NAME && isPluginShadowName(basename(file))) {
+      if (rotationScope.batchWrites !== undefined) rotationScope.batchWrites++;
+      if (shadowUsage) shadowUsage.bytes += typeof body === "string" ? Buffer.byteLength(body, "utf8") : body.byteLength;
     }
     write(fd, body);
     fsyncSync(fd);
