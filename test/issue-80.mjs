@@ -3863,7 +3863,10 @@ test("Round 15 invariants: saturated cut/official callers fail closed, shared no
         eventAt(seq) {
           if (seq === 0) return { seq: 0, type: "system/message", data: { message: { role: "system", content: "sys" } } };
           if (seq === 1) return { seq: 1, type: "user/message", data: { message: { role: "user", content: "hi" } } };
-          return { seq: 2, type: "assistant/message", data: { message: { role: "assistant", content: [{ type: "text", text: "done" }] } } };
+          return { seq: 2, type: "assistant/message", data: { message: {
+            role: "assistant", source: { kind: "model", provider: "fixture", model: "fixture" },
+            content: [{ type: "text", text: "done" }],
+          } } };
         },
         snapshotEvents() { return [this.eventAt(0), this.eventAt(1), this.eventAt(2)]; },
       };

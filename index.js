@@ -4984,6 +4984,14 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     const messages = [];
     for (const seq of shadowedSeqs) {
       const event = session.eventAt(seq);
+      if (event?.type === "assistant/message") {
+        // A summarize hook may run the host adapter filter even for a local
+        // cut. Keep the original content and its index-aligned source together.
+        const reply = event.data?.message;
+        if (reply?.role !== "assistant" || reply.source?.kind !== "model") return skip("missing-assistant-source");
+        messages.push(reply);
+        continue;
+      }
       if (event?.type === "tool/result") {
         const id = event.data?.message?.toolCallId;
         let raw = id ? (this.permanentRawRefusalFor?.(session, id) || this.rawSeen.get(this.rawKey(session, id))) : null;
