@@ -379,6 +379,21 @@ export function penroContext(engine, agent, state, options = {}, settings = hybr
   return { ...route, window, usableWindow, regime, cost, explicitRates };
 }
 
+// Unlisted-route feedback needs an actual cache reading. Missing counters
+// can still provide a pressure estimate; infer a missing zero only when the
+// receipt balances, as in the cut-usage ledger.
+function measuredCacheRead(u) {
+  const { inputTokens: input, outputTokens: output, cacheReadTokens: read,
+    cacheWriteTokens: write = 0, totalTokens: total } = u;
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  if (!count(write) || (input !== undefined && !count(input)) ||
+      (output !== undefined && !count(output)) || (read !== undefined && !count(read))) return;
+  const sum = (input ?? 0) + (read ?? 0) + write + (output ?? 0);
+  if (!count(sum)) return;
+  if (total === undefined) return read;
+  if (count(input) && count(output) && total === sum) return read ?? 0;
+}
+
 export class PenroSessionController {
   // Transient observations only. Historical checkpoints are counted separately.
   l3SinceAttach = newL3Counters();
@@ -846,13 +861,14 @@ export class PenroSessionController {
       const promptIn = (u.inputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
       const nextLatest = promptIn > 0 ? promptIn : (u.totalTokens ?? 0) - (u.outputTokens ?? 0);
       if (Number.isFinite(nextLatest) && nextLatest > 0) {
-        const qualified = nextLatest >= 4096 && !event.data.interrupted;
-        if (this.regime === "unlisted_cloud" && (qualified || u.cacheReadTokens > 0)) {
+        const qualified = nextLatest >= 4096;
+        const read = this.regime === "unlisted_cloud" && !event.data.interrupted ? measuredCacheRead(u) : undefined;
+        if (read !== undefined && (qualified || read > 0)) {
           if (qualified) {
             this.observedRequests++;
-            this.observedCacheRead += Math.max(0, u.cacheReadTokens ?? 0);
+            this.observedCacheRead += read;
           }
-          this.consecutiveUncachedRequests = u.cacheReadTokens > 0 ? 0 : this.consecutiveUncachedRequests + 1;
+          this.consecutiveUncachedRequests = read > 0 ? 0 : this.consecutiveUncachedRequests + 1;
           const uncached = this.consecutiveUncachedRequests >= 3;
           if (uncached !== this.uncachedObserved) {
             this.uncachedObserved = uncached;

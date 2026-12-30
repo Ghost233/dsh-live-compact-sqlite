@@ -423,6 +423,40 @@ test("35,651 tokens at turn three never pays for routine L3 on a 1M route", () =
   assert.equal(computeFixedCompactionCost(UNLISTED_CLOUD_RATES, 1, 0, 1, 1), 119);
 });
 
+test("unreported cache reads keep pressure but do not change unlisted-route feedback", async () => {
+  const { default: Engine } = await host(true);
+  const { controller: c, agent } = firstRequest(Engine, defaults, { contextWindow: 1048576 });
+  const observe = (usage, interrupted = false, source = cloud) => c.observe({ type: "assistant/message",
+    data: { usage, message: { source, content: [] }, interrupted } }, agent.session);
+  const prompt = { inputTokens: 59200, outputTokens: 100 };
+  const status = () => [c.policy.settings.lambda, c.observedRequests, c.consecutiveUncachedRequests];
+  for (const extra of [{}, { totalTokens: 63000 }, { totalTokens: 59301, cacheReadTokens: 0 }]) {
+    observe({ ...prompt, ...extra });
+    assert.deepEqual(status(), [2, 0, 0]);
+    assert.equal(c.latest, 59200);
+  }
+  // A reconciling total may stand in for the omitted zero.
+  observe({ ...prompt, totalTokens: 59300 });
+  observe({ ...prompt, cacheWriteTokens: 50, totalTokens: 59350 });
+  observe({ ...prompt, cacheReadTokens: 0 });
+  assert.deepEqual(status(), [3, 3, 3]);
+  for (const bad of [{ ...prompt, totalTokens: 59300, cacheReadTokens: 1 },
+    { ...prompt, cacheReadTokens: 0.5 }, { ...prompt, cacheReadTokens: -1 },
+    { ...prompt, cacheReadTokens: "1" }, { ...prompt, cacheReadTokens: 1, cacheWriteTokens: -1 },
+    { inputTokens: Number.MAX_SAFE_INTEGER, cacheReadTokens: 1 },
+    { ...prompt, totalTokens: Number.MAX_SAFE_INTEGER + 1 }, { totalTokens: 59200 }]) {
+    observe(bad);
+    assert.deepEqual(status(), [3, 3, 3]);
+  }
+  const hit = { ...prompt, cacheReadTokens: 2, totalTokens: 59302 };
+  observe(hit, true);
+  observe(hit, false, { ...cloud, model: "another" });
+  assert.deepEqual(status(), [3, 3, 3]);
+  observe(hit);
+  assert.deepEqual(status(), [2, 4, 0]);
+  assert.equal(c.observedCacheRead, 2);
+});
+
 test("uncached escalation counts only large prompts on the active unlisted route", async () => {
   const { default: Engine } = await host(true);
   const { controller: c, agent } = firstRequest(Engine, defaults, { contextWindow: 1048576 });
