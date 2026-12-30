@@ -1,4 +1,4 @@
-# 边做边压 Live Compact v1.4.0
+# 边做边压 Live Compact v1.4.1
 
 <p align="center">
   <img src="docs/penro-v121-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.1 跨四仓能力对齐矩阵" width="100%">
@@ -6,10 +6,16 @@
 
 [English guide](README.en.md) · [安装](#安装) · [窗口与计费](#window-billing) · [版本变更](CHANGELOG.md)
 
-## 全面对齐 `Penro Loop v1.2.1`（L3 升主力 + L2 退居高压无损托底 + 本地零成本模型重设计）
+## v1.4.1 更新（2026-12-30）
+
+- DSH 0.4.x 后续预发布版和正式版可用。已挂载预设同步根配置，开启 `firstStepPrefix` 后下一个新会话即生效，预设显式配置优先。
+- 同一个本机代理可同时服务付费和免费模型。`billingMode: auto` 按模型的显式价格判断。DS Bot 隐藏主停靠栏时，状态胶囊自动移至输入栏，只保留一组轮询。
+- 合入 15 个社区 PR，改进归档、子代理跟踪、消息回放和 L3 折叠预算。详见[变更记录](CHANGELOG.md)。
+
+## v1.4.0 全面对齐 `Penro Loop v1.2.1`（L3 升主力 + L2 退居高压无损托底 + 本地零成本模型重设计）
 
 - **L3 先读原文，L2 高压托底。** 在默认 1M 混合模式下，L3 从约 83K 起检查收益，条件满足时先看完整原文、为已完成的工作写摘要。L2 起步线随可用窗口调整，约 251K 才开始考虑无损小切。低压时保护最近 2 轮对话，L2 与 L3 双向错峰冷却。`bigGate` 默认跟随宿主压力线，消除 `650K→838.9K` 的小切空档。
-- **本地、零成本和包月模型保留 KV 缓存。** `billingMode` 可选 `auto | metered | local | flat`。本地端点、`$0` 路由和包月模式采用 Penro 的 `rentCost: () => 0` 和 `LOCAL_COMPUTE_RATES = [10, 1, 25]`，不计虚假云端租金。停用会触发缓存重算的常规 L2/L3，保留 L1 尾归档和近窗 `hardUrgent` 紧急处理，减少首 token 延迟（TTFT）和 3D 建模、分析任务中的细节损失。
+- **本地、零成本和包月模型保留 KV 缓存。** `billingMode` 可选 `auto | metered | local | flat`。本地推理、`$0` 路由和包月模式采用 Penro 的 `rentCost: () => 0` 和 `LOCAL_COMPUTE_RATES = [10, 1, 25]`，不计虚假云端租金。停用会触发缓存重算的常规 L2/L3，保留 L1 尾归档和近窗 `hardUrgent` 紧急处理，减少首 token 延迟（TTFT）和 3D 建模、分析任务中的细节损失。
 - **修复 #246，首轮即对齐宿主。** 128K 窗口下，DSH 0.2/0.3 与 0.4 的 `usableWindow` 分别为 49,152 和 65,536，1M 下均为 838,860。可用 `penroUsableWindow` 收紧预算。`latest` 恢复累计 `archiveMisses`，回读越多，后续折叠越谨慎。常规 L3 新增次线性增长的最低占用门槛，自动估价时缓存读取费率最多按输入费率的 10% 计算。每批最多 4 段，折叠后 8 步暂停累积租金。
 - **保留全部 6 个社区 PR 和安全修复。** 感谢 @Carvyo（#241、#242、#243）和 @ggfgfgf-on（#238、#244、#245），以及 @a135309、@IThinkItsaName、@xlinshan 的反馈。保留会话交接、归档写入与回读校验、Windows 文件保护及 #236 线性回收修复。详见[变更记录](CHANGELOG.md)。
 
@@ -97,7 +103,7 @@ dsh plugin --profile web add dsh-live-compact
 dsh plugin --profile headless add dsh-live-compact
 ```
 
-支持 DSH `>=0.2.0-rc.2 <0.3.0-0 || 0.2.2-rc.1 || >=0.3.0-rc.2 <=0.3.0 || >=0.4.0-alpha.1 <=0.4.0 || 0.4.1-alpha.1`。
+支持 DSH `>=0.2.0-rc.2 <0.3.0-0 || 0.2.2-rc.1 || >=0.3.0-rc.2 <=0.3.0 || >=0.4.0-alpha.1 <0.5.0-0 || >=0.4.1-alpha.1 <0.5.0-0`。
 
 桌面端也可下载 `.tgz` 离线安装。桌面端不支持 `dsh plugin --profile desktop`。
 
@@ -112,7 +118,7 @@ dsh-live-compact --version
 
 [小切开关建议](#localcut) · [修复 #104 旧会话](#修复-104-旧会话) · [恢复旧卡](#恢复旧卡) · [版本变更](CHANGELOG.md)
 
-> [Live Compact 家族](#姐妹项目) · DSH v1.4.0 · Pi v0.4.0 · Codex v0.3.0 · AGY v0.3.0
+> [Live Compact 家族](#姐妹项目) · DSH v1.4.1 · Pi v0.4.0 · Codex v0.3.0 · AGY v0.3.0
 
 ## Penro 预设与会话控制
 
@@ -233,7 +239,7 @@ Penro Loop 原作者为 Xiangjin Xie（向近）。改编部分按 Apache-2.0 �
 
 在插件设置页可预览三层融合、纯 Penro Loop、仅入站归档或自定义组合。开关选择「继承」会清除覆盖。用 `npx dsh-live-compact stats --review` 核对各会话的实际节省。
 
-- **本机代理**。使用 Magpie、LiteLLM 或 One API 转发按量付费的云端请求时，请设置 `billingMode: metered`，也可选择 `engineMode: cloud`。默认 `auto` 会根据地址判断，在本地地址观察到正数的 `cacheReadTokens` 或 `cacheWriteTokens` 后启用缓存保护。计数是启发式信号，不能证明实际计费。纯本地推理可指定 `local`。三种设置都保留原有窗口安全检查。
+- **本机代理**。使用 Magpie、LiteLLM 或 One API 转发时，`billingMode: auto` 会识别正数的 `cost.input` 或有效的正价 `priceRates`。若代理未上报价且所有请求均按量付费，可设置 `billingMode: metered`。纯本地推理可指定 `local`。
 - **推理前缀**。`appendOnlyReasoningGuard` 默认 `auto`。GPT-6.2 及后续版本、o3 和 o4 使用 Responses 适配器时，或活跃历史含加密 reasoning、签名 thinking 或 redacted_thinking 时，暂停常规小切和阶段折叠。仍可入站归档、用 `live_compact_context` 的 `read` 和 `find` 取回原文，并由宿主执行边界压缩。每次请求重新判断，切回普通路由且不再回放受保护内容后恢复。可用 `on` 强制保护，或用 `off` 关闭保护。
 - **超长会话**。默认官方摘要路径先备份原文。输入估算超过摘要窗口的 82% 时，先在本地提取事实和首尾线索，连同正文一起限制在窗口一半以内，最多 120,000 token。窗口未知时按 1,048,576 估算。若原始估算超过 64,000 且上游明确报告超窗，尚未瘦身的请求可缩短后重试一次。摘要会丢失细节，需逐字核对时请查 Shadow 原文。
 - **阶段折叠**。同一轮内折叠被拒两次后，本轮不再提示或接受折叠。归档空间不足或归档不可用时，首次失败就暂停。连续失败还会触发跨轮冷却。可继续执行任务、用 `read` 和 `find` 回查，自动压缩仍然有效。只允许折叠提示中列出的范围。宿主插入的工具任务和子代理状态通知不会使授权失效，新的用户消息仍会使授权失效。
@@ -246,7 +252,7 @@ Penro Loop 原作者为 Xiangjin Xie（向近）。改编部分按 Apache-2.0 �
 | DSH 版本 | 触发线 | 默认触发点 | 追加保护调整后 |
 | --- | --- | ---: | ---: |
 | 0.2、0.3、0.4.0-alpha.1 | `floor(min(窗口 × thresholdRatio, 消息预算 − headroomTokens))` | 68,464 | 113,900 |
-| 0.4.0-rc.1 至 0.4.0、0.4.1-alpha.1 | `floor(min(窗口 × thresholdRatio, 窗口 − headroomTokens))` | 196,464 | 209,600 |
+| 0.4.0-rc.1 起的 RC、0.4.0 和后续 0.4.x | `floor(min(窗口 × thresholdRatio, 窗口 − headroomTokens))` | 196,464 | 209,600 |
 
 上表以窗口 262,000、输出预留 128,000、比例 0.8、默认余量 65,536 为例。追加保护会暂停本地小切与阶段折叠。普通压力检查在默认余量限制触发点时，可将余量降至消息预算的 15%（向下取整，至少 16,384）。旧宿主在此例中使用 20,100。0.4 RC 使用当前模型摘要时还需为最小摘要输出 `m` 留出 `m + min(32768, ceil(m / 3))`，取默认 `m = 16384` 时余量为 21,846。自动调整不会增加原余量，显式摘要上限和最小摘要长度仍有效。手动压缩、模型切换和超窗恢复保持原行为。
 
@@ -410,7 +416,7 @@ V4 分叉回读：`read` 仍用原来的目标，不接受父会话路径或编�
 
 | `billingMode` | 行为 |
 | --- | --- |
-| `auto`（默认） | 本地引擎、本地端点、本地供应商、全零价卡或全零费率均按本地处理，即使同时提供了正价费率。 |
+| `auto`（默认） | 明确指定的本地引擎、本地供应商、本地引擎主机名和全零价格优先按本地处理。仅地址为回环或内网时，有显式正价的模型按云端计费，其余按本地处理。 |
 | `metered` | 显式按量计费，覆盖自动识别的本地或零成本信号，适合付费代理。 |
 | `local` / `flat` | 本地免费或固定费用。常规 L3 租金为零，关闭价格阶梯提醒和轮中小切。接近上限时优先紧急折叠，L3 不可用时才考虑安全的轮末小切。L1 仍可归档冗长工具输出。 |
 
@@ -463,7 +469,7 @@ dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 各自宿主实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| 0.2.2-rc.1 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <=0.4.0 \|\| 0.4.1-alpha.1`，headless / 网页端 / 桌面端) | `v1.4.0` | L3 优先语义折叠，L2 高压无损托底，本地与包月模式保留 KV 缓存 | `dsh plugin --profile web add dsh-live-compact` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
+| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| 0.2.2-rc.1 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <0.5.0-0 \|\| >=0.4.1-alpha.1 <0.5.0-0`，headless / 网页端 / 桌面端) | `v1.4.1` | L3 优先语义折叠，L2 高压无损托底，本地与包月模式保留 KV 缓存 | `dsh plugin --profile web add dsh-live-compact` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
 | **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.4.0` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 0.1.8 历史实测，整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
 | **[Codex Live Compact](https://github.com/MerkyorLynn/codex-live-compact)** | **Codex** | `v0.3.0` | 支持 Codex CLI 和 Desktop | [安装说明](https://github.com/MerkyorLynn/codex-live-compact#readme) | — |
 | **[AGY Live Compact](https://github.com/MerkyorLynn/agy-live-compact)** | **Antigravity** | `v0.3.0` | 适配 Antigravity（`agy`） | [安装说明](https://github.com/MerkyorLynn/agy-live-compact#readme) | — |
@@ -477,7 +483,7 @@ dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
 
 **1.1.23**针对 [#98](https://github.com/Tranquillitatis-Lab/dsh-live-compact/issues/98) 适配 DSH 0.3。切换模型后如需官方摘要，可设置专用摘要路由。启用 forceCurrentModel 时优先使用当前选择。目标窗口不足时，请改用更大窗口，或关闭强制选项并指定可用的专用摘要模型。针对 [#101](https://github.com/Tranquillitatis-Lab/dsh-live-compact/issues/101)，切换模型时若压缩已无法继续缩短上下文，只有实测用量严格低于目标窗口扣除预留输出后的消息预算，才会放行。官方摘要仍可能重建系统提示，实际缓存命中取决于服务端。
 
-开发验证时，0.2 使用 `npm run test:gate` 和 `npm run test:compat41`。0.3 和 0.4 在隔离环境中安装对应版本的宿主依赖，运行 `npm run test:compat03` 和 `npm run test:issue104`。这些测试使用真实宿主组件和本地模拟的模型响应。CI 覆盖 0.3.0-rc.2 至 rc.5 及 0.4.0-alpha.1、0.4.0-rc.1、0.4.1-alpha.1，0.3.0 和 0.4.0 正式版只检查版本规则。
+开发验证时，0.2 使用 `npm run test:gate` 和 `npm run test:compat41`。0.3 和 0.4 在隔离环境中安装对应版本的宿主依赖，运行 `npm run test:compat03` 和 `npm run test:issue104`。这些测试使用真实宿主组件和本地模拟的模型响应。CI 覆盖 0.3.0-rc.2 至 rc.5 及 0.4.0-alpha.1、0.4.0-rc.1、0.4.1-alpha.1，其他版本的范围匹配由版本测试覆盖。DSH 允许匹配后续补丁的预发布版，npm 默认的 peer 检查可能对这些版本发出警告。
 
 修复切换模型时的摘要路由和消息预算检查。压力摘要连续失败时按实际路由退避。已挂载的隔离预设可在启动时接管，轮中小切保护未完成的待办清单。
 
@@ -798,7 +804,7 @@ Windows 下归档目录较深时，恢复写入标记的完整路径可能达到
 
 `gate.js` 的官方压缩预设默认使用 `thresholdRatio: 0.8`、`headroomTokens: 65536`、`retainTokens: 8192`，可在启动前用对应环境变量覆盖。这些数值只管官方大压缩，不改小切切点。DSH 0.4.0-alpha.1 默认引用近期对话，需在宿主配置中开启 `retainTail` 才会按 `retainTokens` 或 `retainRatio` 保留尾部原文。
 
-子代理的原生自动压缩由 DSH 按所用预设和模型计算。接管的预设继承根配置 `thresholdRatio`，预设显式值优先，匹配的 `modelPolicies` 可进一步覆盖。插件没有子代理专用的 `0.25` 默认值，也不读取 `compactRatio` 或 `autoCompactThreshold`。DSH 0.4.0-rc.1 至 0.4.0 以及 0.4.1-alpha.1 的触发线为 `floor(min(contextWindow × thresholdRatio, contextWindow − headroomTokens))`。0.2、0.3 和 0.4.0-alpha.1 在第二项中还要减去输出预留（#213）。例如窗口为 200,000、比例为 0.25 时，若预留空间允许，50,000 token 触发。修改后需重新加载相应预设。
+子代理的原生自动压缩由 DSH 按所用预设和模型计算。接管的预设继承根配置 `thresholdRatio`，预设显式值优先，匹配的 `modelPolicies` 可进一步覆盖。插件没有子代理专用的 `0.25` 默认值，也不读取 `compactRatio` 或 `autoCompactThreshold`。DSH 0.4.0-rc.1 起的 RC、0.4.0 以及后续 0.4.x 的触发线为 `floor(min(contextWindow × thresholdRatio, contextWindow − headroomTokens))`。0.2、0.3 和 0.4.0-alpha.1 在第二项中还要减去输出预留（#213）。例如窗口为 200,000、比例为 0.25 时，若预留空间允许，50,000 token 触发。根配置更新时，已接管的预设会同步运行时设置。
 
 云端默认仍是 `0.8`、`65536`、`8192`，不按地址改小。TUI 的 `/settings` 没有这一项。`cordis.patch.yml` 本身不插值环境变量；未显式填写的字段由引擎按环境变量和默认值补齐。若直接在配置块填写，显式值优先，例如：
 

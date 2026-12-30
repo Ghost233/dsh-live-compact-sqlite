@@ -1,4 +1,4 @@
-# DSH Live Compact v1.4.0
+# DSH Live Compact v1.4.1
 
 <p align="center">
   <img src="docs/penro-v121-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.1 4-Repo Capability Alignment Matrix" width="100%">
@@ -6,10 +6,16 @@
 
 [中文说明](README.md) · [Installation](#installation) · [Benchmarks](#benchmarks) · [Changelog and contributor credits](CHANGELOG.md)
 
-## Full alignment with `Penro Loop v1.2.1` — L3 takes the lead, L2 provides lossless relief under pressure, and local models pay zero rent
+## Changes in v1.4.1 (2026-12-30)
+
+- DSH 0.4.x support extends to later prereleases and stable patches. Mounted presets inherit root changes while keeping explicit overrides. Enabling `firstStepPrefix` takes effect on the next new session.
+- In `auto` mode, explicit positive prices identify paid models on loopback and private proxies. Unpriced and zero-cost models on the same proxy stay local. When DS Bot hides the composer dock, the status pill moves to the input dock with a single poller.
+- The 15 community PRs improve archive writes, subagent tracking, replay fidelity and L3 fold budgets. See the [changelog](CHANGELOG.md).
+
+## v1.4.0 Full alignment with `Penro Loop v1.2.1` — L3 takes the lead, L2 provides lossless relief under pressure, and local models pay zero rent
 
 - **L3 gets the first look at the original work.** In the default 1M hybrid configuration, L3 can summarize completed work from about 83K tokens (83,108) when the savings justify it. The adaptive L2 threshold starts at about 251K (251,658). At low pressure, L2 protects the last two user turns. Each layer gives the other four steps after a commit. The default `bigGate` follows the host limit, closing the `650K→838.9K` gap.
-- **Local, zero-cost and flat-rate routes keep the KV cache.** Choose `billingMode` from `auto | metered | local | flat`. Penro's `rentCost: () => 0` eliminates cloud rent for local endpoints, `$0` routes and subscriptions. `LOCAL_COMPUTE_RATES = [10, 1, 25]` estimates relative compute costs. Skipping routine L2 cuts and L3 folds avoids repeated prefill and helps preserve time to first token (TTFT) and exact details in 3D modeling and analysis. L1 still archives long outputs. Near the limit, `hardUrgent` can trigger emergency relief.
+- **Local, zero-cost and flat-rate routes keep the KV cache.** Choose `billingMode` from `auto | metered | local | flat`. Penro's `rentCost: () => 0` eliminates cloud rent for local inference, `$0` routes and subscriptions. `LOCAL_COMPUTE_RATES = [10, 1, 25]` estimates relative compute costs. Skipping routine L2 cuts and L3 folds avoids repeated prefill and helps preserve time to first token (TTFT) and exact details in 3D modeling and analysis. L1 still archives long outputs. Near the limit, `hardUrgent` can trigger emergency relief.
 - **#246 aligns `usableWindow` with DSH from the first request.** At 128K the defaults give 49,152 tokens on DSH 0.2/0.3 and 65,536 on 0.4. Both give 838,860 at 1M. Set `penroUsableWindow` to lower that budget. The `latest` preset again accumulates `archiveMisses` to discourage premature folds. Routine L3 uses a sublinear occupancy floor and caps the estimated cache-read rate at 10% of the input rate under automatic pricing. Each routine batch covers up to four ranges. Rent pauses for eight steps after a fold.
 - **All six community PRs are included.** Thanks to @Carvyo (#241, #242, #243), @ggfgfgf-on (#238, #244, #245), @a135309, @IThinkItsaName and @xlinshan. The release retains the session handover checks, archive write and recall safeguards, Windows file checks and linear-time reclamation under `EBUSY` (#236).
 
@@ -25,6 +31,8 @@ Aligned with **`arXiv:2612.27532` §4.2 Table 3** (`1,000K` context window, `max
 ![DSH Live Compact v1.4.0 Native 1M Paper §4.2 Benchmark](docs/benchmark-dsh-v140-ds41flash-1m.png)
 
 ## Installation
+
+Supported DSH range is `>=0.2.0-rc.2 <0.3.0-0 || 0.2.2-rc.1 || >=0.3.0-rc.2 <=0.3.0 || >=0.4.0-alpha.1 <0.5.0-0 || >=0.4.1-alpha.1 <0.5.0-0`. DSH includes prereleases when matching this range. npm may warn about peers on later patch prereleases.
 
 For the web profile, run
 
@@ -42,7 +50,7 @@ dsh plugin --profile headless add dsh-live-compact
 
 | Project | Version | Installation |
 | --- | --- | --- |
-| **DSH Live Compact** | `v1.4.0` | `dsh plugin --profile web add dsh-live-compact` |
+| **DSH Live Compact** | `v1.4.1` | `dsh plugin --profile web add dsh-live-compact` |
 | **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | `v0.4.0` | `pi install npm:pi-live-compact` |
 | **[Codex Live Compact](https://github.com/MerkyorLynn/codex-live-compact)** | `v0.3.0` | [Codex guide](https://github.com/MerkyorLynn/codex-live-compact#readme) |
 | **[AGY Live Compact](https://github.com/MerkyorLynn/agy-live-compact)** | `v0.3.0` | [Antigravity guide](https://github.com/MerkyorLynn/agy-live-compact#readme) |
