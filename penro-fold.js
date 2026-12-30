@@ -23,6 +23,7 @@ import {
   resolvePriceRates,
   resolvePricingCliff,
   inventoryContext,
+  isUserTurnBoundary,
   deletionBoundaryError,
 } from "./penro-policy.js";
 
@@ -204,7 +205,7 @@ function foldRanges(groups, include) {
 
 // Host notices still separate ranges, but do not replace the user who received the grant.
 function activeUserSeq(groups) {
-  return groups.findLast((g) => g.kind === "user" && g.genuineUser !== false)?.start;
+  return groups.findLast(isUserTurnBoundary)?.start;
 }
 
 // Inspect the completed program, including dispatches after the find and
@@ -750,7 +751,7 @@ export class PenroSessionController {
   hasFoldableSpan(session, measurement) {
     const groups = groupsOf(this, session, measurement);
     const tables = this.policy.settings.preset !== "paper-v1" && retainedTables(session, measurement, this.contextWindow);
-    const lastUser = groups.findLast(g => g.kind === "user");
+    const lastUser = groups.findLast(isUserTurnBoundary);
     const lastWork = groups.findLast(g => g.kind === "work");
     const summaries = groups.filter(g => g.complete && g.kind === "summary").length;
     const ranges = foldRanges(groups, g => {
@@ -784,8 +785,8 @@ export class PenroSessionController {
       : info.summaryTokens - info.removedTokens;
     this.rebaseSurface(delta, session);
     const groups = groupsOf(this, session);
-    const activeUserSeq = groups.findLast((g) => g.kind === "user")?.start;
-    const done = activeUserSeq !== undefined && info.chunkEnd < activeUserSeq;
+    const user = activeUserSeq(groups);
+    const done = user !== undefined && info.chunkEnd < user;
     const inv = inventoryContext(groups);
     this.policy.onLocalWorkPruned(
       done ? "done" : "active", done ? inv.completedTokens : inv.activeTotalTokens, info.removedTokens,
@@ -976,7 +977,7 @@ export class PenroSessionController {
     const prior = sameSurface ? this.grant : null;
     // Only genuine user boundaries terminate a step. Host bookkeeping can
     // follow its result even when the host omits step/end.
-    const last = groups.findLast(g => g.kind === "work" || (g.kind === "user" && g.genuineUser));
+    const last = groups.findLast(g => g.kind === "work" || isUserTurnBoundary(g));
     const work = last?.kind === "work" && last.start >= (this.invitation?.end ?? this.requestSeq) ? last : undefined;
     if (sameSurface && !work && this.requestStep === this.steps) return;
     if (work && !work.settled) return;
@@ -1022,7 +1023,7 @@ export class PenroSessionController {
     // Do not let many tiny completed turns satisfy the relief target on
     // paper when no individual range can pay for its own checkpoint.
     const { profitable, minimum } = this.rangeCosts();
-    const boundary = groups.findLast(g => g.kind === "user");
+    const boundary = groups.findLast(isUserTurnBoundary);
     if (boundary) {
       const completed = foldRanges(groups, g => g.kind === "work" && g.start < boundary.start);
       for (const range of completed) {
@@ -1217,7 +1218,7 @@ export class PenroSessionController {
       if (!queries?.length || queries.some(q => typeof q !== "string" || !q.trim() || q.length > 512))
         throw Error("Expected 1–8 literal queries");
       const groups = groupsOf(this, session);
-      const latest = groups.findLastIndex((g) => g.kind === "user");
+      const latest = groups.findLastIndex(isUserTurnBoundary);
       const paper = this.policy.settings.preset === "paper-v1";
       const matches = [];
       let truncated = false;
@@ -1462,6 +1463,7 @@ async function commit(controller, groups, changes, exec, outer) {
   }
   const used = new Set();
   const experimental = controller.policy.settings.preset === "experimental";
+  const lastUserIndex = groups.findLastIndex(isUserTurnBoundary);
   const plans = changes.map((change, index) => {
     const fields = ["start_id", "end_id", "text", ...(experimental ? ["correction", "override"] : [])];
     if (!change || typeof change !== "object" || Object.keys(change).some((key) => !fields.includes(key))) {
@@ -1552,7 +1554,7 @@ async function commit(controller, groups, changes, exec, outer) {
       pool:
         removedTokens === removedSummaryTokens
           ? "fold"
-          : groups.indexOf(span[0]) > groups.findLastIndex((g) => g.kind === "user")
+          : i > lastUserIndex
             ? "active"
             : "done",
     };

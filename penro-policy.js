@@ -110,14 +110,14 @@ export function computeBashIngressThreshold(
 // LAYER 1: PURE OBJECTIVE INVENTORY (zero thresholds, zero tail cutoffs)
 // ============================================================================
 
+// Host notices separate physical ranges without starting a new user turn.
+// Unclassified user nodes (including legacy callers) still form a boundary.
+export function isUserTurnBoundary(node) {
+  return node.kind === "user" && node.genuineUser !== false;
+}
+
 export function inventoryContext(nodes) {
-  let activeUserIdx = -1;
-  for (let i = nodes.length - 1; i >= 0; i--) {
-    if (nodes[i].kind === "user") {
-      activeUserIdx = i;
-      break;
-    }
-  }
+  const activeUserIdx = nodes.findLastIndex(isUserTurnBoundary);
 
   const completedNodes = [];
   const activeWorkNodes = [];
