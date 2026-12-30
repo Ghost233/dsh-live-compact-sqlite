@@ -1193,11 +1193,15 @@ function clearStrandedWxiByPathInode(file, inodeIdentity) {
 
 function forEachRawPinBus(visit) {
   const list = globalThis[RAW_PIN_BUS_ALL_SYMBOL];
+  // A visitor can re-enter recovery and prune this same registry. Finish
+  // collecting live buffers before invoking it, preserving newest-first order.
+  const live = [];
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const buffer = list[i].deref();
-    if (buffer) visit(new BigInt64Array(buffer));
+    if (buffer) live.push(buffer);
     else list.splice(i, 1);
   }
+  for (const buffer of live) visit(new BigInt64Array(buffer));
 }
 
 function installWorkerExitHook() {

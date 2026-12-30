@@ -1729,6 +1729,37 @@ function beforeFirstSlotWrite(t, view, offset, width, reuse) {
   });
 }
 
+test("#236 nested recovery can collect dead buses without invalidating the outer visit", t => {
+  const { root } = fixture(t), previous = shadowRawPinBusBuffer();
+  t.after(() => attachShadowRawPinBus(previous));
+  const stale = new Set([privateBus().bus, privateBus().bus]);
+  for (const buffer of stale) attachShadowRawPinBus(buffer);
+  const { bus } = privateBus();
+  attachShadowRawPinBus(bus);
+
+  // As in the delayed exit hook below, interrupt the first slot write with
+  // explicit recovery. Make two prior registrations expire without timing GC.
+  const owner = newOwner(), path = join(root, "cut-1-abcdef12.txt");
+  const view = new BigInt64Array(bus), before = view.slice();
+  assert.ok(registerLivePendingBackup(path));
+  const offset = view.findIndex((word, i) => word !== before[i]);
+  assert.ok(offset > 1);
+  view[offset + 2] = tokenTag(owner);
+  const deref = WeakRef.prototype.deref;
+  t.mock.method(WeakRef.prototype, "deref", function () {
+    const target = deref.call(this);
+    return stale.has(target) ? undefined : target;
+  });
+  let nested = 0;
+  beforeFirstSlotWrite(t, view, offset, 3, () => {
+    nested++;
+    recoverTimedOutShadowWorker(root, owner);
+  });
+  recoverTimedOutShadowWorker(root, owner);
+  assert.equal(nested, 1);
+  assert.equal(isLiveInProcessPendingBackup(path), false);
+});
+
 for (const overflow of [false, true]) {
   const table = overflow ? "LIVE_PENDING_OVERFLOW" : "LIVE_PENDING";
   test("#236 a delayed exit hook preserves a replacement's reused " + table + " slot", async t => {
