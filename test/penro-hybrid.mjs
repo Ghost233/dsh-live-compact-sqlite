@@ -1817,8 +1817,7 @@ test("#250: a local cut preserves typed assistant sources for host projection, n
   const card = x.session.snapshotEvents().find(e => e.data?.source?.kind === "spine-checkpoint");
   assert.ok(card);
   assert.doesNotMatch(JSON.stringify(card.data), /fixture-private-/);
-  const archive = join(sessionDir(shadowDirectory(), x.session.id), card.data.source.backupName);
-  const body = fs.readFileSync(archive, "utf8");
+  const body = readArchiveText(sessionDir(shadowDirectory(), x.session.id), card.data.source.backupName);
   assert.match(body, /healthy response/);
   assert.doesNotMatch(body, /fixture-private-/);
 });
