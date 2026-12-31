@@ -1,3 +1,7 @@
+## 10.4.9 · 上游 v1.4.2
+
+修复入站容量和超大备份测试只检查磁盘文件的问题，直接验证 SQLite 旧档、原文和回收结果。发布前增加 DSH 0.4.1-alpha.1 的 SQLite 接管与路由验证。
+
 ## 10.4.8 · 上游 v1.4.2
 
 同步自定义路由压缩收益判定、DeepSeek V4 别名与费率识别、超大备份保护和响应正文回读修复。SQLite 归档继续使用事务批量写入。
@@ -148,11 +152,11 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 >
 > **个人版安装与版本**
 >
-> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.4.8`** 基于上游 `1.4.2`，支持离线接管归档与决策日志，使用事务计量容量，保留原有压缩策略），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
+> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.4.9`** 基于上游 `1.4.2`，支持离线接管归档与决策日志，使用事务计量容量，保留原有压缩策略），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
 >
-> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.4.8/dsh-live-compact-10.4.8.tgz
+> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.4.9/dsh-live-compact-10.4.9.tgz
 > - **Station 桌面端**：下载 `.tgz` 在插件设置中离线安装，或在插件管理中将 `dsh-live-compact` 依赖指定为上述 URL。
-> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.4.8/dsh-live-compact-10.4.8.tgz`
+> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.4.9/dsh-live-compact-10.4.9.tgz`
 >
 > 安装后无需任何配置，默认使用 SQLite。
 >

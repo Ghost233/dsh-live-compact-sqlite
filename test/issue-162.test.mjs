@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { createAssistantMessage } from "@deepseek-ai/dsh-llm";
 import { resolveEngine } from "../plan.js";
 import { resolvePriceRates } from "../penro-rates.js";
+import { archivePut, archiveRead, archiveReady, archiveStat } from "../sqlite-archive.js";
 import { sessionDir } from "../shadow.js";
 import { setup } from "./helpers/hybrid.mjs";
 
@@ -214,12 +215,17 @@ test("official backups larger than the read limit are refused before rotation", 
   mkdirSync(dir, { recursive: true });
   const keeper = join(dir, "cut-1-11111111.txt");
   const official = join(dir, "official-1-aaaaaaaa.txt");
-  writeFileSync(keeper, "keep");
+  const sqlite = archiveReady(process.env.SPINE_SHADOW_DIR);
+  if (sqlite) archivePut(keeper, "keep");
+  else writeFileSync(keeper, "keep");
+  const readKeeper = () => sqlite ? archiveRead(keeper)?.toString() : readFileSync(keeper, "utf8");
+  assert.equal(readKeeper(), "keep");
 
   await assert.rejects(
     x.engine.saveShadowBodyAsync("x".repeat(2048), false, official, key, [], {}, { markPendingCut: true }),
     /exceeds read limit/,
   );
-  assert.equal(existsSync(keeper), true, "an unreadable official backup must not rotate older backups");
+  assert.equal(readKeeper(), "keep", "an unreadable official backup must not rotate older backups");
+  if (sqlite) assert.equal(archiveStat(official), null);
   assert.equal(existsSync(official), false, "an unreadable official backup must not be published");
 });

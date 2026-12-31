@@ -141,7 +141,7 @@ test("hybrid: ingress archives and decision scans stay off the Host thread", asy
 });
 
 test("hybrid: worker ingress can fit above the cleanup target without reclaiming current raw", async t => {
-  fileBackend(t); // This case measures physical raw files and their metadata sidecars.
+  if (process.env.SPINE_TEST_SQLITE_ACTIVE !== "1") fileBackend(t);
   const { archive, loadArchive } = await import("../penro-vault.js");
   const { captureOwnedToolResult } = await import("../raw.js");
   const { listShadowEntries } = await import("../shadow.js");
@@ -161,7 +161,13 @@ test("hybrid: worker ingress can fit above the cleanup target without reclaiming
   archive(writer, x.agent, "ingress:keep", "b".repeat(550000));
   const raw = captureOwnedToolResult({ root, dir, toolCallId: "obsolete", text: "c".repeat(200000) });
   assert.ok(raw.ok);
-  const metadata = fs.readFileSync(raw.path + ".meta.json", "utf8");
+  const sqlite = archiveReady(root);
+  assert.equal(sqlite, process.env.SPINE_TEST_SQLITE_ACTIVE === "1");
+  const readRaw = () => sqlite
+    ? sqliteReadRawByPath(raw.path, { includeText: true })
+    : { text: fs.readFileSync(raw.path, "utf8"), meta: fs.readFileSync(raw.path + ".meta.json", "utf8") };
+  const original = readRaw();
+  assert.equal(original.text, "c".repeat(200000));
   const used = () => listShadowEntries(root).reduce((n, file) => n + file.size, 0);
   const before = used();
   assert.ok(before > 900000 && before < 1000000);
@@ -177,11 +183,12 @@ test("hybrid: worker ingress can fit above the cleanup target without reclaiming
   assert.match(result.content?.[0].text ?? "", /shadow:ingress:fits/);
   assert.equal((await ingress(x, "fits", body)).content, undefined); // FIFO barrier
   assert.ok(used() > 800000 && used() <= 1000000);
-  assert.ok(!fs.existsSync(old.file) && !fs.existsSync(old.meta));
+  for (const path of [old.file, old.meta]) {
+    assert.equal(sqlite ? archiveRead(path) !== null : fs.existsSync(path), false);
+  }
   assert.equal(loadArchive(x.session, "ingress:fits").text, body);
   assert.equal(loadArchive(x.session, "ingress:keep").text.length, 550000);
-  assert.equal(fs.readFileSync(raw.path, "utf8"), "c".repeat(200000));
-  assert.equal(fs.readFileSync(raw.path + ".meta.json", "utf8"), metadata);
+  assert.deepEqual(readRaw(), original);
   assert.equal(readCutStats(root).ingressOffloadCount, 1);
 });
 
