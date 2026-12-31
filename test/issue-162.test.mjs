@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { createAssistantMessage } from "@deepseek-ai/dsh-llm";
 import { resolveEngine } from "../plan.js";
 import { resolvePriceRates } from "../penro-rates.js";
+import { sessionDir } from "../shadow.js";
 import { setup } from "./helpers/hybrid.mjs";
 
 test("#162 bridge families use cloud economics without a URL, respecting explicit local routes", () => {
@@ -195,4 +198,28 @@ test("#162 endpoint-free history cannot borrow the lookup endpoint or override p
   events.push({ type: "request/header", data: { header: { config: model } } }, usage);
   assert.deepEqual(lookup(b), unknown);
   assert.equal(lookup(a).source, "observed-cache");
+});
+
+test("official backups larger than the read limit are refused before rotation", async (t) => {
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  process.env.SPINE_SHADOW_MAX_BYTES = "1024";
+  t.after(() => {
+    if (previous === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+  });
+
+  const x = await setup(t, { auto: false });
+  const key = "oversize-session";
+  const dir = sessionDir(process.env.SPINE_SHADOW_DIR, key);
+  mkdirSync(dir, { recursive: true });
+  const keeper = join(dir, "cut-1-11111111.txt");
+  const official = join(dir, "official-1-aaaaaaaa.txt");
+  writeFileSync(keeper, "keep");
+
+  await assert.rejects(
+    x.engine.saveShadowBodyAsync("x".repeat(2048), false, official, key, [], {}, { markPendingCut: true }),
+    /exceeds read limit/,
+  );
+  assert.equal(existsSync(keeper), true, "an unreadable official backup must not rotate older backups");
+  assert.equal(existsSync(official), false, "an unreadable official backup must not be published");
 });
