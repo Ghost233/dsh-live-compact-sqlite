@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Context } from "@deepseek-ai/cordis";
-import { loadBase, loadSchema, STOCK_ENGINE } from "../adapter.js";
+import { loadBase, loadSchema, STOCK_ENGINE, usesWindowPressure } from "../adapter.js";
 import { configSchema, engineConfig, normalizeRetryConfig, stockRetryKeys } from "../settings.js";
 import Entry, { preflightConfig } from "../shell.js";
 import Spine from "../index.js";
@@ -238,4 +238,154 @@ test("preset takeover log reports the host native retry budgets", () => {
     }
     assert.equal(line.includes("undefined"), false);
   } finally { for (const dispose of disposers.reverse()) dispose?.(); }
+});
+
+test("routePressureLimit falls back when requestHeader omits maxTokens on DSH 0.4 routes", async (t) => {
+  const shadow = mkdtempSync(join(tmpdir(), "compact-rpl-fallback-"));
+  const previous = process.env.SPINE_SHADOW_DIR;
+  process.env.SPINE_SHADOW_DIR = shadow;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SPINE_SHADOW_DIR;
+    else process.env.SPINE_SHADOW_DIR = previous;
+    rmSync(shadow, { recursive: true, force: true });
+  });
+
+  const windowPressure = usesWindowPressure();
+  const makeFixture = ({
+    routeConfig = { provider: "opencode-go", model: "deepseek-v4-flash", reasoningEffort: "high" },
+    contextWindow = 1000000,
+    liveConfig = { penroUsableWindow: 450000, bigGate: 750000 },
+    preparedMaxTokens = 65536,
+    totalTokens = 235000,
+    appendOnly = false,
+  } = {}) => {
+    const decisions = [];
+    const cuts = [];
+    const events = [];
+    const surfaceNodes = [];
+    const tokenBySeq = new Map();
+    const appendEv = (type, data, tok = 0) => {
+      const seq = events.length;
+      const ev = { type, seq, data, time: Date.now() };
+      events.push(ev);
+      surfaceNodes.push(seq);
+      if (tok > 0) tokenBySeq.set(seq, tok);
+      return ev;
+    };
+    // A 2K cut would rewrite the 54K tail.
+    const prefixTokens = totalTokens - 11000 - 2000 - 54000;
+    appendEv("system/message", { message: { role: "system", content: [{ type: "text", text: "sys" }] } }, 10000);
+    appendEv("user/message", { message: { role: "user", content: [{ type: "text", text: "turn 1" }], source: { kind: "user" } } }, 500);
+    appendEv("assistant/message", { message: { role: "assistant", content: [{ type: "text", text: "early work" }] } }, prefixTokens);
+    appendEv("user/message", { message: { role: "user", content: [{ type: "text", text: "turn 2" }], source: { kind: "user" } } }, 200);
+    for (const [i, tokens] of [2000, 18000, 18000, 18000].entries()) {
+      const id = `call_${i}`;
+      appendEv("assistant/message", {
+        message: { role: "assistant", content: [{ type: "tool-call", id, name: "ops_bash", arguments: '{"command":"ls"}' }] },
+      }, 300);
+      appendEv("tool/result", {
+        message: { role: "tool", toolCallId: id, source: { kind: "tool", callId: id }, content: [{ type: "text", text: "line\n".repeat(20) }] },
+      }, tokens - 300);
+    }
+    appendEv("assistant/message", { message: { role: "assistant", content: [{ type: "text", text: "done" }] } }, 300);
+
+    const session = {
+      id: `rpl-${Math.random().toString(36).slice(2, 8)}`,
+      inheritedEventCount: 0,
+      get seq() { return events.length; },
+      surface: { get nodes() { return surfaceNodes; }, contentGeneration: 1, replaceGeneration: 1 },
+      eventAt: (seq) => events[seq],
+      snapshotEvents: () => events.slice(),
+      deriveEventMessage: (ev) => ev?.data?.message,
+      requestHeader: () => ({ config: routeConfig }),
+      requestContext: () => ({ provider: routeConfig.provider, model: routeConfig.model, contextWindow }),
+      append(type, data, opts = {}) {
+        const seq = events.length;
+        const ev = { type, seq, data, surfaceOp: opts.surfaceOp };
+        events.push(ev);
+        if (opts.surfaceOp === "append") surfaceNodes.push(seq);
+        else if (opts.surfaceOp?.op === "replace") {
+          const sIdx = surfaceNodes.indexOf(opts.surfaceOp.startSeq);
+          const eIdx = surfaceNodes.indexOf(opts.surfaceOp.endSeq);
+          surfaceNodes.splice(sIdx, eIdx - sIdx + 1, seq);
+        }
+        return ev;
+      },
+    };
+    const agent = {
+      session,
+      model: { current: () => ({ provider: routeConfig.provider, model: routeConfig.model }) },
+      runMaintenance: async (job) => job(new AbortController().signal),
+    };
+    const engine = Object.create(Spine.prototype);
+    engine.config = { auto: true, thresholdRatio: 0.8, headroomTokens: 65536, retainTokens: 8192, maxTokens: 65536, minSummaryTokens: 16384 };
+    engine.liveConfig = { ...liveConfig };
+    engine.disposed = false;
+    engine.catalogCache = [{ id: routeConfig.provider, baseUrl: "https://api.example.com/v1" }];
+    engine.rawSeen = new Map();
+    engine.permanentRawRefusals = new Set();
+    engine.pendingCuts = new Set();
+    engine.sessionState = new Map();
+    engine.hostService = () => null;
+    engine.standDown = () => false;
+    engine.appendOnlyGuard = () => appendOnly;
+    engine.recordDecision = (_st, entry) => { decisions.push(entry); return true; };
+    engine.recordCut = (_st, entry) => { cuts.push(entry); };
+    engine.providerRoute = () => ({ provider: routeConfig.provider, model: routeConfig.model, baseURL: "https://api.example.com/v1" });
+    engine.accountLaunchURL = () => "";
+    engine.catalogProviders = () => engine.catalogCache;
+    engine.ctx = {
+      compaction: engine,
+      logger: { warn() {}, info() {}, debug() {} },
+      sessions: { flush: async () => {} },
+      tokenMeter: {
+        estimateMessage: (m) => Math.max(10, Math.ceil(JSON.stringify(m?.content ?? m ?? "").length / 4)),
+        measure(s) {
+          const nodes = s.surface.nodes.map((seq) => ({ seq, tokens: tokenBySeq.get(seq) ?? 100 }));
+          return { nodes, totalTokens: nodes.reduce((a, b) => a + b.tokens, 0) };
+        },
+      },
+    };
+
+    const { provider, model } = routeConfig;
+    const state = {
+      key: session.id, enabled: true, frozen: false,
+      turnBase: totalTokens - 10000, maxTurnGrowth: 10000,
+      penro: preparedMaxTokens == null ? undefined : {
+        provider, model, session: new WeakRef(session),
+        configureOptions: { model, maxTokens: preparedMaxTokens },
+      },
+    };
+    engine.sessionState.set(session.id, state);
+    engine.stateFor = () => state;
+    return { engine, agent, decisions, cuts };
+  };
+
+  const route = { provider: "opencode-go", model: "deepseek-v4-flash" };
+  const request = { ...route, contextWindow: 1000000, maxTokens: 65536 };
+  for (const routeConfig of [route, { ...route, maxTokens: 8192 }, { ...route, maxTokens: 65536 }]) {
+    const { engine, agent } = makeFixture({ routeConfig, appendOnly: true, totalTokens: 740000 });
+    assert.equal(engine.avoidsGuardedPressure(agent, request, 60000, 1000),
+      routeConfig.maxTokens === request.maxTokens, `header maxTokens=${routeConfig.maxTokens}`);
+  }
+
+  const finish = async (options) => {
+    const { engine, agent, decisions, cuts } = makeFixture(options);
+    await engine.finishTurn(agent, undefined, { skipCapture: true, stoppingTurn: 1 });
+    const decision = decisions.find(d => d.phase === "engine" && d.trigger === "turn-end");
+    return { decision, cuts };
+  };
+  const prepared = await finish();
+  assert.equal(prepared.decision.maxRewriteRatio, 8);
+  assert.equal(prepared.decision.gainGuardReason, "cache-rewrite");
+  assert.equal(prepared.cuts.length, 0);
+
+  const bare = await finish({ preparedMaxTokens: null });
+  assert.equal(bare.decision.maxRewriteRatio, windowPressure ? 8 : 0);
+  assert.equal(bare.decision.gainGuardReason, windowPressure ? "cache-rewrite" : "disabled");
+
+  const explicit = await finish({ liveConfig: { penroUsableWindow: 450000, bigGate: 750000, turnEndMinGain: 12000 } });
+  assert.equal(explicit.decision.effectiveTurnEndMinGain, 12000);
+  assert.equal(explicit.decision.gainGuardReason, "cloud");
+  assert.equal((await finish({ totalTokens: 700000 })).decision.maxRewriteRatio, 0);
 });

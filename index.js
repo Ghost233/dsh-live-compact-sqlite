@@ -618,7 +618,17 @@ function routePressureLimit(agent, engine, request) {
     if (!pressureRouteSelected(agent, route)) return 0;
   } catch { return 0; }
   const window = context.contextWindow;
-  const reserve = route.maxTokens;
+  // DSH 0.4 can omit maxTokens when using defaultMaxTokens. Only turn-end
+  // guards may infer the reserve. Guarded requests must match the header.
+  const controller = !request ? engine.sessionState?.get(session.id)?.penro : undefined;
+  const prepared = controller?.configureOptions
+    && (!controller.session || controller.session.deref() === session)
+    && sameRoute(controller.provider ? controller : controller.configureOptions, route)
+    ? controller.configureOptions
+    : undefined;
+  const preparedReserve = prepared?.reserveTokens ?? prepared?.maxTokens;
+  const reserve = route.maxTokens ??
+    (!request ? (route.reserveTokens ?? preparedReserve ?? (windowPressure ? 0 : undefined)) : undefined);
   if (!matchesPressureBudget(request, route, window, reserve)) return 0;
   if (!Number.isSafeInteger(window) || window <= 0 || !Number.isSafeInteger(reserve) || reserve < 0) return 0;
 
