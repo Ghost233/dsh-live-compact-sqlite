@@ -110,6 +110,7 @@ export function isZeroCostCard(cost) {
 function referenceCard(model) {
   const key = normalizeModelId(model);
   if (Object.hasOwn(MODEL_CATALOG, key)) return MODEL_CATALOG[key];
+  if (/^deepseek-v4\b/.test(key)) return MODEL_CATALOG[/\bflash\b/.test(key) ? "deepseek-v4-flash" : "deepseek-v4-pro"];
   if (/^gemini-4-./.test(key)) return MODEL_CATALOG[key.includes("flash") ? "gemini-4-flash" : "gemini-4-pro"];
   if (/^(?:tencent-)?hy4\b/.test(key)) return MODEL_CATALOG.hy4;
 }
@@ -118,22 +119,23 @@ const positiveRates = p => Array.isArray(p) && p.length === 3 &&
   Number.isFinite(p[0]) && Number.isFinite(p[1]) && Number.isFinite(p[2]) &&
   p[0] > 0 && p[0] >= p[1] && p[1] >= 0 && p[2] >= 0;
 const zeroRates = p => Array.isArray(p) && p.length === 3 && p[0] === 0 && p[1] === 0 && p[2] === 0;
+const validHostCost = cost => !isZeroCostCard(cost) && positiveRates([cost?.input, cost?.cacheRead, cost?.output]);
 
 export function resolveBillingRegime(route = {}, sources = []) {
   const { billingMode, cost, model, explicitRates = route.priceRates } = route;
   if (billingMode === "local" || billingMode === "free") return "local";
   if (billingMode === "flat" || billingMode === "subscription") return "flat";
-  const priced = (!isZeroCostCard(cost) && Number.isFinite(cost?.input) && cost.input > 0) || positiveRates(explicitRates);
+  const hasPositiveTariff = (!isZeroCostCard(cost) && Number.isFinite(cost?.input) && cost.input > 0) || positiveRates(explicitRates);
   if (billingMode !== "metered") {
     for (const source of [route, ...sources]) {
       if (!source) continue;
       if (isLocalProviderId(source.provider) || isZeroCostCard(source.cost) ||
           zeroRates(source.priceRates) || zeroRates(source.explicitRates)) return "local";
       const transport = localTransport(source);
-      if (transport === "local" || (transport === "address" && !priced)) return "local";
+      if (transport === "local" || (transport === "address" && !hasPositiveTariff)) return "local";
     }
   }
-  return priced || referenceCard(model) ? "known_cloud" : "unlisted_cloud";
+  return validHostCost(cost) || positiveRates(explicitRates) || referenceCard(model) ? "known_cloud" : "unlisted_cloud";
 }
 
 export function resolvePriceRates(model, explicit, cost, options = {}) {

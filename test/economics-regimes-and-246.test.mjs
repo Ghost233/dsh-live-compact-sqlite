@@ -261,13 +261,27 @@ test("mapped IPv4 literals and exact local hostnames work with or without a URL 
     assert.equal(isLocalEndpointUrl(endpoint), false, endpoint);
 });
 
+test("#292 DeepSeek V4 aliases use the family card and incomplete host rates stay unlisted", () => {
+  for (const [model, rates] of [
+    ["deepseek-v4-flash-vision-exp", [0.15, 0.003, 0.6]],
+    ["deepseek-v4-pro-vision-exp", [0.66, 0.022, 1.98]],
+  ]) {
+    assert.equal(resolveBillingRegime({ model }), "known_cloud");
+    assert.deepEqual(resolvePriceRates(model), rates);
+  }
+  const cost = { input: 1, output: 5 };
+  assert.equal(resolveBillingRegime({ model: "unlisted", cost }), "unlisted_cloud");
+  assert.deepEqual(resolvePriceRates("unlisted", undefined, cost), UNLISTED_CLOUD_RATES);
+});
+
 test("billing precedence, zero price cards and nonzero output-free host rates", () => {
   const local = { ...cloud, baseUrl: "http://127.0.0.1:11434/v1" };
   const zero = { input: 0, output: 0 };
   assert.ok(isZeroCostCard(zero));
   assert.equal(isZeroCostCard({ ...zero, cacheRead: 1 }), false);
   assert.equal(resolveBillingRegime({ ...local, billingMode: "metered" }), "unlisted_cloud");
-  assert.equal(resolveBillingRegime({ ...local, cost: { input: 1 } }), "known_cloud");
+  assert.equal(resolveBillingRegime({ ...local, cost: { input: 1 } }), "unlisted_cloud");
+  assert.equal(resolveBillingRegime({ ...local, cost: { input: 1, cacheRead: 0.05, output: 5 } }), "known_cloud");
   assert.equal(resolveBillingRegime({ ...local, cost: zero, explicitRates: [2, 1, 3] }), "local");
   assert.equal(resolveBillingRegime({ ...local, billingMode: "metered", cost: zero, explicitRates: [2, 1, 3] }), "known_cloud");
   assert.deepEqual(resolvePriceRates("gpt-5.4", [2, 1, 3], zero), LOCAL_COMPUTE_RATES);
