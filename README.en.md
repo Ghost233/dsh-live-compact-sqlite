@@ -51,9 +51,9 @@ dsh plugin --profile headless add dsh-live-compact
 | Project | Version | Installation |
 | --- | --- | --- |
 | **DSH Live Compact** | `v1.4.1` | `dsh plugin --profile web add dsh-live-compact` |
-| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | `v0.4.0` | `pi install npm:pi-live-compact` |
-| **[Codex Live Compact](https://github.com/MerkyorLynn/codex-live-compact)** | `v0.3.0` | [Codex guide](https://github.com/MerkyorLynn/codex-live-compact#readme) |
-| **[AGY Live Compact](https://github.com/MerkyorLynn/agy-live-compact)** | `v0.3.0` | [Antigravity guide](https://github.com/MerkyorLynn/agy-live-compact#readme) |
+| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | `v0.4.1` | `pi install npm:pi-live-compact` |
+| **[Codex Live Compact](https://github.com/MerkyorLynn/codex-live-compact)** | `v0.3.1` | [Codex guide](https://github.com/MerkyorLynn/codex-live-compact#readme) |
+| **[AGY Live Compact](https://github.com/MerkyorLynn/agy-live-compact)** | `v0.3.1` | [Antigravity guide](https://github.com/MerkyorLynn/agy-live-compact#readme) |
 
 ## How the layers work
 
