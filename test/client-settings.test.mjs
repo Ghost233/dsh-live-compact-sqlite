@@ -180,7 +180,7 @@ function harness({ roster, capacity, writable = true, accept = true, defaults: d
     },
     effect: (run) => { effects.push(run()); },
     slots: {
-      inject: (name, register) => name === "conversation.composer.dock" || (name === "plugins.bundle.config" && !bundleSlot) ? () => {} : register(),
+      inject: (name, register) => name.startsWith("conversation.") || (name === "plugins.bundle.config" && !bundleSlot) ? () => {} : register(),
       register: (options, component) => {
         entries.set(options.name, { options, component });
         return () => entries.delete(options.name);

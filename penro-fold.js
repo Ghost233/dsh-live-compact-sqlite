@@ -18,11 +18,12 @@ import {
   resolveModelConservatism,
   minEconomicRelief,
   resolveBillingRegime,
-  isLocalEndpointUrl,
+  localTransport,
   POLICY_PRIORS,
   resolvePriceRates,
   resolvePricingCliff,
   inventoryContext,
+  isUserTurnBoundary,
   deletionBoundaryError,
 } from "./penro-policy.js";
 
@@ -145,6 +146,10 @@ function groupsOf(controller, session, measurement = controller.measure(session)
     const start = nodes[i];
     const e = session.eventAt(start);
     if (!["assistant/message", "tool/result", "user/message"].includes(e.type)) {
+      // A system section is retained, never removable. Charge it to the
+      // suffix exactly while the preceding group is still in that suffix.
+      const prior = result.at(-1);
+      if (prior) prior.trailingTokens = (prior.trailingTokens ?? 0) + (prices.get(start) ?? 0);
       barrierBefore = true;
       i++;
       continue;
@@ -204,7 +209,7 @@ function foldRanges(groups, include) {
 
 // Host notices still separate ranges, but do not replace the user who received the grant.
 function activeUserSeq(groups) {
-  return groups.findLast((g) => g.kind === "user" && g.genuineUser !== false)?.start;
+  return groups.findLast(isUserTurnBoundary)?.start;
 }
 
 // Inspect the completed program, including dispatches after the find and
@@ -372,11 +377,26 @@ export function penroContext(engine, agent, state, options = {}, settings = hybr
   const cost = options.cost ?? request.cost ?? current.cost ?? defaults?.cost;
   const explicitRates = options.priceRates ?? request.priceRates ?? current.priceRates ?? defaults?.priceRates;
   const routing = resolved ?? engine.engineFor?.(agent, undefined, route, { billing: true });
-  // A positive price on one layer cannot cancel a local signal on another.
+  // Only explicit pricing can distinguish a paid proxy from a local address.
   const regime = resolveBillingRegime({
     ...route, cost, explicitRates, billingMode: settings.billingMode,
   }, [routing, options, request, current, defaults]);
   return { ...route, window, usableWindow, regime, cost, explicitRates };
+}
+
+// Unlisted-route feedback needs an actual cache reading. Missing counters
+// can still provide a pressure estimate; infer a missing zero only when the
+// receipt balances, as in the cut-usage ledger.
+function measuredCacheRead(u) {
+  const { inputTokens: input, outputTokens: output, cacheReadTokens: read,
+    cacheWriteTokens: write = 0, totalTokens: total } = u;
+  const count = n => Number.isSafeInteger(n) && n >= 0;
+  if (!count(write) || (input !== undefined && !count(input)) ||
+      (output !== undefined && !count(output)) || (read !== undefined && !count(read))) return;
+  const sum = (input ?? 0) + (read ?? 0) + write + (output ?? 0);
+  if (!count(sum)) return;
+  if (total === undefined) return read;
+  if (count(input) && count(output) && total === sum) return read ?? 0;
 }
 
 export class PenroSessionController {
@@ -432,8 +452,8 @@ export class PenroSessionController {
     this.configureOptions = Object.fromEntries(["model", "contextWindow", "maxTokens", "reserveTokens", "cacheWriteMultiplier", "priceRates", "cost", "transport"]
       .filter((key) => options[key] !== undefined).map((key) => [key, options[key]]));
     // Preserve the local hint on preset refresh without retaining a URL or its credentials.
-    if (options.engine === "local" || [options.baseURL, options.baseUrl, options.endpoint, options.url].some(isLocalEndpointUrl))
-      this.configureOptions.transport = "local";
+    const transport = localTransport(options);
+    if (transport) this.configureOptions.transport = transport;
     const settings = hybridSettings(this.engine.liveConfig);
     const preset = resolvePreset(this.state.preset ?? settings.penroPreset ?? "latest");
     const { provider, model, window, usableWindow, regime, cost, explicitRates } =
@@ -735,20 +755,36 @@ export class PenroSessionController {
   hasFoldableSpan(session, measurement) {
     const groups = groupsOf(this, session, measurement);
     const tables = this.policy.settings.preset !== "paper-v1" && retainedTables(session, measurement, this.contextWindow);
-    const lastUser = groups.findLast(g => g.kind === "user");
+    const lastUser = groups.findLast(isUserTurnBoundary);
     const lastWork = groups.findLast(g => g.kind === "work");
     const summaries = groups.filter(g => g.complete && g.kind === "summary").length;
     const ranges = foldRanges(groups, g => {
       if (tables && g.seqs.some(seq => tables.has(seq))) return false;
       return g.kind === "summary" ? summaries >= 2 : g !== lastWork || g.start < lastUser?.start;
     });
-    return ranges.some(this.rangeCosts().profitable);
+    return ranges.some(this.rangeCosts(session).profitable);
   }
-  rangeCosts() {
+  rangeCosts(session) {
     const id = "00000000-0000-0000-0000-000000000000";
-    const directory = `<penro_directory>\n- a [1 tok] → fold:${id}#L1-L1\n</penro_directory>`;
-    const minimum = this.engine.ctx.tokenMeter.estimateMessage(foldCheckpoint(this.pairing, id, "a", directory));
-    const profitable = range => range.tokens - minimum >= minimumSaving(range.tokens);
+    const placeholder = `<penro_directory>\n- a [1 tok] → fold:${id}#L1-L1\n</penro_directory>`;
+    const minimum = this.engine.ctx.tokenMeter.estimateMessage(foldCheckpoint(this.pairing, id, "a", placeholder));
+    // Price the range's real directory and reserve room for a normal summary; the
+    // placeholder above is smaller than a committed checkpoint and can advertise
+    // ranges that fail the per-plan net-saving check.
+    const cost = range => {
+      const dir = directory(session, range.groups, id, this.estimate).text;
+      const base = this.engine.ctx.tokenMeter.estimateMessage(foldCheckpoint(this.pairing, id, "a", dir));
+      // Keep at least a quarter of the required saving available for the summary text itself.
+      const reserve = Math.max(Math.ceil(minimumSaving(range.tokens) / 4), this.policy.est.expectedSummaryOut(range.tokens));
+      return base - 1 + reserve;
+    };
+    const profitable = range => {
+      try {
+        return range.tokens - cost(range) >= minimumSaving(range.tokens);
+      } catch {
+        return false;
+      }
+    };
     return { profitable, minimum };
   }
   get defersLocalCut() {
@@ -769,8 +805,8 @@ export class PenroSessionController {
       : info.summaryTokens - info.removedTokens;
     this.rebaseSurface(delta, session);
     const groups = groupsOf(this, session);
-    const activeUserSeq = groups.findLast((g) => g.kind === "user")?.start;
-    const done = activeUserSeq !== undefined && info.chunkEnd < activeUserSeq;
+    const user = activeUserSeq(groups);
+    const done = user !== undefined && info.chunkEnd < user;
     const inv = inventoryContext(groups);
     this.policy.onLocalWorkPruned(
       done ? "done" : "active", done ? inv.completedTokens : inv.activeTotalTokens, info.removedTokens,
@@ -791,6 +827,9 @@ export class PenroSessionController {
       this.recalledThisTurn.clear();
       this.requestUser = undefined;
       this.resetIgnores();
+      // A turn can start while frozen or disabled. Keep the cross-turn cooldown.
+      this.turnFoldRejections = 0;
+      this.foldPausedForTurn = false;
     }
     if (paused(this.state)) {
       this.cancelCorrection();
@@ -803,8 +842,6 @@ export class PenroSessionController {
     const pending = this.invitation ?? this.grant;
     if (event.type === "step/end" && this.steps > pending?.step) this.afterStep();
     if (event.type === "turn/start") {
-      this.turnFoldRejections = 0;
-      this.foldPausedForTurn = false;
       this.invalidateGrant();
       this.lastRead.clear();
       this.readSteps.clear();
@@ -845,13 +882,14 @@ export class PenroSessionController {
       const promptIn = (u.inputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
       const nextLatest = promptIn > 0 ? promptIn : (u.totalTokens ?? 0) - (u.outputTokens ?? 0);
       if (Number.isFinite(nextLatest) && nextLatest > 0) {
-        const qualified = nextLatest >= 4096 && !event.data.interrupted;
-        if (this.regime === "unlisted_cloud" && (qualified || u.cacheReadTokens > 0)) {
+        const qualified = nextLatest >= 4096;
+        const read = this.regime === "unlisted_cloud" && !event.data.interrupted ? measuredCacheRead(u) : undefined;
+        if (read !== undefined && (qualified || read > 0)) {
           if (qualified) {
             this.observedRequests++;
-            this.observedCacheRead += Math.max(0, u.cacheReadTokens ?? 0);
+            this.observedCacheRead += read;
           }
-          this.consecutiveUncachedRequests = u.cacheReadTokens > 0 ? 0 : this.consecutiveUncachedRequests + 1;
+          this.consecutiveUncachedRequests = read > 0 ? 0 : this.consecutiveUncachedRequests + 1;
           const uncached = this.consecutiveUncachedRequests >= 3;
           if (uncached !== this.uncachedObserved) {
             this.uncachedObserved = uncached;
@@ -959,7 +997,7 @@ export class PenroSessionController {
     const prior = sameSurface ? this.grant : null;
     // Only genuine user boundaries terminate a step. Host bookkeeping can
     // follow its result even when the host omits step/end.
-    const last = groups.findLast(g => g.kind === "work" || (g.kind === "user" && g.genuineUser));
+    const last = groups.findLast(g => g.kind === "work" || isUserTurnBoundary(g));
     const work = last?.kind === "work" && last.start >= (this.invitation?.end ?? this.requestSeq) ? last : undefined;
     if (sameSurface && !work && this.requestStep === this.steps) return;
     if (work && !work.settled) return;
@@ -1004,8 +1042,8 @@ export class PenroSessionController {
     this.state.peakTokens = Math.max(this.state.peakTokens ?? 0, pressure);
     // Do not let many tiny completed turns satisfy the relief target on
     // paper when no individual range can pay for its own checkpoint.
-    const { profitable, minimum } = this.rangeCosts();
-    const boundary = groups.findLast(g => g.kind === "user");
+    const { profitable, minimum } = this.rangeCosts(session);
+    const boundary = groups.findLast(isUserTurnBoundary);
     if (boundary) {
       const completed = foldRanges(groups, g => g.kind === "work" && g.start < boundary.start);
       for (const range of completed) {
@@ -1074,14 +1112,10 @@ export class PenroSessionController {
       });
       return "<live_compact_notice>Completed ranges: " + entries.join(", ") + ".\n" + guidance + "</live_compact_notice>";
     };
-    const shown = foldable.slice(0, maxChanges);
-    let notice = render(shown);
-    while (shown.length > 1 && this.estimate(notice) > 800) {
-      shown.pop();
-      notice = render(shown);
-    }
     const routine = maxChanges === MAX_ECON_FOLD_CHANGES && this.policy.settings.preset !== "paper-v1";
-    if (bypass || routine) {
+    const checkWindow = routine && !retry && this.policy.getNoticeWindowCheck(decision);
+    const qualifies = (shown, suffix) => {
+      if (!bypass && !routine) return true;
       // Each final block pays for its own checkpoint, even when all
       // eligible ranges fit in the notice. Retries inherit the original cap.
       const relief = shown.reduce((sum, { first, tokens }) => {
@@ -1092,8 +1126,34 @@ export class PenroSessionController {
       const summaryCount = decision.foldOnlyAuthorized ? shown.reduce((n, r) => n + r.groups.length, 0) : 0;
       const required = bypass ? minimumRelief : Math.min(minEconomicRelief(this.policy.cfg.usableWindow),
         summaryCount >= 4 ? 4000 : Infinity);
-      if (relief < required) return;
+      if (relief < required) return false;
+      if (!checkWindow) return true;
+      const removed = shown.reduce((sum, range) => sum + range.tokens, 0);
+      return checkWindow(relief, removed, suffix - removed);
+    };
+    // Try the oldest eligible block first. Only a fresh economic proposal
+    // may slide. Count the retained suffix once from the first change,
+    // including protected groups and any ranges dropped to fit the notice.
+    const surfaceTokens = group => group.tokens + (group.trailingTokens ?? 0);
+    let suffix = checkWindow ? groups.reduce((sum, group) => sum + surfaceTokens(group), 0) : 0;
+    let cursor = 0, shown, notice;
+    const starts = checkWindow ? foldable.length : 1;
+    for (let i = 0; i < starts; i++) {
+      if (checkWindow) {
+        while (groups[cursor] !== foldable[i].first) suffix -= surfaceTokens(groups[cursor++]);
+      }
+      shown = foldable.slice(i, i + maxChanges);
+      while (shown.length && qualifies(shown, suffix)) {
+        const text = render(shown);
+        if ((!routine && shown.length === 1) || this.estimate(text) <= 800) {
+          notice = text;
+          break;
+        }
+        shown.pop();
+      }
+      if (notice) break;
     }
+    if (!notice) return;
     // A filtered-out block must neither be deletable nor count as a skipped entry.
     const spans = new Map();
     for (const range of shown)
@@ -1202,7 +1262,7 @@ export class PenroSessionController {
       if (!queries?.length || queries.some(q => typeof q !== "string" || !q.trim() || q.length > 512))
         throw Error("Expected 1–8 literal queries");
       const groups = groupsOf(this, session);
-      const latest = groups.findLastIndex((g) => g.kind === "user");
+      const latest = groups.findLastIndex(isUserTurnBoundary);
       const paper = this.policy.settings.preset === "paper-v1";
       const matches = [];
       let truncated = false;
@@ -1447,6 +1507,7 @@ async function commit(controller, groups, changes, exec, outer) {
   }
   const used = new Set();
   const experimental = controller.policy.settings.preset === "experimental";
+  const lastUserIndex = groups.findLastIndex(isUserTurnBoundary);
   const plans = changes.map((change, index) => {
     const fields = ["start_id", "end_id", "text", ...(experimental ? ["correction", "override"] : [])];
     if (!change || typeof change !== "object" || Object.keys(change).some((key) => !fields.includes(key))) {
@@ -1537,7 +1598,7 @@ async function commit(controller, groups, changes, exec, outer) {
       pool:
         removedTokens === removedSummaryTokens
           ? "fold"
-          : groups.indexOf(span[0]) > groups.findLastIndex((g) => g.kind === "user")
+          : i > lastUserIndex
             ? "active"
             : "done",
     };

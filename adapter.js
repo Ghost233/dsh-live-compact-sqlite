@@ -167,7 +167,7 @@ export function usesWindowPressure() {
     const id = STOCK_ENGINE + "/package.json";
     const url = desktopDependency(id) ?? import.meta.resolve(id);
     const { version } = JSON.parse(readFileSync(new URL(url), "utf8"));
-    return /^0\.4\.0(?:-rc\.[1-9]\d*)?(?:\+[\w.-]+)?$/.test(version);
+    return /^0\.4\.(?:0(?:-rc\.[1-9]\d*)?|[1-9]\d*(?:-[0-9A-Za-z.-]+)?)(?:\+[\w.-]+)?$/.test(version);
   } catch { return false; }
 }
 

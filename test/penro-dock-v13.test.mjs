@@ -292,6 +292,8 @@ function clientHarness({ portal = true, width = 1000, language = "en", scope } =
   let cursor = 0, dirty = false, tree, props = {}, Component, definition, timerId = 0, stopped = false, focused = false;
   const same = (a, b) => a && b && a.length === b.length && a.every((value, i) => Object.is(value, b[i]));
   const React = {
+    // Render the selected slot's pill. The visibility transition has its own test.
+    useSyncExternalStore: () => true, useLayoutEffect() {},
     createElement: (type, attributes, ...children) => ({ type, props: { ...attributes, children } }), memo: (fn) => fn,
     useState(initial) {
       const i = cursor++;
@@ -331,8 +333,11 @@ function clientHarness({ portal = true, width = 1000, language = "en", scope } =
     dicts[name] = translations;
     return () => { delete dicts[name]; };
   } }, slots: {
-    inject(name, install) { assert.equal(name, "conversation.composer.dock"); return install(); },
-    register(entry, component) { definition = entry; Component = component; return () => { stopped = true; }; },
+    inject(_name, install) { return install(); },
+    register(entry, component) {
+      if (entry.name === "conversation.composer.dock") { definition = entry; Component = component; }
+      return () => { stopped = true; };
+    },
   }, effect: (install) => install() };
   const stop = context.registerLiveCompactPill(ctx, (name) => {
     if (name === "react") return React;
@@ -341,7 +346,9 @@ function clientHarness({ portal = true, width = 1000, language = "en", scope } =
   }, scope);
   function render(next = props) {
     props = next; cursor = 0; dirty = false;
-    tree = Component({ ...props, t: (key) => dicts[definition.locale][language][key] });
+    const slot = Component({ ...props, t: (key) => dicts[definition.locale][language][key] });
+    const pill = typeof slot.type === "function" ? slot : slot.props.children[1];
+    tree = pill.type(pill.props);
     for (const node of all(tree, (item) => item.props.ref)) {
       node.props.ref.current ??= { getBoundingClientRect: () => ({ left: 50, width: 120, top: 600, bottom: 620 }),
         contains(value) { return value === this; }, focus() { focused = true; document.activeElement = this; } };
@@ -1181,7 +1188,7 @@ test("#161 a hidden setting prevents slot installation and polling, including li
     subscribe(fn) { update = fn; return () => { update = null; }; },
   };
   const ctx = { slots: {
-    inject(name, install) { assert.equal(name, "conversation.composer.dock"); return install(); },
+    inject(_name, install) { return install(); },
     register() { registered++; active++; return () => { active--; }; },
   } };
   const context = vm.createContext({ fetch() { requests++; }, setInterval() { timers++; } });
@@ -1190,10 +1197,10 @@ test("#161 a hidden setting prevents slot installation and polling, including li
   assert.deepEqual([registered, active, requests, timers], [0, 0, 0, 0]);
   visible = true;
   update(); update();
-  assert.equal(active, 1);
+  assert.equal(active, 2);
   visible = false;
   update();
-  assert.deepEqual([registered, active, requests, timers], [1, 0, 0, 0]);
+  assert.deepEqual([registered, active, requests, timers], [2, 0, 0, 0]);
   stop();
   assert.equal(update, null);
 });

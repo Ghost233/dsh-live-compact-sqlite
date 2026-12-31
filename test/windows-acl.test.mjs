@@ -417,6 +417,47 @@ for (const match of ["present", "absent", "ambiguous", "empty control"]) {
   });
 }
 
+test("timed reads fall back only before modifying a Windows ACL", (t) => {
+  const f = fixture(t);
+  const native = win32Tool("icacls.exe", ENV);
+  const calls = [];
+  let probe;
+  const access = {
+    ...f.access, preferIcacls: true,
+    execFile(file, args, opts) {
+      if (file !== native) return f.access.execFile(file, args, opts);
+      if (args.includes("/grant:r")) { calls.push("grant"); return; }
+      assert.ok(args.includes("/save"));
+      calls.push("save");
+      if (!probe || calls.includes("grant")) throw new Error("cannot save DACL");
+      writeFileSync(args.at(-1), probe);
+    },
+  };
+  ensureShadowDir(f.dir, access);
+  assert.deepEqual(calls, ["save"], "unavailable scratch file");
+  probe = `D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;${SID})(A;OICI;FA;;;WD)`;
+  ensureShadowDir(join(f.base, "legacy"), access);
+  probe = `D:AI(A;OICIID;FA;;;BA)(A;OICI;FA;;;SY)(A;OICIID;FA;;;${SID})`;
+  ensureShadowDir(join(f.base, "mixed"), access);
+  ensureShadowDir(join(f.base, "regular"), { ...f.access, execFile: access.execFile });
+  ensureShadowDir(join(f.base, "configured"), {
+    ...access, env: { ...ENV, Spine_Windows_Acl_Engine: "powershell" },
+  });
+  assert.deepEqual(calls, ["save", "save", "save"]);
+  assert.equal(f.actions.length, 5, "PowerShell verifies each directory");
+  probe = `D:PAI(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;FA;;;${SID})`;
+  ensureShadowDir(join(f.base, "protected"), access);
+  assert.deepEqual(calls.slice(3), ["save"]);
+  assert.equal(f.actions.length, 5, "no writes for a protected directory");
+  probe = `D:AI(A;ID;FA;;;BA)(A;ID;FA;;;SY)(A;ID;FA;;;${SID})`;
+  const old = join(f.dir, "old.raw");
+  writeFileSync(old, "old");
+  assert.throws(() => tightenShadow(old, "file", access), { code: "ESHADOWACCESS" });
+  assert.deepEqual(calls.slice(4), ["save", "grant", "save"]);
+  assert.equal(f.actions.length, 5, "no fallback after a grant");
+  assert.ok(shadowAccessFused());
+});
+
 test("#188 SPINE_WINDOWS_ACL_ENGINE=icacls skips PowerShell, strips legacy ACE via /restore, and fails closed on bad SDDL", (t) => {
   const env = { ...ENV, SPINE_WINDOWS_ACL_ENGINE: "icacls" };
   const f = fixture(t, env);

@@ -110,14 +110,14 @@ export function computeBashIngressThreshold(
 // LAYER 1: PURE OBJECTIVE INVENTORY (zero thresholds, zero tail cutoffs)
 // ============================================================================
 
+// Host notices separate physical ranges without starting a new user turn.
+// Unclassified user nodes (including legacy callers) still form a boundary.
+export function isUserTurnBoundary(node) {
+  return node.kind === "user" && node.genuineUser !== false;
+}
+
 export function inventoryContext(nodes) {
-  let activeUserIdx = -1;
-  for (let i = nodes.length - 1; i >= 0; i--) {
-    if (nodes[i].kind === "user") {
-      activeUserIdx = i;
-      break;
-    }
-  }
+  const activeUserIdx = nodes.findLastIndex(isUserTurnBoundary);
 
   const completedNodes = [];
   const activeWorkNodes = [];
@@ -309,6 +309,11 @@ export class PolicyController {
   #deliveries = new WeakMap();
   #generation = 0;
 
+  getNoticeWindowCheck(decision) {
+    const pending = this.#deliveries.get(decision);
+    if (pending?.generation === this.#generation) return pending.checkWindow;
+  }
+
   onNoticeDelivered(decision) {
     const pending = this.#deliveries.get(decision);
     if (pending?.generation !== this.#generation) return;
@@ -450,19 +455,19 @@ export class PolicyController {
     );
     const activeTotalCost = lambda * (cFixActiveAll + Math.round(expectedReworkActive));
     const doneMissRate = this.est.getDoneMissRate();
-    const expectedReworkDone =
+    const doneReworkCost = removed =>
       doneMissRate > 0
         ? Math.round(
             doneMissRate *
               computeReworkCost(
                 l3Rates,
                 cw,
-                Math.max(0, latestTokens - completedTokens),
+                Math.max(0, latestTokens - removed),
                 POLICY_PRIORS.DEFAULT_RELOAD_SLICE_TOKENS,
               ),
           )
         : 0;
-    const doneTotalCost = lambda * (cFixDone + expectedReworkDone);
+    const doneTotalCost = lambda * (cFixDone + doneReworkCost(completedTokens));
     const donePaybackCalls = Math.max(
       POLICY_PRIORS.MIN_PAYBACK_CALLS,
       Math.round(POLICY_PRIORS.PAYBACK_TAU_MULT * this.est.getDonePaybackTau()),
@@ -717,7 +722,30 @@ export class PolicyController {
       if (deferNotice) decision.urgentHeadroom = hardHeadroom;
     }
     if (deferNotice) {
-      if (shouldNotify) this.#deliveries.set(decision, { generation, changes: delivery });
+      if (shouldNotify) {
+        // Re-price a smaller, displayable offer using this step's rates and
+        // horizons. Never call decide() again or accrue another step of rent.
+        const checkWindow = (relief, removed, retained) => {
+          const output = mode === "fold" ? this.est.expectedFoldOut(removed) : compactOut;
+          const fixed = computeFixedCompactionCost(l3Rates, cw, latestTokens, output,
+            POLICY_PRIORS.SUFFIX_TEXT_TOKENS + retained);
+          // Rent is pooled. Credit at most the displayed fraction of the
+          // pool's current net relief, without changing the stored balance.
+          const earned = (rent, total) => rent * Math.min(1, relief / total);
+          if (mode === "done") {
+            const cost = lambda * (fixed + doneReworkCost(removed));
+            return earned(this.rentDone, netDone) >= cost && relief * donePaybackCalls >= cost;
+          }
+          if (mode === "active") {
+            // Keep the full selection's rework allowance and hysteresis.
+            const cost = lambda * (fixed + Math.round(expectedReworkActive));
+            const factor = this.activeSplitUnlocked ? 1 : this.settings.activeWorkHysteresis;
+            return earned(this.rentActive, netDoneAndOlder) >= factor * cost && relief * maxPaybackCalls >= cost;
+          }
+          return earned(this.rentSummary, netFold) >= lambda * fixed && relief * maxPaybackCalls >= lambda * fixed;
+        };
+        this.#deliveries.set(decision, { generation, changes: delivery, checkWindow });
+      }
     } else {
       // Legacy callers also retire obsolete boundaries on a quiet step.
       Object.assign(this, delivery);

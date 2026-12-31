@@ -1,0 +1,139 @@
+{
+  "updated_at": "2026-12-30T03:57:25+08:00",
+  "plugin_version": "1.4.0",
+  "model": "deepseek-v4.1-flash",
+  "track": "1m",
+  "contextWindow": 1000000,
+  "judge_model": "k3.2-flash",
+  "arms": {
+    "stock": {
+      "react8": {
+        "completed": 8,
+        "scored": 8,
+        "correct": 0,
+        "cont_mean_pct": 26.76,
+        "per_stage_pct": [
+          0.0,
+          0.0,
+          82.38,
+          97.14,
+          0.0,
+          0.0,
+          11.52,
+          23.07
+        ],
+        "input_tokens": 107718126,
+        "cached_input_tokens": 105498880,
+        "uncached_input_tokens": 2219246,
+        "peak_input_tokens": 793215,
+        "kv_hit_pct": 97.94,
+        "wall_seconds": 4418.5,
+        "native_compactions": 0,
+        "L1": 0,
+        "L2": 0,
+        "L3": 0
+      },
+      "longds145": {
+        "completed": 145,
+        "scored_k32flash": 145,
+        "correct_k32flash": 54,
+        "input_tokens": 299586214,
+        "cached_input_tokens": 297028736,
+        "uncached_input_tokens": 2557478,
+        "peak_input_tokens": 800001,
+        "kv_hit_pct": 99.15,
+        "wall_seconds": 5839.7,
+        "native_compactions": 1,
+        "L1": 0,
+        "L2": 0,
+        "L3": 0
+      }
+    },
+    "live-compact-1.3.5": {
+      "react8": {
+        "completed": 8,
+        "scored": 8,
+        "correct": 0,
+        "cont_mean_pct": 98.08,
+        "per_stage_pct": [
+          98.1,
+          97.62,
+          97.14,
+          99.05,
+          99.05,
+          98.57,
+          98.57,
+          96.51
+        ],
+        "input_tokens": 274170091,
+        "cached_input_tokens": 271932800,
+        "uncached_input_tokens": 2237291,
+        "peak_input_tokens": 626460,
+        "kv_hit_pct": 99.18,
+        "wall_seconds": 9018.3,
+        "native_compactions": 0,
+        "L1": 114,
+        "L2": 39,
+        "L3": 0
+      },
+      "longds145": {
+        "completed": 145,
+        "scored_k32flash": 145,
+        "correct_k32flash": 61,
+        "input_tokens": 189729425,
+        "cached_input_tokens": 185972224,
+        "uncached_input_tokens": 3757201,
+        "peak_input_tokens": 798071,
+        "kv_hit_pct": 98.02,
+        "wall_seconds": 4866.3,
+        "native_compactions": 1,
+        "L1": 21,
+        "L2": 64,
+        "L3": 0
+      }
+    },
+    "live-compact-1.4.0": {
+      "react8": {
+        "completed": 8,
+        "scored": 8,
+        "correct": 4,
+        "cont_mean_pct": 88.28,
+        "per_stage_pct": [
+          99.05,
+          99.52,
+          100.0,
+          100.0,
+          100.0,
+          100.0,
+          92.86,
+          14.81
+        ],
+        "input_tokens": 309016557,
+        "cached_input_tokens": 304632192,
+        "uncached_input_tokens": 4384365,
+        "peak_input_tokens": 633067,
+        "kv_hit_pct": 98.58,
+        "wall_seconds": 7001.6,
+        "native_compactions": 0,
+        "L1": 126,
+        "L2": 41,
+        "L3": 0
+      },
+      "longds145": {
+        "completed": 145,
+        "scored_k32flash": 145,
+        "correct_k32flash": 55,
+        "input_tokens": 945967023,
+        "cached_input_tokens": 929710976,
+        "uncached_input_tokens": 16256047,
+        "peak_input_tokens": 794453,
+        "kv_hit_pct": 98.28,
+        "wall_seconds": 9193.1,
+        "native_compactions": 0,
+        "L1": 36,
+        "L2": 49,
+        "L3": 136
+      }
+    }
+  }
+}

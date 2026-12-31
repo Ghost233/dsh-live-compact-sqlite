@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { createUserMessage, isAgentLoopRequest } from "@deepseek-ai/dsh-llm";
+import { createUserMessage, isAgentLoopRequest, LlmRuntime } from "@deepseek-ai/dsh-llm";
 import { usesWindowPressure } from "../adapter.js";
 import { fidelityContract, POLICY_PRIORS } from "../penro-policy.js";
 import Engine, { isCheckpoint } from "../index.js";
@@ -138,6 +138,51 @@ test("hybrid: ingress archives and decision scans stay off the Host thread", asy
     spy.mock.restore();
     syncBuiltinESMExports();
   }
+});
+
+test("hybrid: worker ingress can fit above the cleanup target without reclaiming current raw", async t => {
+  fileBackend(t); // This case measures physical raw files and their metadata sidecars.
+  const { archive, loadArchive } = await import("../penro-vault.js");
+  const { captureOwnedToolResult } = await import("../raw.js");
+  const { listShadowEntries } = await import("../shadow.js");
+  const previous = process.env.SPINE_SHADOW_MAX_BYTES;
+  t.after(() => {
+    if (previous === undefined) delete process.env.SPINE_SHADOW_MAX_BYTES;
+    else process.env.SPINE_SHADOW_MAX_BYTES = previous;
+  });
+  process.env.SPINE_SHADOW_MAX_BYTES = "1000000";
+  const x = await setup(t);
+  x.begin();
+  const root = shadowDirectory(), dir = sessionDir(root, x.session.id);
+  const retired = { id: "retired" };
+  const writer = { stateFor() {}, shadowProtection() { return {}; } };
+  const old = archive(writer, { session: retired }, "ingress:old", "a".repeat(150000));
+  fs.unlinkSync(join(sessionDir(root, retired.id), "owner"));
+  archive(writer, x.agent, "ingress:keep", "b".repeat(550000));
+  const raw = captureOwnedToolResult({ root, dir, toolCallId: "obsolete", text: "c".repeat(200000) });
+  assert.ok(raw.ok);
+  const metadata = fs.readFileSync(raw.path + ".meta.json", "utf8");
+  const used = () => listShadowEntries(root).reduce((n, file) => n + file.size, 0);
+  const before = used();
+  assert.ok(before > 900000 && before < 1000000);
+  // Even after reclaiming the retired pair, this larger result would need
+  // current raw. Refuse before deleting either member of the retired pair.
+  assert.equal((await ingress(x, "too-big", "log\n".repeat(70000))).content, undefined);
+  assert.equal(used(), before);
+  assert.equal(loadArchive(retired, "ingress:old").text.length, 150000);
+  // This one fits at ~96%. Chasing 80% would require a main-thread handoff
+  // that an ingress write cannot perform.
+  const body = "ok\n".repeat(70000);
+  const result = await ingress(x, "fits", body);
+  assert.match(result.content?.[0].text ?? "", /shadow:ingress:fits/);
+  assert.equal((await ingress(x, "fits", body)).content, undefined); // FIFO barrier
+  assert.ok(used() > 800000 && used() <= 1000000);
+  assert.ok(!fs.existsSync(old.file) && !fs.existsSync(old.meta));
+  assert.equal(loadArchive(x.session, "ingress:fits").text, body);
+  assert.equal(loadArchive(x.session, "ingress:keep").text.length, 550000);
+  assert.equal(fs.readFileSync(raw.path, "utf8"), "c".repeat(200000));
+  assert.equal(fs.readFileSync(raw.path + ".meta.json", "utf8"), metadata);
+  assert.equal(readCutStats(root).ingressOffloadCount, 1);
 });
 
 test("hybrid: unacknowledged or stale ingress never publishes or charges savings", async t => {
@@ -1547,6 +1592,48 @@ test("local cuts: only repeat settled jobs touching this cut, even within a turn
   assert.equal(killed[0].startSeq, 2);
 });
 
+test("hybrid: index tool history only when selecting a span and reuse it across a drain", async (t) => {
+  const x = await setup(t, {
+    auto: true, billingMode: "metered", minTokens: 150000, bigGate: 256000, chunkMax: 1300, turnEndMinGain: 0,
+  });
+  x.begin("prior context\n".repeat(11000));
+  for (const id of ["one", "two"]) x.round(id, "ok\n".repeat(1500));
+  for (let i = 0; i < 3; i++) x.round("recent" + i, "recent data\n".repeat(6500));
+  x.end();
+  x.capture();
+
+  // Observe only reads of the supplied history. The selector and writer may
+  // still inspect the live surface on every pass.
+  const decisions = t.mock.method(x.engine, "recordDecision");
+  const state = x.engine.stateFor(x.agent);
+  const reads = [];
+  const events = x.session.snapshotEvents().map(event => {
+    if (event.type !== "assistant/message") return event;
+    const data = {
+      ...event.data,
+      get message() {
+        reads.push(state.localCutCount ?? 0);
+        return event.data.message;
+      },
+    };
+    return { ...event, data };
+  });
+  const finish = () => x.engine.finishTurn(x.agent, events, { skipCapture: true });
+  assert.equal(await finish(), true);
+  assert.equal(decisions.mock.calls.at(-1).arguments[1].reason, "below-min-tokens");
+  assert.deepEqual(reads, []);
+
+  x.engine.liveConfig = { ...x.engine.liveConfig, minTokens: 20000, keepRoundTokens: 150000 };
+  assert.equal(await finish(), true);
+  assert.equal(decisions.mock.calls.at(-1).arguments[1].reason, "keep-round-tokens");
+  assert.deepEqual(reads, []);
+
+  x.engine.liveConfig = { ...x.engine.liveConfig, keepRoundTokens: 32000 };
+  assert.equal(await finish(), true);
+  assert.equal(state.localCutCount, 2);
+  assert.ok(reads.length > 0 && reads.every(count => count === 0));
+});
+
 test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
   async function run(t, {
     floor = 2000, window = 256000, projected, route = "fixture", config = {}, shortTail = false,
@@ -1688,6 +1775,76 @@ test("hybrid: schedule low-gain turn-end batches (#133)", async (t) => {
   ]) await t.test(name, async (t) => {
     assert.equal((await run(t, options)).cuts.length, 1);
   });
+});
+
+test("#250: a local cut preserves typed assistant sources for host projection, not shadow text", async t => {
+  const x = await setup(t, { engineMode: "local", firstStepPrefix: true, stageFold: false });
+  delete x.engine.engineFor; // Use the configured local route rather than the cloud fixture.
+  const provider = "local-qwen", model = "Qwen4-35B-A3B";
+  Object.assign(x.agent.options, { provider, model });
+  x.begin();
+  for (let i = 0; i < 16; i++) {
+    if (i % 2) x.agent.options.replayState = {
+      response: { kind: "pi-ai", version: 2, api: "openai-completions", provider, model,
+        stopReason: "toolUse", responseId: "fixture-private-" + i },
+      blocks: [{ type: "tool-call" }],
+    };
+    else delete x.agent.options.replayState;
+    x.round("local" + i);
+  }
+  x.end();
+  x.capture();
+  const before = x.meter.measure(x.session).totalTokens;
+  x.notice({ messages: x.session.deriveMessages(), contextWindow: before + 2400, maxTokens: 0 });
+  const originals = new Map(x.session.deriveMessages().filter(m => m.role === "assistant").map(m => [m.id, m]));
+  const adapter = {};
+  const runtime = Object.assign(Object.create(LlmRuntime.prototype), { adapters: new Map([[provider, { adapter }]]) });
+  const summarize = x.engine.summarize.bind(x.engine);
+  let checked = false;
+  x.engine.summarize = async (input, ...rest) => {
+    assert.ok(input.liveCompact);
+    // Exercise the real DSH history filter without a transport or model call.
+    const { messages } = runtime.forAdapter({ messages: input.messages }, adapter);
+    const replies = messages.filter(m => m.role === "assistant");
+    assert.ok(replies.some(m => m.source.replayState) && replies.some(m => !m.source.replayState));
+    for (const reply of replies) assert.deepEqual(reply, originals.get(reply.id));
+    checked = true;
+    return summarize(input, ...rest);
+  };
+  await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
+  assert.ok(checked);
+  assert.ok(x.meter.measure(x.session).totalTokens < before);
+  const card = x.session.snapshotEvents().find(e => e.data?.source?.kind === "spine-checkpoint");
+  assert.ok(card);
+  assert.doesNotMatch(JSON.stringify(card.data), /fixture-private-/);
+  const archive = join(sessionDir(shadowDirectory(), x.session.id), card.data.source.backupName);
+  const body = fs.readFileSync(archive, "utf8");
+  assert.match(body, /healthy response/);
+  assert.doesNotMatch(body, /fixture-private-/);
+});
+
+test("#250: refuse an untyped historical assistant before starting the L2 backup", async t => {
+  const x = await setup(t, { engineMode: "local", billingMode: "local", stageFold: false });
+  delete x.engine.engineFor;
+  x.begin();
+  for (let i = 0; i < 16; i++) x.round("missing" + i);
+  x.end();
+  x.capture();
+  const before = x.session.seq;
+  const total = x.meter.measure(x.session).totalTokens;
+  x.notice({ contextWindow: total + 2400, maxTokens: 0 });
+  const decisions = t.mock.method(x.engine, "recordDecision");
+  const summarize = t.mock.method(x.engine, "summarize");
+  const original = x.session.eventAt.bind(x.session);
+  t.mock.method(x.session, "eventAt", seq => {
+    const event = original(seq);
+    if (event?.type !== "assistant/message") return event;
+    return { ...event, data: { ...event.data, message: { ...event.data.message, source: undefined } } };
+  });
+  await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
+  assert.ok(decisions.mock.calls.some(c => c.arguments[1].reason === "missing-assistant-source"));
+  assert.equal(summarize.mock.callCount(), 0);
+  assert.equal(x.session.seq, before);
 });
 
 test("hybrid: local cut references the exact archive and raw call", async (t) => {

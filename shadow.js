@@ -561,6 +561,13 @@ export function isShadowRootOwned() {
   return Boolean(rotationScope?.guard?.owned === true);
 }
 
+// A root lock also permits synchronous re-entry. Count capacity-bearing
+// writes only for the lifetime of a batch's lock, never across admissions.
+export function shadowBatchWriteCount() {
+  if (!isShadowRootOwned() || !rotationScope.identity) return null;
+  return rotationScope.batchWrites ??= 0;
+}
+
 // Synchronous and reentrant only within this module's current root transaction.
 // Different module instances/workers have different random owner tokens and use
 // the same filesystem lock, even when they share a PID or a path alias.
@@ -1205,11 +1212,15 @@ function clearStrandedWxiByPathInode(file, inodeIdentity) {
 
 function forEachRawPinBus(visit) {
   const list = globalThis[RAW_PIN_BUS_ALL_SYMBOL];
+  // A visitor can re-enter recovery and prune this same registry. Finish
+  // collecting live buffers before invoking it, preserving newest-first order.
+  const live = [];
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const buffer = list[i].deref();
-    if (buffer) visit(new BigInt64Array(buffer));
+    if (buffer) live.push(buffer);
     else list.splice(i, 1);
   }
+  for (const buffer of live) visit(new BigInt64Array(buffer));
 }
 
 function installWorkerExitHook() {
@@ -4085,17 +4096,34 @@ export function verifyWindowsSddlDacl(sddlText, userSid, kind) {
   return { ok: true };
 }
 
-function runWindowsIcaclsAcl({ canonical, kind, sid, env, execFile }) {
+// An inherited DACL is never proof of protection. Recognize only the
+// normal inherited shape to decide whether to try a native grant.
+function inheritedShadowDacl(sddl, kind, allow) {
+  const dacl = sddl.trim().split(/\r?\n/).at(-1);
+  if (!dacl.startsWith("D:AI(")) return false;
+  const expected = new Set(allow);
+  const flags = kind === "dir" ? "OICIID" : "ID";
+  for (const ace of dacl.slice(4).split(/(?=\()/)) {
+    const match = /^\(A;([A-Z]+);FA;;;([A-Z0-9-]+)\)$/.exec(ace);
+    if (!match || match[1] !== flags || !expected.delete(normalizeSddlSid(match[2]))) return false;
+  }
+  return expected.size === 0;
+}
+
+function runWindowsIcaclsAcl({ canonical, kind, sid, env, execFile, probe = false }) {
   const icaclsPath = win32Tool("icacls.exe", env);
   const plan = shadowAccessPlan("win32", sid, kind);
   const grantSuffix = kind === "dir" ? ":(OI)(CI)F" : ":F";
   const opts = { env, encoding: "utf8", stdio: "pipe", windowsHide: true, timeout: 15000, maxBuffer: 65536 };
-  const saveAndVerify = () => {
+  const saveAndVerify = (preflight = false) => {
     const verifyFile = join(tmpdir(), `dsh-shadow-acl-verify-${randomBytes(8).toString("hex")}.sddl`);
     try {
       execFile(icaclsPath, [canonical, "/save", verifyFile], opts);
       const sddl = decodeWindowsSddl(readFileSync(verifyFile));
       const verdict = verifyWindowsSddlDacl(sddl, sid, kind);
+      if (preflight && !verdict.ok && inheritedShadowDacl(sddl, kind, plan.allow)) {
+        return { ok: false, inherited: true };
+      }
       if (verdict.ok || !sddl.includes(";;;LA)") || !/^S-1-5-21-\d+-\d+-\d+-500$/.test(sid)) return verdict;
 
       // icacls can serialize the local Administrator as LA. A domain account
@@ -4112,6 +4140,14 @@ function runWindowsIcaclsAcl({ canonical, kind, sid, env, execFile }) {
       try { unlinkSync(verifyFile); } catch {}
     }
   };
+  // Only timed worker reads probe first. Let PowerShell handle unavailable
+  // scratch storage or legacy ACLs before attempting any changes.
+  if (probe) {
+    let current;
+    try { current = saveAndVerify(true); } catch { return false; }
+    if (current.ok) return true;
+    if (!current.inherited) return false;
+  }
   const grantArgs = [canonical, "/inheritance:r"];
   for (const allowSid of plan.allow) grantArgs.push("/grant:r", `*${allowSid}${grantSuffix}`);
   execFile(icaclsPath, grantArgs, opts);
@@ -4137,6 +4173,7 @@ function runWindowsIcaclsAcl({ canonical, kind, sid, env, execFile }) {
   if (!verdict.ok) {
     throw new Error(`spine: shadow icacls DACL verification failed (${verdict.reason})`);
   }
+  return true;
 }
 
 export function defaultShadowAccessRunner({
@@ -4147,6 +4184,7 @@ export function defaultShadowAccessRunner({
   env = process.env,
   allowSharedFileDisplacement = false,
   rawParentId,
+  preferIcacls = false,
 } = {}) {
   if (platform !== "win32") {
     const plan = shadowAccessPlan(platform);
@@ -4252,16 +4290,20 @@ export function defaultShadowAccessRunner({
       DSH_SHADOW_ACL_KIND: kind,
       DSH_SHADOW_ACL_SID: sid,
     });
-    const preferIcacls = windowsAclUseIcacls ||
-      String(env?.SPINE_WINDOWS_ACL_ENGINE ?? "").trim().toLowerCase() === "icacls";
-    if (preferIcacls) {
+    const engine = envValue(env, "SPINE_WINDOWS_ACL_ENGINE").toLowerCase();
+    const requireIcacls = windowsAclUseIcacls || engine === "icacls";
+    let nativeVerified = false;
+    if (requireIcacls || (preferIcacls && !engine)) {
       try {
-        runWindowsIcaclsAcl({ canonical: aclPath, kind, sid, env, execFile });
+        nativeVerified = runWindowsIcaclsAcl({
+          canonical: aclPath, kind, sid, env, execFile, probe: !requireIcacls,
+        });
       } catch (execError) {
         execError.__shadowAclExecFailed = true;
         throw execError;
       }
-    } else {
+    }
+    if (!nativeVerified) {
       let result;
       try {
         result = execFile(
@@ -4330,6 +4372,7 @@ export function tightenShadow(path, kind = "dir", access = {}) {
     env: access.env,
     allowSharedFileDisplacement: access.allowSharedFileDisplacement === true,
     rawParentId: access.rawParentId,
+    preferIcacls: access.preferIcacls === true,
   }));
 
   try {
@@ -4632,8 +4675,10 @@ function writeShadowFileLocked(file, body, access, { exclusive, noLinklessFallba
     rememberShadowParent(dir);
     // Full replacement bytes are a conservative charge, even for overwrites,
     // partial writes and failed cleanup. Metadata/owner/stats are not capacity.
-    if (shadowUsage && basename(file) !== DECISIONS_NAME && isPluginShadowName(basename(file))) {
-      shadowUsage.bytes += typeof body === "string" ? Buffer.byteLength(body, "utf8") : body.byteLength;
+    if ((shadowUsage || rotationScope.batchWrites !== undefined) &&
+        basename(file) !== DECISIONS_NAME && isPluginShadowName(basename(file))) {
+      if (rotationScope.batchWrites !== undefined) rotationScope.batchWrites++;
+      if (shadowUsage) shadowUsage.bytes += typeof body === "string" ? Buffer.byteLength(body, "utf8") : body.byteLength;
     }
     write(fd, body);
     fsyncSync(fd);
@@ -5433,7 +5478,7 @@ function retiredSibling(file, current, alive, index, recoveredOwner) {
 function rotateShadowLocked({
   incomingBytes, protectPath, protectPaths = [], sessionKey, cap, allowOversize = true,
   protectCurrentRawSince, protectCurrentRawAfterSeq, protectCurrentRawPinRing,
-  protectCurrentRawPinBusId, keepLegacyCuts = false, access = {},
+  protectCurrentRawPinBusId, keepLegacyCuts = false, keepCurrentRaw = false, access = {},
   unlink = unlinkSync, alive = processAlive, readdir = readdirSync, stat = statSync,
   now = () => performance.now(),
 }, decisionClaim) {
@@ -5605,7 +5650,7 @@ function rotateShadowLocked({
       // queued save can never delete a freshly flushed cut or late raw reuse.
       if (checkPinRing && isBackupTouchedSinceCursor(sessionPath, file.name, protectCurrentRawPinRing, protectCurrentRawPinBusId)) return;
       if (file.name.startsWith("raw-")) {
-        if (sharedOverlap) return;
+        if (sharedOverlap || keepCurrentRaw) return;
         if (rawPinnedByLedger(pinState, file.name, protectCurrentRawAfterSeq, sessionPath)) return;
         if (Number.isFinite(protectCurrentRawSince) &&
             (!Number.isFinite(file.mtimeMs) || file.mtimeMs >= protectCurrentRawSince)) return;

@@ -80,9 +80,12 @@ jobs:
           {
             echo "## Live Compact SQLite $TAG（个人分支）"
             echo ""
-            echo "基于上游 [Tranquillitatis-Lab/dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) 1.4.0，感谢 MerkyorLynn 及上游贡献者。"
+            echo "基于上游 [Tranquillitatis-Lab/dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) 1.4.2，感谢 MerkyorLynn 及上游贡献者。"
             echo ""
             echo "这是针对我个人项目「同一 Host 多个超长会话、历史 pin 日志小文件反复全扫导致 Host 卡顿」的存储优化分支：工具原文、元数据、保护记录和补录游标存入 SQLite，个人增强功能默认关闭。这是个人使用场景的个案优化，不能代表上游在一般场景存在问题。"
+            echo ""
+            echo "### 10.4.6 同步上游 v1.4.2"
+            echo "修复自定义路由未指定 maxTokens 时的压缩收益判断、DeepSeek V4 别名和不完整费率识别，防止超大备份覆盖旧档。保留 SQLite 批量事务与精准回读，支持 DSH 0.4.1-alpha.1。"
             echo ""
             echo "### 10.4.5 同步上游 v1.4.0"
             echo "支持 L3 优先折叠、L2 高压回退、计费模式和可用窗口上限。保留 SQLite 归档及精准查询，修复超限告警、失败 JSON 预览和长行回读。"

@@ -271,7 +271,7 @@ test("guarded prune does not trust a replacement raw/meta pair over the first ca
   assert.equal(h.pruneCalls, 0);
 });
 
-test("recovery reads exact visible IDs, never enumerates backups or recaptures skipped history", (t) => {
+test("recovery reads exact visible IDs, never enumerates backups or recaptures skipped history", async (t) => {
   const h = runtime(t);
   const f = h.use(fixture());
   const first = h.engine().engine;
@@ -288,8 +288,11 @@ test("recovery reads exact visible IDs, never enumerates backups or recaptures s
   const readMock = t.mock.method(fs, "readFileSync", (file, ...args) => { reads.push(String(file)); return read(file, ...args); });
   const scanMock = t.mock.method(fs, "readdirSync", () => { throw new Error("backup enumeration forbidden"); });
   syncBuiltinESMExports();
-  try { engine.captureSession(f.session); }
-  finally { readMock.mock.restore(); scanMock.mock.restore(); syncBuiltinESMExports(); }
+  try {
+    // Sibling test workers can touch tmpdir during both read attempts.
+    // Keep the session and shadow root checks real, as in the restart test.
+    await withRecoveryClock(t, sessionDir(h.root, f.session.id), "short-0", 0, () => engine.captureSession(f.session));
+  } finally { readMock.mock.restore(); scanMock.mock.restore(); syncBuiltinESMExports(); }
   assert.equal(captures, 0);
   assert.equal(reads.some((path) => path.includes(rawName("long"))), false);
   for (const id of ["short-0", "short-1", "short-2"]) {
@@ -427,11 +430,13 @@ test("a stale cursor recaptures three results and restores valid older visible b
   const capture = engine.captureOne.bind(engine);
   engine.captureOne = (session, event) => { captured.push(event.data.message.toolCallId); return capture(session, event); };
   engine.ensurePruneGuard();
-  ctx.toolResultPruner.pruneSession(f.session);
-  assert.deepEqual(captured, ["short-0", "short-1", "short-2"]);
-  assert.equal(h.pruneCalls, 1);
-  assert.equal(engine.rawSeen.get(engine.rawKey(f.session, "long"))?.ok, true);
-  await engine.finishTurn(f.agent());
+  await withRecoveryClock(t, sessionDir(h.root, f.session.id), "long", 0, async () => {
+    ctx.toolResultPruner.pruneSession(f.session);
+    assert.deepEqual(captured, ["short-0", "short-1", "short-2"]);
+    assert.equal(h.pruneCalls, 1);
+    assert.equal(engine.rawSeen.get(engine.rawKey(f.session, "long"))?.ok, true);
+    await engine.finishTurn(f.agent());
+  });
   assert.equal(f.summaries().length, 1);
 });
 

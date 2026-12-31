@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { LlmAdapter, LlmRuntime, markAgentLoopRequest } from "@deepseek-ai/dsh-llm";
+import { LlmAdapter, LlmRuntime, createSystemMessage, markAgentLoopRequest } from "@deepseek-ai/dsh-llm";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -261,13 +261,27 @@ test("mapped IPv4 literals and exact local hostnames work with or without a URL 
     assert.equal(isLocalEndpointUrl(endpoint), false, endpoint);
 });
 
+test("#292 DeepSeek V4 aliases use the family card and incomplete host rates stay unlisted", () => {
+  for (const [model, rates] of [
+    ["deepseek-v4-flash-vision-exp", [0.15, 0.003, 0.6]],
+    ["deepseek-v4-pro-vision-exp", [0.66, 0.022, 1.98]],
+  ]) {
+    assert.equal(resolveBillingRegime({ model }), "known_cloud");
+    assert.deepEqual(resolvePriceRates(model), rates);
+  }
+  const cost = { input: 1, output: 5 };
+  assert.equal(resolveBillingRegime({ model: "unlisted", cost }), "unlisted_cloud");
+  assert.deepEqual(resolvePriceRates("unlisted", undefined, cost), UNLISTED_CLOUD_RATES);
+});
+
 test("billing precedence, zero price cards and nonzero output-free host rates", () => {
   const local = { ...cloud, baseUrl: "http://127.0.0.1:11434/v1" };
   const zero = { input: 0, output: 0 };
   assert.ok(isZeroCostCard(zero));
   assert.equal(isZeroCostCard({ ...zero, cacheRead: 1 }), false);
   assert.equal(resolveBillingRegime({ ...local, billingMode: "metered" }), "unlisted_cloud");
-  assert.equal(resolveBillingRegime({ ...local, cost: { input: 1 } }), "local");
+  assert.equal(resolveBillingRegime({ ...local, cost: { input: 1 } }), "unlisted_cloud");
+  assert.equal(resolveBillingRegime({ ...local, cost: { input: 1, cacheRead: 0.05, output: 5 } }), "known_cloud");
   assert.equal(resolveBillingRegime({ ...local, cost: zero, explicitRates: [2, 1, 3] }), "local");
   assert.equal(resolveBillingRegime({ ...local, billingMode: "metered", cost: zero, explicitRates: [2, 1, 3] }), "known_cloud");
   assert.deepEqual(resolvePriceRates("gpt-5.4", [2, 1, 3], zero), LOCAL_COMPUTE_RATES);
@@ -285,30 +299,64 @@ test("billing precedence, zero price cards and nonzero output-free host rates", 
     assert.throws(() => resolvePriceRates("any", p), /Invalid priceRates/);
 });
 
+test("#288 auto billing distinguishes models behind the same loopback proxy", async t => {
+  const baseURL = "http://127.0.0.1:3425/v1";
+  const cost = { input: 2, cacheRead: 0.2, output: 5 };
+  const route = { baseURL, billingMode: "auto", model: "Qwen4" };
+  assert.equal(resolveBillingRegime(route), "local");
+  assert.equal(resolveBillingRegime({ ...route, cost: { input: 0, output: 0 } }), "local");
+  assert.equal(resolveBillingRegime({ ...route, model: "gpt-5.4" }), "local");
+  for (const host of ["localhost", "192.168.1.8", "10.1.2.3"])
+    assert.equal(resolveBillingRegime({ ...route, baseURL: "http://" + host, priceRates: [2, 0.2, 5] }), "known_cloud");
+  for (const endpoint of ["unix:/tmp/llm.sock", "socket://model", "http://ollama", "http://vllm", "http://lmstudio"])
+    assert.equal(resolveBillingRegime({ ...route, endpoint, cost }), "local");
+
+  const x = await setup(t, { ...defaults, engineMode: "auto", billingMode: "auto", minTokens: 20000 });
+  delete x.engine.engineFor;
+  Object.assign(x.agent.options, { baseURL, model: "deepseek-v4.1-flash", cost, contextWindow: 200000 });
+  x.begin();
+  x.notice();
+  const c = x.controller();
+  assert.equal(c.regime, "known_cloud");
+  c.refreshPreset(x.agent);
+  assert.equal(c.regime, "known_cloud");
+  assert.deepEqual(c.rates, [2, 0.2, 5]);
+  x.round("proxy");
+  x.end();
+  const measure = x.meter.measure.bind(x.meter);
+  t.mock.method(x.meter, "measure", (...args) => ({ ...measure(...args), totalTokens: 48000 }));
+  const decisions = t.mock.method(x.engine, "recordDecision");
+  await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
+  const row = decisions.mock.calls.map(call => call.arguments[1]).find(r => r.phase === "engine");
+  assert.equal(row.source, "address");
+  assert.equal(row.billingRegime, c.regime);
+  assert.equal(row.cacheEconomicsActive, true);
+});
+
+const priced = { priceRates: [2, 0.2, 5], cost: { input: 2, cacheRead: 0.2, output: 5 } };
 for (const [signal, route, billingMode = "auto", engineMode, profile] of [
-  ["zero card", { cost: { input: 0, cacheRead: 0, output: 0 } }],
+  ["zero card", { ...priced, cost: { input: 0, cacheRead: 0, output: 0 } }],
   ["loopback", { baseURL: "http://127.0.0.1:11434/v1" }],
   ["private endpoint", { endpoint: "http://192.168.1.8/v1" }],
   ["configured baseURL", {}, "auto", "cloud", { baseURL: "http://127.0.0.1:11434/v1" }],
   ["configured baseUrl", {}, "auto", "cloud", { baseUrl: "http://192.168.1.8/v1" }],
   ["configured endpoint", {}, "auto", "cloud", { endpoint: "http://[::ffff:10.1.2.3]:8080" }],
-  ["configured url", {}, "auto", "cloud", { url: "http://lmstudio:1234/v1" }],
-  ["automatic configured hostname", {}, "auto", "auto", { endpoint: "http://ollama:11434/v1" }],
+  ["configured url", priced, "auto", "cloud", { url: "http://lmstudio:1234/v1" }],
+  ["automatic configured hostname", priced, "auto", "auto", { endpoint: "http://ollama:11434/v1" }],
   ["automatic mapped loopback", {}, "auto", "auto", { baseUrl: "http://[::ffff:7f00:1]/v1" }],
   ["mapped request URL", { url: "http://[::ffff:127.0.0.1]/v1" }],
-  ["local provider", { provider: "ollama" }],
-  ["local engine", { transport: "cloud" }],
-  ["explicit local", {}, "local"],
-  ["flat rate", {}, "flat"],
-]) test("48K never starts maintenance with positive catalog and explicit rates plus " + signal, async t => {
+  ["local provider", { ...priced, provider: "ollama" }],
+  ["local engine", { ...priced, transport: "cloud" }],
+  ["explicit local", priced, "local"],
+  ["flat rate", priced, "flat"],
+]) test("48K preserves local KV with a catalog price plus " + signal, async t => {
   const x = await setup(t, { ...defaults, billingMode, engineMode });
   if (profile) {
     delete x.engine.engineFor;
     x.engine.providerLayers = () => [{ override: { providers: { fixture: profile } } }];
   }
   if (signal === "local engine") x.engine.engineFor = () => ({ engine: "local", source: "config" });
-  Object.assign(x.agent.options, { contextWindow: 200000, maxTokens: 16384,
-    priceRates: [2, 0.2, 5], cost: { input: 2, cacheRead: 0.2, output: 5 }, ...route });
+  Object.assign(x.agent.options, { contextWindow: 200000, maxTokens: 16384, ...route });
   const measure = x.meter.measure.bind(x.meter);
   t.mock.method(x.meter, "measure", (...args) => ({ ...measure(...args), totalTokens: 48000 }));
   const driver = t.mock.method(x.engine, "runDriverMaintenance");
@@ -347,7 +395,7 @@ for (const [name, route, penroPreset] of [
 ]) test("40-turn 3D modeling replay preserves local KV until urgent pressure: " + name, async t => {
   const x = await setup(t, { auto: true, thresholdRatio: 0.95, headroomTokens: 16384,
     penroPreset, billingMode: name === "flat" ? "flat" : "auto" });
-  Object.assign(x.agent.options, { ...route, priceRates: [2, 0.2, 5], maxTokens: 16384, contextWindow: 262144 });
+  Object.assign(x.agent.options, { ...(name === "loopback" ? {} : priced), ...route, maxTokens: 16384, contextWindow: 262144 });
   const measure = x.meter.measure.bind(x.meter);
   let tokens = 0, notices = 0;
   // Deterministic prompt anchors include the host's growing scene and attachments.
@@ -421,6 +469,40 @@ test("35,651 tokens at turn three never pays for routine L3 on a 1M route", () =
     assert.ok(rents(p).every((value, i) => value > before[i]));
   }
   assert.equal(computeFixedCompactionCost(UNLISTED_CLOUD_RATES, 1, 0, 1, 1), 119);
+});
+
+test("unreported cache reads keep pressure but do not change unlisted-route feedback", async () => {
+  const { default: Engine } = await host(true);
+  const { controller: c, agent } = firstRequest(Engine, defaults, { contextWindow: 1048576 });
+  const observe = (usage, interrupted = false, source = cloud) => c.observe({ type: "assistant/message",
+    data: { usage, message: { source, content: [] }, interrupted } }, agent.session);
+  const prompt = { inputTokens: 59200, outputTokens: 100 };
+  const status = () => [c.policy.settings.lambda, c.observedRequests, c.consecutiveUncachedRequests];
+  for (const extra of [{}, { totalTokens: 63000 }, { totalTokens: 59301, cacheReadTokens: 0 }]) {
+    observe({ ...prompt, ...extra });
+    assert.deepEqual(status(), [2, 0, 0]);
+    assert.equal(c.latest, 59200);
+  }
+  // A reconciling total may stand in for the omitted zero.
+  observe({ ...prompt, totalTokens: 59300 });
+  observe({ ...prompt, cacheWriteTokens: 50, totalTokens: 59350 });
+  observe({ ...prompt, cacheReadTokens: 0 });
+  assert.deepEqual(status(), [3, 3, 3]);
+  for (const bad of [{ ...prompt, totalTokens: 59300, cacheReadTokens: 1 },
+    { ...prompt, cacheReadTokens: 0.5 }, { ...prompt, cacheReadTokens: -1 },
+    { ...prompt, cacheReadTokens: "1" }, { ...prompt, cacheReadTokens: 1, cacheWriteTokens: -1 },
+    { inputTokens: Number.MAX_SAFE_INTEGER, cacheReadTokens: 1 },
+    { ...prompt, totalTokens: Number.MAX_SAFE_INTEGER + 1 }, { totalTokens: 59200 }]) {
+    observe(bad);
+    assert.deepEqual(status(), [3, 3, 3]);
+  }
+  const hit = { ...prompt, cacheReadTokens: 2, totalTokens: 59302 };
+  observe(hit, true);
+  observe(hit, false, { ...cloud, model: "another" });
+  assert.deepEqual(status(), [3, 3, 3]);
+  observe(hit);
+  assert.deepEqual(status(), [2, 4, 0]);
+  assert.equal(c.observedCacheRead, 2);
 });
 
 test("uncached escalation counts only large prompts on the active unlisted route", async () => {
@@ -831,10 +913,10 @@ async function batchFixture(t, urgent = false) {
 
 // Keep the host's actual pairing, table classifier and notice generation.
 // Pin the meter prices so the boundaries do not depend on tokenizer versions.
-function priceRounds(t, x, prices) {
+function priceRounds(t, x, prices, totalTokens = 48000) {
   const measured = x.meter.measure(x.session);
   const nodes = measured.nodes.map(n => ({ ...n, tokens: prices.has(n.seq) ? prices.get(n.seq) - 10 : 10 }));
-  t.mock.method(x.controller(), "measure", () => ({ ...measured, nodes, totalTokens: 48000 }));
+  t.mock.method(x.controller(), "measure", () => ({ ...measured, nodes, totalTokens }));
   assert.equal(minEconomicRelief(x.controller().policy.cfg.usableWindow), 12000);
 }
 
@@ -863,15 +945,29 @@ for (const penroPreset of ["latest", "experimental"]) {
     assert.ok(!d.authorizedIds.includes(protectedGroup.id));
   });
 
-  for (const [prices, offered] of [
-    [[2170, 2170, 2170, 2170, 21000], false],
+  for (const [prices, start, tail = 0, fit = MAX_ECON_FOLD_CHANGES, cacheWriteMultiplier = 1] of [
+    // Four small blocks cannot borrow the fifth one's relief. It must be
+    // explicitly listed instead, displacing the first one from the grant.
+    [[2170, 2170, 2170, 2170, 21000], 1],
+    [Array(7).fill(2170), null],
+    // The first four clear 12K, but rewriting a hidden 80K alone takes
+    // more than 30 cached reads to pay back. An earlier 80K is not a suffix.
+    [[4000, 4000, 4000, 4000, 80000], 1],
+    [[80000, 4000, 4000, 4000, 4000], 0],
+    [Array(8).fill(4000), null, 50000],
+    [[4000, 4000, 4000, 4000, 20000], 0],
+    [[4000, 4000, 4000, 4000, 20000], 1, 0, 4, 2],
+    // Trimming a long notice puts 80K back in the suffix. Recheck the
+    // visible three, and never grant even a single over-budget notice.
+    [[5000, 5000, 5000, 80000], 1, 0, 3],
+    [[17000], null, 0, 0],
     // Both four-range totals give 12K net when priced as one checkpoint.
     // Separate rounding leaves 11,999 in the first case and 12,000 in the second.
-    [[3258, 3258, 3258, 3270], false],
-    [[3261, 3261, 3261, 3261], true],
-  ]) test(penroPreset + " prices the final routine ranges individually " + prices.join("/"), async t => {
+    [[3258, 3258, 3258, 3270], null],
+    [[3261, 3261, 3261, 3261], 0],
+  ]) test(penroPreset + " prices the final routine ranges individually " + prices.join("/") + " write x" + cacheWriteMultiplier, async t => {
     const x = await setup(t, { penroPreset });
-    const opts = { priceRates: [1, 1, 1], contextWindow: 200000 };
+    const opts = { priceRates: [1, 1, 1], contextWindow: 200000, cacheWriteMultiplier };
     const costs = new Map();
     for (const [i, tokens] of prices.entries()) {
       x.begin("phase " + i);
@@ -880,17 +976,105 @@ for (const penroPreset of ["latest", "experimental"]) {
       x.end();
     }
     x.begin("continue");
+    if (tail) costs.set(x.round("latest", "retained").seq, tail);
     const c = x.controller();
-    priceRounds(t, x, costs);
+    priceRounds(t, x, costs, Math.max(48000, prices.reduce((n, v) => n + v, tail + 2600)));
+    if (fit < MAX_ECON_FOLD_CHANGES)
+      t.mock.method(c, "estimate", text => (text.match(/ tokens, work/g) ?? []).length > fit ? 801 : 800);
     c.policy.rentDone = 1e9;
     const decide = t.mock.method(c.policy, "decide");
     const request = x.notice(opts);
-    assert.equal(decide.mock.calls.at(-1).result.mode, "done");
-    assert.equal(request.messages.length, offered ? 1 : 0);
-    assert.equal(c.grant?.spans.size ?? 0, offered ? MAX_ECON_FOLD_CHANGES : 0);
-    if (!offered) assert.ok(c.policy.rentDone >= 1e9);
+    assert.equal(decide.mock.callCount(), 1);
+    const d = decide.mock.calls[0].result;
+    assert.equal(d.mode, "done");
+    assert.equal(request.messages.length, start === null ? 0 : 1);
+    if (start === null) {
+      assert.equal(c.grant, null);
+      assert.ok(c.policy.rentDone >= 1e9);
+      return;
+    }
+    const expected = d.candidateIds.slice(start, start + fit);
+    assert.equal(expected.length, fit);
+    assert.deepEqual([...c.grant.spans.keys()], expected);
+    assert.deepEqual(c.grant.decision.authorizedIds, expected);
+    assert.deepEqual(c.grant.decision.authorizedWorkIds, expected);
+    for (const id of d.candidateIds) assert.equal(c.grant.notice.includes(id), expected.includes(id));
+    assert.ok(c.estimate(c.grant.notice) <= 800);
+    assert.equal(c.policy.rentDone, 0);
   });
 }
+
+for (const [position, count, split, shown] of [
+  ["prefix", 4, 0, 4], ["middle", 5, 2, 3], ["tail", 4, 4, 0],
+]) test("routine window prices retained system updates in the " + position, async t => {
+  const x = await setup(t, { localCut: false });
+  const opts = { priceRates: [1, 0.1, 5], contextWindow: 200000 };
+  const work = [], system = [];
+  function sections() {
+    for (let j = 0; j < 2; j++) {
+      const step = x.nextStep();
+      x.append("step/start", step);
+      const message = createSystemMessage("system change\n".repeat(8500));
+      system.push(x.append("system/message", { ...step, message }, { surfaceOp: "append" }).seq);
+      x.append("step/end", step);
+    }
+  }
+  for (let i = 0; i < count; i++) {
+    x.begin("phase " + i);
+    if (!i) x.notice(opts);
+    if (i === split) sections();
+    work.push(x.round("work" + i, "INFO healthy response\n".repeat(900)).seq);
+    x.end();
+  }
+  x.begin("continue");
+  if (split === count) sections();
+  const c = x.controller();
+  const prices = c.measure(x.session).nodes.filter(n => system.includes(n.seq));
+  assert.ok(prices.reduce((sum, n) => sum + n.tokens, 0) > 50000);
+  for (let i = 0; i < 20 && !x.notice(opts).messages.length; i++) x.round("carry" + i, "ok");
+  // A prefix is not rewritten. Crossing both updates cannot pay back,
+  // but three full ranges after the updates still clear the relief floor.
+  if (!shown) return assert.equal(c.grant, null);
+  assert.equal(c.grant.decision.mode, "done");
+  assert.equal(c.grant.decision.urgent, false);
+  assert.equal(c.grant.spans.size, shown);
+  const selected = [...c.grant.spans.values()].flatMap(seqs => seqs.split(",").map(Number));
+  assert.deepEqual(work.filter(seq => selected.includes(seq)), work.slice(-shown));
+  assert.ok(!system.some(seq => selected.includes(seq)));
+});
+
+test("a shifted routine window earns its own rent and retries only the listed ranges", async t => {
+  const x = await setup(t);
+  const opts = { priceRates: [1, 0.1, 5], contextWindow: 200000 };
+  const costs = new Map();
+  for (let i = 0; i < 5; i++) {
+    x.begin("phase " + i);
+    if (!i) x.notice(opts);
+    costs.set(x.round("work" + i, "facts\n".repeat(1300)).seq, i === 4 ? 80000 : 4000);
+    x.end();
+  }
+  x.begin("continue");
+  costs.set(x.round("latest", "retained").seq, 2350);
+  const c = x.controller();
+  priceRounds(t, x, costs, 98600);
+  for (let step = 1; step <= 2; step++) {
+    assert.equal(x.notice(opts).messages.length, 0);
+    assert.equal(c.policy.rentDone, step * 91500);
+    x.round("extra" + step, "ok");
+  }
+  assert.equal(x.notice(opts).messages.length, 1);
+  const original = c.grant;
+  const [hidden, ...listed] = original.decision.inventory.completedNodes.map(g => g.id);
+  assert.deepEqual([...original.allowed], listed);
+  const outer = outerCall(x);
+  await assert.rejects(x.context({ action: "fold", changes: [{ start_id: hidden, text: "skip" }] }, outer.exec),
+    /Protected or stale range/);
+  outer.finish();
+  assert.equal(x.notice(opts).messages.length, 1);
+  assert.ok(c.grant.retry);
+  assert.deepEqual([...c.grant.allowed], listed);
+  assert.deepEqual(c.grant.spans, original.spans);
+});
 
 test("hidden ranges cannot pay the minimum relief of a truncated economic offer", async t => {
   const x = await setup(t);

@@ -3,7 +3,7 @@ import test from "node:test";
 import { createAssistantMessage, createToolResultMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
 import { archive } from "../penro-vault.js";
 import { bindStats, restoreStats } from "../penro-history.js";
-import { controlStatus } from "../penro-controls.js";
+import { changeControls, controlStatus } from "../penro-controls.js";
 import { outerCall, persist, setup } from "./helpers/hybrid.mjs";
 
 const urgent = { contextWindow: 3000 };
@@ -141,6 +141,45 @@ for (const full of [true, false]) test(`archive ${full ? "full" : "unavailable"}
   prompt(x);
 });
 
+for (const [pause, resume] of [["freeze", "unfreeze"], ["disable", "enable"]]) {
+  test(`a turn starting during ${pause} clears only the turn's rejection limit`, async t => {
+    const x = await fixture(t);
+    t.after(x.ctx.sessions.enter(x.session));
+    x.ctx.sessions.announce(x.session);
+    const reject = async () => {
+      prompt(x);
+      const call = outerCall(x);
+      await assert.rejects(x.context({ action: "fold", changes: [] }, call.exec), /Expected 1–8 changes/);
+      call.finish();
+    };
+    await reject();
+    await reject();
+    const c = x.controller();
+    const toggle = action => changeControls(c.state, x.agent, action);
+    toggle(pause);
+    toggle(resume);
+    assert.equal(x.notice(urgent).messages.length, 0);
+    assert.deepEqual([c.foldPausedForTurn, c.turnFoldRejections], [true, 2]);
+
+    const crossTurn = () => {
+      toggle(pause);
+      x.end();
+      x.begin("next request");
+      assert.equal(x.notice(urgent).messages.length, 0);
+      toggle(resume);
+      assert.deepEqual([c.foldPausedForTurn, c.turnFoldRejections], [false, 0]);
+    };
+    crossTurn();
+    assert.equal(c.consecutiveFoldRejections, 2);
+    await reject();
+    const deadline = c.foldCooldownUntilStep;
+    assert.equal(deadline, c.deadlineStep + 16);
+    crossTurn();
+    assert.equal(c.foldCooldownUntilStep, deadline);
+    assert.equal(x.notice(urgent).messages.length, 0);
+  });
+}
+
 test("cross-turn rejection cooldown expires at the exact step and caps at 32", async (t) => {
   const x = await fixture(t);
   for (const [index, delay] of [0, 0, 16, 24, 32, 32].entries()) {
@@ -185,6 +224,54 @@ for (const limit of [8, 4]) test(`only the ${limit} displayed ranges are authori
   await assert.rejects(x.context({ action: "fold", changes: [change(matches[limit].id)] }, outer.exec),
     /Protected or stale range/);
   outer.finish();
+});
+
+test("#249 a CUA activity notice keeps a paused fold paused until the next user request", async t => {
+  const x = await fixture(t);
+  for (let i = 0; i < 2; i++) {
+    prompt(x);
+    const outer = outerCall(x);
+    await assert.rejects(x.context({ action: "fold", changes: [] }, outer.exec), /Expected 1–8/);
+    outer.finish();
+  }
+  const c = x.controller();
+  assert.equal(c.foldPausedForTurn, true);
+  const user = c.requestUser;
+  const content = [{ type: "text", text: "A user or an automated program interacted with a window" }];
+  const source = { kind: "cua-activity", form: "notice", summary: "Computer use activity update" };
+  const append = (source, parts = content) => x.append("user/message",
+    createUserMessage({ source, content: parts }), { surfaceOp: "append" });
+  for (let i = 0; i < 2; i++) {
+    append(source);
+    assert.equal(x.notice(urgent).messages.length, 0);
+    assert.equal(c.requestUser, user);
+    assert.equal(c.turnFoldRejections, 2);
+    assert.equal(c.foldPausedForTurn, true);
+  }
+  // Identical text from a person must still open a new turn.
+  append({ kind: "user" });
+  prompt(x);
+  assert.notEqual(c.requestUser, user);
+  assert.equal(c.turnFoldRejections, 0);
+  assert.equal(c.foldPausedForTurn, false);
+});
+
+test("#249 partial or extended CUA metadata does not preserve a fold grant", async t => {
+  const source = { kind: "cua-activity", form: "notice", summary: "Computer use activity update" };
+  const text = { type: "text", text: "status" };
+  for (const [candidate, content = [text]] of [
+    [{ kind: "cua-activity" }], [{ ...source, form: "snapshot" }],
+    [{ ...source, summary: "unexpected" }], [{ ...source, extra: true }],
+    [source, [text, text]], [source, [{ ...text, extra: true }]],
+  ]) {
+    const x = await fixture(t);
+    prompt(x);
+    const [id] = x.controller().grant.spans.keys();
+    x.append("user/message", createUserMessage({ source: candidate, content }), { surfaceOp: "append" });
+    const outer = outerCall(x);
+    await assert.rejects(x.context({ action: "fold", changes: [change(id)] }, outer.exec), /No current fold notice/);
+    outer.finish();
+  }
 });
 
 for (const kind of ["tool-jobs", "subagent-settled", "time-context", "progress-rules", "user"]) {

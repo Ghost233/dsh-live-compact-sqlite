@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createAssistantMessage, createToolResultMessage } from "@deepseek-ai/dsh-llm";
+import { createAssistantMessage, createToolResultMessage, createUserMessage } from "@deepseek-ai/dsh-llm";
 import * as sessions from "@deepseek-ai/dsh-session";
 import { setup, sessionLog } from "./helpers/hybrid.mjs";
 import { mountPtc } from "./helpers/ptc.mjs";
@@ -21,7 +21,7 @@ async function ptc(t) {
 
 async function runCode(x, code, { continueTurn = false } = {}) {
   const { append, tools, agent, signal } = x;
-  const log = { turn: 2, step: 1 };
+  const log = x.nextStep();
   const args = { code, description: "Review prior work" };
   const call = { type: "tool-call", id: "outer", name: "run_code", arguments: JSON.stringify(args) };
   append("step/start", log);
@@ -53,6 +53,102 @@ async function runCode(x, code, { continueTurn = false } = {}) {
   x.end();
   return result;
 }
+
+// A single user turn can contain many disjoint work ranges in ops-ptc.
+// Keep the same work and change only the spacing of the three larger results.
+for (const [layout, contextWindow, largeCount, invalid] of [
+  ["alternating", 1_000_000, 2],
+  ["alternating", 1_000_000, 2, "dsh-ops:batching-guidance"],
+  ["alternating", 1_000_000, 2, "runtime-context"],
+  ["alternating", 1_000_000, 2, "unlisted work"],
+  ["spread", 1_000_000, 0],
+  ["spread", 450_000, 1],
+]) test(`PTC routine fold: ${layout} work at ${contextWindow}${invalid ? " rejects " + invalid : ""}`, async t => {
+  const x = await setup(t, { localCut: false, billingMode: "metered" }, undefined, undefined, { mode: "ptc" });
+  await mountPtc(x.ctx, x.root, x.session);
+  const tools = typeof x.tools.setExecutor === "function" ? x.modelTools() : undefined;
+  const opts = { contextWindow, priceRates: [1, 1, 1], tools };
+  // Repetition counts model the reported sizes. The host meter prices the actual messages.
+  const sizes = Array.from({ length: 24 }, (_, i) => i % 2 ? 3000 : 1800);
+  sizes.splice(0, 8, 4721, 281, 1605, 435, 2067, 644, 1898, 352);
+  const slots = layout === "alternating" ? [12, 14, 16] : [12, 18, 22];
+  for (const [i, slot] of slots.entries()) sizes[slot] = [20959, 18067, 12995][i];
+
+  const work = [];
+  const separators = [];
+  x.begin("Inspect the logs");
+  x.notice(opts);
+  for (const [i, size] of sizes.entries()) {
+    if (i) {
+      const text = "Context " + i;
+      const source = i % 2
+        ? { kind: "runtime-context", form: "snapshot", sections: [{ name: "mode", text }] }
+        : { kind: "plugin", plugin: "dsh-ops:batching-guidance", form: "notice", summary: text };
+      separators[i] = source.plugin ?? source.kind;
+      x.append("user/message", createUserMessage({ source, content: [{ type: "text", text }] }), { surfaceOp: "append" });
+    }
+    x.round("work" + i, " log".repeat(size), "run_code", { code: "inspect(" + i + ")" });
+    work.push(x.session.surface.nodes.slice(-2));
+  }
+  x.end();
+  x.begin("Continue");
+  const c = x.controller();
+  const decide = t.mock.method(c.policy, "decide");
+  // Let the completed work accrue rent. A global proposal can precede a viable notice.
+  let request = x.notice(opts);
+  for (let i = 1; i < 20 && !request.messages.length; i++) {
+    assert.equal(c.grant, null);
+    x.round("followup" + i, "ok", "run_code", { code: "inspectMore(" + i + ")" });
+    request = x.notice(opts);
+  }
+  const decision = decide.mock.calls.at(-1).result;
+  assert.equal(decision.mode, "done");
+  assert.equal(decision.urgent, false);
+  assert.equal(decision.shouldNotify, true);
+  assert.ok(decision.candidateIds.length > 4);
+  if (!largeCount) {
+    assert.equal(request.messages.length, 0);
+    assert.equal(c.grant, null);
+    return;
+  }
+
+  assert.equal(request.messages.length, 1);
+  const notice = request.messages[0].content[0].text;
+  assert.match(notice, /Call run_code alone/);
+  assert.equal(c.grant.maxChanges, 4);
+  const spans = [...c.grant.spans.values()];
+  const start = work.findIndex(pair => pair.join(",") === spans[0]);
+  assert.ok(start >= 8, "skip the small leading ranges");
+  const expected = work.slice(start, start + 4);
+  assert.deepEqual(spans, expected.map(pair => pair.join(",")));
+  assert.equal(slots.filter(i => i >= start && i < start + 4).length, largeCount);
+  const ids = [...c.grant.allowed];
+  assert.equal(ids.length, 4);
+  for (const id of decision.candidateIds) assert.equal(notice.includes(id), c.grant.allowed.has(id));
+  const before = [...x.session.surface.nodes];
+  const changes = ids.map(start_id => ({ start_id, text: "Completed " + start_id }));
+  // Submit a valid edit first to catch partial writes on a later rejection.
+  if (invalid === "unlisted work") {
+    changes.at(-1).start_id = decision.candidateIds.at(-1);
+    assert.ok(!c.grant.allowed.has(changes.at(-1).start_id));
+  } else if (invalid) {
+    const edge = separators.slice(start, start + 4).lastIndexOf(invalid);
+    assert.ok(edge >= 2);
+    changes.splice(edge - 1, 2, { start_id: ids[edge - 1], end_id: ids[edge], text: "Merged" });
+  }
+  const result = await runCode(x, "await tools.live_compact_context(" + JSON.stringify({ action: "fold", changes }) + ")",
+    { continueTurn: true });
+  assert.equal(result.isError, Boolean(invalid), JSON.stringify(result.content));
+  if (invalid === "unlisted work") assert.match(result.content[0].text, /Protected or stale range/);
+  else if (invalid) assert.match(result.content[0].text, /crosses unlisted user group/);
+
+  // Every original node except the chosen pairs must survive, in order.
+  const after = x.session.surface.nodes;
+  const removed = new Set(invalid ? [] : expected.flat());
+  assert.deepEqual(after.filter(seq => before.includes(seq)), before.filter(seq => !removed.has(seq)));
+  const summaries = after.filter(seq => x.session.eventAt(seq).data.source?.kind === "spine-fold");
+  assert.equal(summaries.length, invalid ? 0 : 4);
+});
 
 function fold(x, action) {
   const [id] = x.controller().grant.spans.keys();

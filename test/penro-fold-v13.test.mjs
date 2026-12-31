@@ -38,6 +38,102 @@ function beginWithSystem(x) {
   return head;
 }
 
+function appendUserEvent(x, source) {
+  return x.append("user/message", createUserMessage({
+    source, content: [{ type: "text", text: "status" }],
+  }), { surfaceOp: "append" });
+}
+
+for (const source of [
+  { kind: "time-context" },
+  { kind: "plugin", plugin: "time-context", form: "snapshot", sections: [{ name: "time", text: "now" }] },
+  { kind: "subagent-settled", senderSessionId: "child", stopReason: "completed" },
+  { kind: "user" },
+  { kind: "unknown-notice", form: "notice" },
+]) test(`turn boundary: ${source.kind} keeps inventory, find, commit and accounting in sync`, async t => {
+  const x = await setup(t, { localCut: false });
+  x.begin();
+  for (let i = 0; i < 4; i++) x.round("work-" + i, sourceText("evidence-" + i));
+  const event = appendUserEvent(x, source);
+  const newTurn = source.kind === "user" || source.kind === "unknown-notice";
+  x.notice(urgent);
+  const c = x.controller();
+  const { decision, spans } = c.grant;
+  const ids = [...spans.keys()];
+  assert.equal(c.requestUser === event.seq, newTurn);
+  assert.equal(decision.inventory.activeWorkNodes.length, newTurn ? 0 : 4);
+  assert.equal(decision.inventory.completedNodes.length, newTurn ? 4 : 0);
+  assert.ok(ids.length > 0);
+  assert.equal(ids.length === 4, newTurn);
+  const latest = "evidence-3";
+  const { matches } = await x.context({ action: "find", queries: [latest] });
+  assert.equal(matches.length, newTurn ? 1 : 0);
+  const compacted = t.mock.method(c.policy, "onCompacted");
+  const outer = outerCall(x);
+  const { folded } = await x.context({ action: "fold", changes: [{
+    start_id: ids[0], end_id: ids.at(-1), text: "Finished the checks.",
+  }] }, outer.exec);
+  outer.finish();
+  assert.equal(compacted.mock.calls[0].arguments[0].pool, newTurn ? "done" : "active");
+  assert.equal(view(x).some(m => textOf(m).includes(latest)), !newTurn);
+  assert.equal(loadArchive(x.session, folded[0]).record.messages.some(m => textOf(m).includes(latest)), newTurn);
+  assert.ok(x.session.surface.nodes.includes(event.seq));
+});
+
+test("turn boundary: a notice alone cannot release the last work group or move local prune credit", async t => {
+  const x = await setup(t, { localCut: false });
+  x.begin([]);
+  const work = x.round("last", sourceText("current evidence"));
+  appendUserEvent(x, { kind: "time-context" });
+  x.notice(urgent);
+  const c = x.controller();
+  const pruned = t.mock.method(c.policy, "onLocalWorkPruned");
+  for (const pool of ["active", "done"]) {
+    if (pool === "done") appendUserEvent(x, { kind: "user" });
+    assert.equal(c.hasFoldableSpan(x.session, x.meter.measure(x.session)), pool === "done");
+    c.onLocalPrune({ chunkEnd: work.seq, removedTokens: 100, summaryTokens: 10 }, x.session);
+    const [actual, remaining] = pruned.mock.calls.at(-1).arguments;
+    assert.equal(actual, pool);
+    assert.ok(remaining > 0);
+  }
+});
+
+test("turn boundary: notices separate ranges, preserve retries and cannot lift a rejection pause", async t => {
+  const x = await setup(t, { localCut: false });
+  x.begin();
+  x.round("first", sourceText("first group"));
+  const separator = appendUserEvent(x, { kind: "time-context" });
+  x.round("next", sourceText("second group"));
+  appendUserEvent(x, { kind: "user" });
+  const notice = x.notice(urgent).messages.at(-1).content[0].text;
+  const c = x.controller();
+  const ids = [...c.grant.spans.keys()];
+  assert.equal(ids.length, 2);
+  assert.ok(!notice.includes(ids.join("..")));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const outer = outerCall(x);
+    await assert.rejects(x.context({ action: "fold", changes: [{
+      start_id: ids[0], end_id: ids[1], text: "Crosses the notice",
+    }] }, outer.exec), /crosses unlisted user group/);
+    outer.finish();
+    appendUserEvent(x, { kind: "subagent-settled" });
+    x.notice(urgent);
+    assert.equal(c.turnFoldRejections, attempt + 1);
+    if (!attempt) {
+      assert.equal(c.grant.retry, true);
+      assert.deepEqual([...c.grant.spans.keys()], ids);
+    }
+  }
+  assert.equal(c.foldPausedForTurn, true);
+  assert.equal(c.grant, null);
+  assert.ok(x.session.surface.nodes.includes(separator.seq));
+  appendUserEvent(x, { kind: "user" });
+  x.notice(urgent);
+  assert.equal(c.foldPausedForTurn, false);
+  assert.equal(c.turnFoldRejections, 0);
+  assert.ok(c.grant);
+});
+
 test("#240 completed work on both sides of a system update stays searchable and folds separately", async t => {
   const x = await setup(t, { localCut: false });
   const head = beginWithSystem(x);
