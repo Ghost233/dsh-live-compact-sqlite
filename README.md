@@ -1,10 +1,18 @@
-# 边做边压 Live Compact v1.4.1
+# 边做边压 Live Compact v1.4.2
 
 <p align="center">
   <img src="docs/penro-v121-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.1 跨四仓能力对齐矩阵" width="100%">
 </p>
 
 [English guide](README.en.md) · [安装](#安装) · [窗口与计费](#window-billing) · [版本变更](CHANGELOG.md)
+
+## v1.4.2 更新（2026-12-31）
+
+- DSH 0.4 使用 `defaultMaxTokens` 时，回合结束仍会检查小切收益，避免为少量节省重写大量缓存。请求阶段继续严格核对 `maxTokens`（#290）。
+- DeepSeek V4 的 Flash 和 Pro 别名按对应费率计价。付费代理只提供部分价格时，未收录的模型按未知云端费率估算（#292）。
+- 官方压缩备份超出回读上限时，先拒绝写入，保留已有备份（#295）。修复并行测试中偶发的归档恢复失败（#291）。
+
+![DSH Live Compact v1.4.0 原生 1M 论文 §4.2 基准全量实测](docs/benchmark-dsh-v140-ds41flash-1m.png)
 
 ## v1.4.1 更新（2026-12-30）
 
@@ -25,8 +33,6 @@
 
 - **React-8 SWE 严格二值满分从 0 破局（`0/8 → 4/8`）**：**`S3–S6` 连续 4 阶段拿下 `100.00%` 满分**、`S1 99.05% / S2 99.52%`，8 阶均分 **`88.28%`**（较原版 `26.76%` **`+61.52 pp`**）；峰值压降 **`793.2K → 633.1K (−20.2%)`**，KV 命中 **`98.58% (+0.64 pp)`**，端到端耗时比 `v1.3.5` 快 **33.6 分钟（`9,018.3s → 7,001.6s, −22.4%`）**，**`0` 次原生大压缩**。
 - **LongDS-145 零原生压缩 + 反超原版**：K3.2 Flash 同口径 **`55/145 (37.93%)`** 反超原版 **`54/145 (37.24%)`**（`fd:13 fb:24 eq:13 mv:5`），L3 升主力真实触发 **`L1=36 / L2=49 / L3=136`**，原生有损大压缩 **`1 → 0 (−100%)`**（峰值 `794.5K` 全程未触 `838.9K` 宿主线，KV `98.28%`；第 80 轮遭遇单轮模型循环消耗 133.8M / 24 次 L3 折叠亦稳守 `0` 原生压缩）。
-
-![DSH Live Compact v1.4.0 原生 1M 论文 §4.2 基准全量实测](docs/benchmark-dsh-v140-ds41flash-1m.png)
 
 <details>
 <summary>历史版本基准归档：v1.3.5 原生 1M 实测（GLM-5.3 判分 62/145 / React-8 98.08%）、v1.3.0 双模型前后端 52 题 &amp; 论文 §4.1 128K 三模型 618 轮</summary>
@@ -118,7 +124,7 @@ dsh-live-compact --version
 
 [小切开关建议](#localcut) · [修复 #104 旧会话](#修复-104-旧会话) · [恢复旧卡](#恢复旧卡) · [版本变更](CHANGELOG.md)
 
-> [Live Compact 家族](#姐妹项目) · DSH v1.4.1 · Pi v0.4.0 · Codex v0.3.0 · AGY v0.3.0
+> [Live Compact 家族](#姐妹项目) · DSH v1.4.2 · Pi v0.4.1 · Codex v0.3.2 · AGY v0.3.2
 
 ## Penro 预设与会话控制
 
@@ -469,10 +475,10 @@ dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 各自宿主实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| 0.2.2-rc.1 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <0.5.0-0 \|\| >=0.4.1-alpha.1 <0.5.0-0`，headless / 网页端 / 桌面端) | `v1.4.1` | L3 优先语义折叠，L2 高压无损托底，本地与包月模式保留 KV 缓存 | `dsh plugin --profile web add dsh-live-compact` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
-| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.4.0` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 0.1.8 历史实测，整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
-| **[Codex Live Compact](https://github.com/MerkyorLynn/codex-live-compact)** | **Codex** | `v0.3.0` | 支持 Codex CLI 和 Desktop | [安装说明](https://github.com/MerkyorLynn/codex-live-compact#readme) | — |
-| **[AGY Live Compact](https://github.com/MerkyorLynn/agy-live-compact)** | **Antigravity** | `v0.3.0` | 适配 Antigravity（`agy`） | [安装说明](https://github.com/MerkyorLynn/agy-live-compact#readme) | — |
+| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| 0.2.2-rc.1 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <0.5.0-0 \|\| >=0.4.1-alpha.1 <0.5.0-0`，headless / 网页端 / 桌面端) | `v1.4.2` | L3 优先语义折叠，L2 高压无损托底，本地与包月模式保留 KV 缓存 | `dsh plugin --profile web add dsh-live-compact` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
+| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.4.1` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 0.1.8 历史实测，整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
+| **[Codex Live Compact](https://github.com/MerkyorLynn/codex-live-compact)** | **Codex** | `v0.3.2` | 支持 Codex CLI 和 Desktop | [安装说明](https://github.com/MerkyorLynn/codex-live-compact#readme) | — |
+| **[AGY Live Compact](https://github.com/MerkyorLynn/agy-live-compact)** | **Antigravity** | `v0.3.2` | 适配 Antigravity（`agy`） | [安装说明](https://github.com/MerkyorLynn/agy-live-compact#readme) | — |
 
 > DSH 每组含四模型的 80 场前端构建和 24 场后端排障。Pi 使用三模型 WebUniverse 固定 20 题，每组连续运行并持久化会话。任务集和会话方式不同，绝对通过率不宜跨宿主比较。
 

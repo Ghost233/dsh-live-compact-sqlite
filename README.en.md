@@ -1,10 +1,18 @@
-# DSH Live Compact v1.4.1
+# DSH Live Compact v1.4.2
 
 <p align="center">
   <img src="docs/penro-v121-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.1 4-Repo Capability Alignment Matrix" width="100%">
 </p>
 
 [中文说明](README.md) · [Installation](#installation) · [Benchmarks](#benchmarks) · [Changelog and contributor credits](CHANGELOG.md)
+
+## Changes in v1.4.2 (2026-12-31)
+
+- DSH 0.4 routes using `defaultMaxTokens` now skip turn-end cuts that would rewrite too much cache for too little gain. Guarded requests still require matching `maxTokens` (#290).
+- DeepSeek V4 aliases use the corresponding Flash or Pro rates. Unlisted models on paid proxies use fallback cloud rates when the host supplies only partial pricing (#292).
+- Oversized backups from native compaction are rejected before older backups rotate (#295). Shadow recovery tests now run reliably alongside other tests (#291).
+
+![DSH Live Compact v1.4.0 Native 1M Paper §4.2 Benchmark](docs/benchmark-dsh-v140-ds41flash-1m.png)
 
 ## Changes in v1.4.1 (2026-12-30)
 
@@ -28,8 +36,6 @@ Aligned with **`arXiv:2612.27532` §4.2 Table 3** (`1,000K` context window, `max
 - **React-8 SWE**: strict binary solves jumped from **`0/8` (Stock & v1.3.5) to `4/8`** (`S3–S6` consecutive `100.00%`, `S1 99.05%`, `S2 99.52%`, mean **`88.28%`** vs Stock `26.76%` **`+61.52 pp`**), peak context **`793.2K → 633.1K (−20.2%)`**, KV hit **`98.58% (+0.64 pp)`**, **`2,017s` (`−22.4%`) faster than `v1.3.5`**, **`0`** native compactions.
 - **LongDS-145**: **`55/145 (37.93%)`** beating Stock `54/145` with **`0` native compactions (`1 → 0`)** under active L3-primary folding (`L1=36 / L2=49 / L3=136`, peak `794.5K < 838.9K`, KV `98.28%`).
 
-![DSH Live Compact v1.4.0 Native 1M Paper §4.2 Benchmark](docs/benchmark-dsh-v140-ds41flash-1m.png)
-
 ## Installation
 
 Supported DSH range is `>=0.2.0-rc.2 <0.3.0-0 || 0.2.2-rc.1 || >=0.3.0-rc.2 <=0.3.0 || >=0.4.0-alpha.1 <0.5.0-0 || >=0.4.1-alpha.1 <0.5.0-0`. DSH includes prereleases when matching this range. npm may warn about peers on later patch prereleases.
@@ -50,10 +56,10 @@ dsh plugin --profile headless add dsh-live-compact
 
 | Project | Version | Installation |
 | --- | --- | --- |
-| **DSH Live Compact** | `v1.4.1` | `dsh plugin --profile web add dsh-live-compact` |
+| **DSH Live Compact** | `v1.4.2` | `dsh plugin --profile web add dsh-live-compact` |
 | **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | `v0.4.1` | `pi install npm:pi-live-compact` |
-| **[Codex Live Compact](https://github.com/MerkyorLynn/codex-live-compact)** | `v0.3.1` | [Codex guide](https://github.com/MerkyorLynn/codex-live-compact#readme) |
-| **[AGY Live Compact](https://github.com/MerkyorLynn/agy-live-compact)** | `v0.3.1` | [Antigravity guide](https://github.com/MerkyorLynn/agy-live-compact#readme) |
+| **[Codex Live Compact](https://github.com/MerkyorLynn/codex-live-compact)** | `v0.3.2` | [Codex guide](https://github.com/MerkyorLynn/codex-live-compact#readme) |
+| **[AGY Live Compact](https://github.com/MerkyorLynn/agy-live-compact)** | `v0.3.2` | [Antigravity guide](https://github.com/MerkyorLynn/agy-live-compact#readme) |
 
 ## How the layers work
 
