@@ -15,6 +15,22 @@ export const PRESET_ENGINE_CONFIG = Object.freeze(engineConfig({}, process.env, 
 export const ENGINE_GENERATION_KEY = Symbol.for("dsh-live-compact.engine-generation");
 export const ENGINE_GENERATION = Symbol("dsh-live-compact.engine-generation");
 
+const PRESET_WRAPPER_KEY = Symbol.for("dsh-live-compact.preset-entry-wrapper");
+
+function isAnyEngineGeneration(value) {
+  return Boolean(value?.[ENGINE_GENERATION_KEY]);
+}
+
+// Root HMR counts fibers by exported callback identity, but cannot see PresetTree entries.
+function wrapPresetModule(moduleNamespace, loader) {
+  const Base = loader.unwrapExports(moduleNamespace);
+  if (typeof Base !== "function" || !isCurrentEngine(Base) || Base[PRESET_WRAPPER_KEY]) return moduleNamespace;
+  class PresetCompactionEntry extends Base {}
+  PresetCompactionEntry[PRESET_WRAPPER_KEY] = true;
+  Object.defineProperty(PresetCompactionEntry, "name", { value: `${Base.name || "LiveCompactEntry"}Preset` });
+  return { default: PresetCompactionEntry };
+}
+
 export function isCurrentEngine(value) {
   return value?.[ENGINE_GENERATION_KEY] === ENGINE_GENERATION;
 }
@@ -177,7 +193,10 @@ function rewriteEntry(entry, loadable, rootConfig, patch = false, effective) {
     const next = { ...entry, name: OURS };
     if (!patch || entry.config != null) next.config = withEngineConfig(entry, rootConfig, patch);
     // A gate installed before registration rewrites the entry before an engine exists.
-    if (!patch) presetBaseConfigs.set(next, presetBaseConfigs.get(entry) ?? entry.config ?? {});
+    if (!patch) {
+      presetBaseConfigs.set(next, presetBaseConfigs.get(entry) ?? entry.config ?? {});
+      presetOriginalEntries.set(next, presetOriginalEntries.get(entry) ?? { ...entry });
+    }
     return next;
   }
   // opt-in 的预设引擎适配器：只有用户在 presetEngines 里显式声明、且对端没有选择
@@ -191,7 +210,9 @@ function rewriteEntry(entry, loadable, rootConfig, patch = false, effective) {
     if (!loadable || final.disabled === true || !profileAcceptsTakeover(peer) || !profileAcceptsTakeover(finalPeer)) return entry;
     const config = withEngineConfig(entry, rootConfig, patch, true);
     if (peer.summary === "claude-code") config.summaryProfile = peer.name;
-    return { ...entry, name: OURS, config };
+    const replacement = { ...entry, name: OURS, config };
+    if (!patch) presetOriginalEntries.set(replacement, presetOriginalEntries.get(entry) ?? { ...entry });
+    return replacement;
   }
   if (Array.isArray(entry.config)) next.config = entry.config.map((item) => rewriteEntry(item, loadable, rootConfig, patch, effective));
   else if (entry.config && typeof entry.config === "object") next.config = rewriteNode(entry.config, loadable, rootConfig, patch);
@@ -326,6 +347,7 @@ function engineEntry(node) {
 const installedGates = new WeakMap();
 // Reapply root defaults to the original preset overrides, never a previous merge.
 const presetBaseConfigs = new WeakMap();
+const presetOriginalEntries = new WeakMap();
 
 function entryDepth(ctx) {
   let depth = 0;
@@ -410,7 +432,21 @@ function providerWithin(providerFiber, hostFiber) {
   return false;
 }
 
-async function swapMounted(entry, group, allowed, config, log) {
+async function restorePreset({ entry, group, stock, previousModule }) {
+  if (group.ctx.fiber?.state !== 2 || group.tree.store[stock.id] !== entry || entry.disabled) return;
+  const key = group.ctx[ISOLATE]?.compaction;
+  if (!isAnyEngineGeneration(entry.fiber?.runtime?.callback) &&
+      !isAnyEngineGeneration(group.ctx.reflect.store[key]?.value)) return;
+  const restoreModule = previousModule ?? await group.tree.import(stock.name, entry.getOuterStack);
+  const index = group.data.indexOf(entry.options);
+  await retire(entry);
+  const recovery = { ...stock };
+  await updateMounted(entry, recovery, restoreModule);
+  await entry.fiber?.await();
+  if (index >= 0) group.data = group.data.with(index, recovery);
+}
+
+async function swapMounted(entry, group, allowed, config, log, gate) {
   const stock = entry.options;
   const oldFiber = entry.fiber;
   const data = group.data;
@@ -447,7 +483,7 @@ async function swapMounted(entry, group, allowed, config, log) {
     // releases command-compact's dependency before the disposer waits (#93).
     await retire(entry);
     if (!allowed() || !owns(stock) || !stillIsolated() || entry.fiber !== oldFiber || entry.disabled) return;
-    await updateMounted(entry, replacement, moduleNamespace);
+    await updateMounted(entry, replacement, wrapPresetModule(moduleNamespace, entry.loader));
     if (!allowed() || !stillIsolated() || !owns(replacement)) return;
     const next = entry.fiber;
     await next?.await();
@@ -456,6 +492,11 @@ async function swapMounted(entry, group, allowed, config, log) {
         !isCurrentEngine(record()?.value) || typeof record()?.value?.recordDecision !== "function") throw new Error("preset activation failed");
     presetBaseConfigs.set(record().value, stock.config);
     group.data = data.with(index, replacement);
+    const prior = gate.takenOver.get(entry);
+    gate.takenOver.set(entry, {
+      entry, group, stock: prior?.stock ?? presetOriginalEntries.get(stock) ?? { ...stock },
+      previousModule: isAnyEngineGeneration(oldFiber.runtime.callback) ? prior?.previousModule : previousModule,
+    });
     log(true);
   } finally {
     // Cancellation after retirement must not strand a live group without
@@ -484,13 +525,21 @@ export function installPresetGate(ctx, config = {}, { legacy = false, deferCommi
     if (legacy && !previous.legacy) return;
     if (legacy === previous.legacy && (depth > previous.depth || (depth === previous.depth && previous.active))) return;
   }
-  const gate = { depth, legacy, active: false };
+  const gate = { depth, legacy, active: false, takenOver: new Map() };
   let pending;
   let disposed = false;
-  ctx.effect(() => () => {
+  ctx.effect(() => async () => {
     disposed = true;
     gate.active = false;
     clearImmediate(pending);
+    gate.disposeListener?.();
+    const closingRoot = () => root.fiber?.uid === null || root.fiber?.state > 2;
+    if (closingRoot() || gate.superseded || installedGates.get(root) !== gate) return;
+    await scans.get(root)?.catch(() => {});
+    if (closingRoot() || installedGates.get(root) !== gate) return;
+    for (const takeover of gate.takenOver.values()) await restorePreset(takeover).catch(warn);
+    gate.takenOver.clear();
+    seen.clear();
   });
   const enabled = () => {
     const value = config.takeoverPresets ?? true;
@@ -569,12 +618,22 @@ export function installPresetGate(ctx, config = {}, { legacy = false, deferCommi
         if (!entry || entry.options !== options || entry.disabled) continue;
         const key = group.ctx[ISOLATE]?.compaction;
         const liveEngine = group.ctx.reflect.store[key]?.value;
+        const callback = entry.fiber?.runtime?.callback;
+        if (options.name === OURS && !isAnyEngineGeneration(liveEngine) && !isAnyEngineGeneration(callback)) continue;
         if (options.name === OURS && isCurrentEngine(liveEngine)) {
           if (!presetBaseConfigs.has(liveEngine))
             presetBaseConfigs.set(liveEngine, presetBaseConfigs.get(options) ?? options.config ?? {});
           const updated = withEngineConfig({ config: presetBaseConfigs.get(liveEngine) ?? {} }, config);
           liveEngine.liveConfig = updated;
           if (options.config) options.config = updated;
+          if (isCurrentEngine(callback) && !callback[PRESET_WRAPPER_KEY]) {
+            const wrapped = wrapPresetModule(entry.moduleNamespace ?? { default: callback }, entry.loader);
+            const stock = presetOriginalEntries.get(options) ?? { ...options, name: STOCK };
+            gate.takenOver.set(entry, { entry, group, stock });
+            await retire(entry);
+            await updateMounted(entry, options, wrapped);
+            await entry.fiber?.await();
+          }
           continue;
         }
         const log = success => {
@@ -592,7 +651,7 @@ export function installPresetGate(ctx, config = {}, { legacy = false, deferCommi
           return false;
         };
         if (!allowed()) continue;
-        await swapMounted(entry, group, allowed, config, log).catch(() => log(false));
+        await swapMounted(entry, group, allowed, config, log, gate).catch(() => log(false));
         if (!permitted()) return;
       }
     }
@@ -610,6 +669,7 @@ export function installPresetGate(ctx, config = {}, { legacy = false, deferCommi
     const selectedEntry = presetIds.length ? { ...entry, presetId: presetIds[0], presetIds } : entry;
     const rewritten = rewritePresetConfig(resolved, loadable, config, selectedEntry, selector);
     const id = mounted || rewritten?.id || rewritten?.config?.id || entry?.id;
+    if (rewritten !== resolved) schedule();
     if (rewritten !== resolved && id && !seen.has(String(id))) {
       seen.add(String(id));
       const engine = engineEntry(rewritten);
@@ -630,6 +690,8 @@ export function installPresetGate(ctx, config = {}, { legacy = false, deferCommi
     schedule();
     if (previous) {
       previous.active = false;
+      previous.superseded = true;
+      gate.takenOver = previous.takenOver;
       try { previous.disposeListener?.()?.catch?.(() => {}); } catch {}
     }
   };

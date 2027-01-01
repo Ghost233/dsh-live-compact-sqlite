@@ -12,7 +12,17 @@ import Agents from "@deepseek-ai/dsh-agent";
 import AgentPresets from "@deepseek-ai/dsh-agent-preset-registry";
 import SessionProjections from "@deepseek-ai/dsh-session-projection";
 import { STOCK_ENGINE } from "../adapter.js";
-import { installPresetGate } from "../gate.js";
+import { installPresetGate, isCurrentEngine } from "../gate.js";
+import LiveCompactEntry from "../shell.js";
+
+function checkPresetCallback(entry) {
+  const callback = entry.fiber.runtime.callback;
+  assert.notEqual(callback, LiveCompactEntry);
+  assert.equal(Object.getPrototypeOf(callback), LiveCompactEntry);
+  assert.ok(isCurrentEngine(callback));
+  assert.equal(callback.Config, LiveCompactEntry.Config);
+  assert.equal(callback.inject, LiveCompactEntry.inject);
+}
 
 // Run through test:compat41. This mirrors dsh-deep-ptc-mode v1.8.2's
 // `deep-ptc` compaction group: the pruner is isolated alongside compaction.
@@ -144,6 +154,7 @@ for (const include of [false, true]) {
     assert.equal(standard.basic.fiber, standard.previous);
     assert.equal(standard.group.data, standard.data);
     assert.equal(fish.basic.options.name, "dsh-live-compact", warnings.join("\n"));
+    checkPresetCallback(fish.basic);
     assert.equal(fish.previous.uid, null);
     assert.equal(fish.basic.fiber.state, 2);
     assert.equal(fish.cmd.fiber.committed.compaction.ctx.fiber, fish.basic.fiber.ctx.fiber);
@@ -154,6 +165,27 @@ for (const include of [false, true]) {
     assert.equal(ctx.get("compaction"), undefined);
     assert.deepEqual(writes, []);
     assert.equal(info.filter(line => line.includes("fish")).length, 1);
+    await gate.dispose();
+    assert.equal(fish.basic.fiber.state, 2);
+    assert.equal(fish.basic.fiber.runtime.callback, fish.previous.runtime.callback);
+    assert.equal(fish.basic.options.name, STOCK_ENGINE);
+    assert.equal(fish.group.data[0], fish.basic.options);
+    assert.deepEqual(fish.basic.options.config, { retainRatio: 0.05 });
+
+    // #297 A newly registered preset initially imports the raw shell via internal/config.
+    const earlyGate = ctx.plugin(owner => installPresetGate(owner, { takeoverPresets: ["new"] }));
+    await earlyGate.await();
+    await ctx.agentPresets.register({ id: "new", plugins });
+    const mount = ctx.agentPresets.definitions.get("new").generation.mount;
+    const fresh = [...mount.tree.entries()].find(e => e.options.group).subgroup.tree.store.basic;
+    for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve));
+    checkPresetCallback(fresh);
+    assert.equal(ctx.registry.get(LiveCompactEntry)?.fibers.size ?? 0, 0);
+    await earlyGate.dispose();
+    assert.equal(fresh.options.name, STOCK_ENGINE);
+    assert.deepEqual(fresh.options.config, { retainRatio: 0.05 });
+    assert.equal(fresh.fiber.state, 2);
+    assert.deepEqual(writes, []);
     assert.deepEqual(warnings, []);
   });
 }
