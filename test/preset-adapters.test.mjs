@@ -444,7 +444,13 @@ test("a late gate accepts the custom entry's child-fiber provider and rebinds it
   assert.equal(entry.fiber.state, 2);
   assert.equal(mounted.length, 1);
   assert.equal(mounted[0].value.config.summaryProfile, peer);
+  const takenOver = entry.fiber;
   await gate.dispose();
+  assert.equal(entry.fiber, takenOver);
+  ctx.loader.builtins.gate = { apply: owner => installPresetGate(owner, { presetEngines: adapters }) };
+  await ctx.loader.create({ id: "gate", name: "cordis:gate" });
+  ctx.loader.remove("gate");
+  for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve));
   assert.equal(entry.options.name, peer);
   assert.equal(entry.fiber.runtime.callback, Wrapper);
   assert.equal(group.ctx.reflect.store[key].value.owner, "child");

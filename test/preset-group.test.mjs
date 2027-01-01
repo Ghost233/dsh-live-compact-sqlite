@@ -15,6 +15,20 @@ import { STOCK_ENGINE } from "../adapter.js";
 import { installPresetGate, isCurrentEngine } from "../gate.js";
 import LiveCompactEntry from "../shell.js";
 
+async function installPresets(ctx, id) {
+  if (SessionProjections.inject?.includes("sessionData")) {
+    const { SessionDataService } = await import("@deepseek-ai/dsh-session-data");
+    new SessionDataService(ctx);
+  }
+  await ctx.plugin(SessionProjections).await();
+  await ctx.plugin(Agents).await();
+  await ctx.plugin(AgentPresets, { default: id }).await();
+}
+
+async function settle() {
+  for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve));
+}
+
 function checkPresetCallback(entry) {
   const callback = entry.fiber.runtime.callback;
   assert.notEqual(callback, LiveCompactEntry);
@@ -38,9 +52,7 @@ for (const include of [false, true]) {
     ctx.logger = { info() {}, debug() {}, warn: (line) => warnings.push(line), error: (error) => warnings.push(String(error)) };
     await ctx.plugin(Loader).await();
     ctx.loader.builtins.group = { apply: Group, inject: ["loader"] };
-    await ctx.plugin(SessionProjections).await();
-    await ctx.plugin(Agents).await();
-    await ctx.plugin(AgentPresets, { default: "deep-ptc" }).await();
+    await installPresets(ctx, "deep-ptc");
     const mounted = [];
     ctx.loader.internal = {
       async import(name) {
@@ -111,9 +123,7 @@ for (const include of [false, true]) {
     ctx.logger = { info: line => info.push(line), debug() {}, warn: line => warnings.push(line), error: e => warnings.push(String(e)) };
     await ctx.plugin(Loader).await();
     ctx.loader.builtins.group = { apply: Group, inject: ["loader"] };
-    await ctx.plugin(SessionProjections).await();
-    await ctx.plugin(Agents).await();
-    await ctx.plugin(AgentPresets, { default: "fish" }).await();
+    await installPresets(ctx, "fish");
     await ctx.plugin(Commands).await();
     ctx.provide("tokenMeter", {});
     ctx.provide("sessions", {});
@@ -149,7 +159,7 @@ for (const include of [false, true]) {
     }
     const gate = ctx.plugin(owner => { installPresetGate(owner, { takeoverPresets: ["fish"], retainTokens: 8192 }); });
     await gate.await();
-    for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve));
+    await settle();
     const [standard, fish] = registered;
     assert.equal(standard.basic.fiber, standard.previous);
     assert.equal(standard.group.data, standard.data);
@@ -165,26 +175,52 @@ for (const include of [false, true]) {
     assert.equal(ctx.get("compaction"), undefined);
     assert.deepEqual(writes, []);
     assert.equal(info.filter(line => line.includes("fish")).length, 1);
+    const takenOver = fish.basic.fiber;
     await gate.dispose();
-    assert.equal(fish.basic.fiber.state, 2);
-    assert.equal(fish.basic.fiber.runtime.callback, fish.previous.runtime.callback);
-    assert.equal(fish.basic.options.name, STOCK_ENGINE);
-    assert.equal(fish.group.data[0], fish.basic.options);
-    assert.deepEqual(fish.basic.options.config, { retainRatio: 0.05 });
+    assert.equal(fish.basic.fiber, takenOver);
+    assert.equal(takenOver.state, 2);
 
-    // #297 A newly registered preset initially imports the raw shell via internal/config.
-    const earlyGate = ctx.plugin(owner => installPresetGate(owner, { takeoverPresets: ["new"] }));
-    await earlyGate.await();
+    const takeoverPresets = ["fish", "new"];
+    await ctx.loader.create({ id: "compaction-spine", name: "dsh-live-compact", isolate: { compaction: true },
+      config: { takeoverPresets, retainTokens: 8192 } });
     await ctx.agentPresets.register({ id: "new", plugins });
     const mount = ctx.agentPresets.definitions.get("new").generation.mount;
     const fresh = [...mount.tree.entries()].find(e => e.options.group).subgroup.tree.store.basic;
-    for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve));
+    fresh.parent.tree.commit = () => writes.push("new");
     checkPresetCallback(fresh);
-    assert.equal(ctx.registry.get(LiveCompactEntry)?.fibers.size ?? 0, 0);
-    await earlyGate.dispose();
-    assert.equal(fresh.options.name, STOCK_ENGINE);
-    assert.deepEqual(fresh.options.config, { retainRatio: 0.05 });
-    assert.equal(fresh.fiber.state, 2);
+    const rootFibers = () => Array.from(ctx.registry.get(LiveCompactEntry)?.fibers ?? []);
+    function checkRootFiber() {
+      const fibers = rootFibers();
+      assert.equal(fibers.length, 1);
+      assert.equal(fibers[0], ctx.loader.resolve("compaction-spine").fiber.ctx.fiber);
+    }
+    checkRootFiber();
+    const firstMount = fresh.fiber;
+    await ctx.loader.update("compaction-spine", { config: { takeoverPresets, minTokens: 12000 } });
+    await settle();
+    assert.equal(fresh.fiber, firstMount);
+    assert.equal(fish.basic.fiber, takenOver);
+    assert.equal(ctx.get("compaction"), undefined);
+
+    function checkRestored() {
+      for (const entry of [fish.basic, fresh]) {
+        assert.equal(entry.options.name, STOCK_ENGINE);
+        assert.deepEqual(entry.options.config, { retainRatio: 0.05 });
+        assert.equal(entry.fiber.state, 2);
+        assert.equal(entry.parent.data[0], entry.options);
+      }
+      assert.equal(rootFibers().length, 0);
+    }
+    await ctx.loader.update("compaction-spine", { disabled: true });
+    checkRestored();
+    await ctx.loader.update("compaction-spine", { disabled: false });
+    await settle();
+    checkPresetCallback(fish.basic);
+    checkPresetCallback(fresh);
+    checkRootFiber();
+    ctx.loader.remove("compaction-spine");
+    await settle();
+    checkRestored();
     assert.deepEqual(writes, []);
     assert.deepEqual(warnings, []);
   });
