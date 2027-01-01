@@ -1,4 +1,4 @@
-# DSH Live Compact v1.4.3
+# DSH Live Compact v1.4.4
 
 <p align="center">
   <img src="docs/penro-v121-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.1 4-Repo Capability Alignment Matrix" width="100%">
@@ -6,12 +6,19 @@
 
 [中文说明](README.md) · [Installation](#installation) · [Benchmarks](#benchmarks) · [Changelog and contributor credits](CHANGELOG.md)
 
+## Changes in v1.4.4 (2027-01-02)
+
+- Preset takeover no longer causes `unmanaged-plugin` or `restart-required` during updates or removal. Uninstalling restores the original preset engine (#297).
+- Hosted providers without a `baseURL` use cloud billing. Token meter failures identify the provider and appear once when the turn ends without new content (#298).
+- Set `summarizationProvider` and `summarizationModel` together in compaction settings, or clear both to use the current session model by default. Configure per-model `modelPolicies` in `cordis.patch.yml` (#299).
+- Fold rejections report valid ranges, change counts, token budgets and retries left. Two rejections still pause folding for the turn (#300).
+
+![DSH Live Compact v1.4.3 Native 1M Paper §4.2 Benchmark](docs/benchmark-dsh-v143-ds41flash-1m.png)
+
 ## Changes in v1.4.3 (2027-01-01)
 
 - Fixed a P0 multi-turn L3 folding deadlock introduced in v1.4.1 (#272). As in Penro Loop v1.2.1, only `PolicyController.decide()` evaluates whole-pool economics. Small batches no longer pay for rewriting the entire remaining suffix.
 - `offer()` retains per-range profitability checks (#286) and checks up to four displayed ranges against `minEconomicRelief` and the 800-token notice budget. It starts with the oldest ranges and slides past a prefix that saves too little.
-
-![DSH Live Compact v1.4.3 Native 1M Paper §4.2 Benchmark](docs/benchmark-dsh-v143-ds41flash-1m.png)
 
 ## Changes in v1.4.2 (2026-12-31)
 
@@ -61,8 +68,8 @@ dsh plugin --profile headless add dsh-live-compact
 
 | Project | Version | Installation |
 | --- | --- | --- |
-| **DSH Live Compact** | `v1.4.3` | `dsh plugin --profile web add dsh-live-compact` |
-| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | `v0.4.2` | `pi install npm:pi-live-compact` |
+| **DSH Live Compact** | `v1.4.4` | `dsh plugin --profile web add dsh-live-compact` |
+| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | `v0.4.3` | `pi install npm:pi-live-compact` |
 | **[Codex Live Compact](https://github.com/MerkyorLynn/codex-live-compact)** | `v0.3.2` | [Codex guide](https://github.com/MerkyorLynn/codex-live-compact#readme) |
 | **[AGY Live Compact](https://github.com/MerkyorLynn/agy-live-compact)** | `v0.3.2` | [Antigravity guide](https://github.com/MerkyorLynn/agy-live-compact#readme) |
 

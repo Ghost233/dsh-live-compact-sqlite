@@ -1,4 +1,4 @@
-# 边做边压 Live Compact v1.4.3
+# 边做边压 Live Compact v1.4.4
 
 <p align="center">
   <img src="docs/penro-v121-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.1 跨四仓能力对齐矩阵" width="100%">
@@ -6,12 +6,19 @@
 
 [English guide](README.en.md) · [安装](#安装) · [窗口与计费](#window-billing) · [版本变更](CHANGELOG.md)
 
+## v1.4.4 更新（2027-01-02）
+
+- 接管预设后，更新或卸载插件不再因预设实例触发 `unmanaged-plugin` 和 `restart-required`。卸载时恢复原压缩引擎（#297，感谢 @QiNuoTu）。
+- 未提供 `baseURL` 的托管服务按云端计费处理。计量失败会标明服务商，同一轮末内容未变时只记录一次（#298，感谢 @Scarle7）。
+- 「大压缩」可成对设置摘要服务商 ID 和摘要模型 ID，同时留空即可清除覆盖（#299，感谢 @fromzero1501）。
+- 阶段折叠被拒时提示可用区间、提交数量、节省预算和剩余重试次数。单轮两次拒绝后仍暂停折叠（#300，感谢 @TholeRab）。
+
+![DSH Live Compact v1.4.3 原生 1M 论文 §4.2 基准全量实测](docs/benchmark-dsh-v143-ds41flash-1m.png)
+
 ## v1.4.3 更新（2027-01-01）
 
 - 修复 v1.4.1 引入的多轮会话 L3 折叠死锁（P0，#272）。与 Penro Loop v1.2.1 对齐，由 `PolicyController.decide()` 统一评估整池收益，避免每批重复计算后缀重写成本。
 - `offer()` 保留逐段收益检查（#286），按从旧到新的顺序选择最多四段，检查 `minEconomicRelief` 和 800 token 公告预算。最早一批节省不足时，窗口向后滑动。
-
-![DSH Live Compact v1.4.3 原生 1M 论文 §4.2 基准全量实测](docs/benchmark-dsh-v143-ds41flash-1m.png)
 
 ## v1.4.2 更新（2026-12-31）
 
@@ -136,7 +143,7 @@ dsh-live-compact --version
 
 [小切开关建议](#localcut) · [修复 #104 旧会话](#修复-104-旧会话) · [恢复旧卡](#恢复旧卡) · [版本变更](CHANGELOG.md)
 
-> [Live Compact 家族](#姐妹项目) · DSH v1.4.3 · Pi v0.4.2 · Codex v0.3.2 · AGY v0.3.2
+> [Live Compact 家族](#姐妹项目) · DSH v1.4.4 · Pi v0.4.3 · Codex v0.3.2 · AGY v0.3.2
 
 ## Penro 预设与会话控制
 
@@ -487,8 +494,8 @@ dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 各自宿主实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| 0.2.2-rc.1 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <0.5.0-0 \|\| >=0.4.1-alpha.1 <0.5.0-0`，headless / 网页端 / 桌面端) | `v1.4.3` | L3 优先语义折叠，L2 高压无损托底，本地与包月模式保留 KV 缓存 | `dsh plugin --profile web add dsh-live-compact` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
-| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.4.2` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 0.1.8 历史实测，整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
+| **DSH Live Compact**（本仓库） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| 0.2.2-rc.1 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <0.5.0-0 \|\| >=0.4.1-alpha.1 <0.5.0-0`，headless / 网页端 / 桌面端) | `v1.4.4` | L3 优先语义折叠，L2 高压无损托底，本地与包月模式保留 KV 缓存 | `dsh plugin --profile web add dsh-live-compact` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
+| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.4.3` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 0.1.8 历史实测，整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
 | **[Codex Live Compact](https://github.com/MerkyorLynn/codex-live-compact)** | **Codex** | `v0.3.2` | 支持 Codex CLI 和 Desktop | [安装说明](https://github.com/MerkyorLynn/codex-live-compact#readme) | — |
 | **[AGY Live Compact](https://github.com/MerkyorLynn/agy-live-compact)** | **Antigravity** | `v0.3.2` | 适配 Antigravity（`agy`） | [安装说明](https://github.com/MerkyorLynn/agy-live-compact#readme) | — |
 
