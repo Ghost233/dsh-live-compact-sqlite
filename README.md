@@ -1,3 +1,7 @@
+## 10.5.0 · 上游 v1.4.3
+
+修复长对话中 L3 折叠通知重复计算缓存重写成本的问题。保留策略层的收益判断、通知门槛和 SQLite 归档保护。
+
 ## 10.4.9 · 上游 v1.4.2
 
 修复入站容量和超大备份测试只检查磁盘文件的问题，直接验证 SQLite 旧档、原文和回收结果。发布前增加 DSH 0.4.1-alpha.1 的 SQLite 接管与路由验证。
@@ -133,7 +137,7 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 
 > **个人分支 · dsh-live-compact-sqlite**
 >
-> 本仓库 Fork 自 [Tranquillitatis-Lab / dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)，初始基线为上游 1.2.0（提交 `95caa83`），当前同步上游 **1.4.2**（提交 `2f26075`）。感谢 **MerkyorLynn** 与所有上游贡献者——Live Compact“边做边压、保留前缀、原文可回读”的设计非常契合我的使用习惯，本分支无意替代上游，只为解决我个人项目中的特定卡顿。
+> 本仓库 Fork 自 [Tranquillitatis-Lab / dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)，初始基线为上游 1.2.0（提交 `95caa83`），当前同步上游 **1.4.3**（提交 `a8653d4`）。感谢 **MerkyorLynn** 与所有上游贡献者——Live Compact“边做边压、保留前缀、原文可回读”的设计非常契合我的使用习惯，本分支无意替代上游，只为解决我个人项目中的特定卡顿。
 >
 > **为什么做这个分支（个人项目个案，非上游普遍缺陷）**
 >
@@ -152,11 +156,11 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 >
 > **个人版安装与版本**
 >
-> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.4.9`** 基于上游 `1.4.2`，支持离线接管归档与决策日志，使用事务计量容量，保留原有压缩策略），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
+> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.5.0`** 基于上游 `1.4.3`，支持离线接管归档与决策日志，使用事务计量容量，保留原有压缩策略），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
 >
-> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.4.9/dsh-live-compact-10.4.9.tgz
+> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.5.0/dsh-live-compact-10.5.0.tgz
 > - **Station 桌面端**：下载 `.tgz` 在插件设置中离线安装，或在插件管理中将 `dsh-live-compact` 依赖指定为上述 URL。
-> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.4.9/dsh-live-compact-10.4.9.tgz`
+> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.5.0/dsh-live-compact-10.5.0.tgz`
 >
 > 安装后无需任何配置，默认使用 SQLite。
 >
@@ -174,7 +178,7 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 > ---
 >
 > 以下为**上游文档原文**，其中的安装命令、npm 包名和下载链接均指向上游官方发行版。
-# 边做边压 Live Compact v1.4.2
+# 边做边压 Live Compact v1.4.3
 
 <p align="center">
   <img src="docs/penro-v121-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.1 跨四仓能力对齐矩阵" width="100%">
@@ -182,13 +186,18 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 
 [English guide](README.en.md) · [安装](#安装) · [窗口与计费](#window-billing) · [版本变更](CHANGELOG.md)
 
+## v1.4.3 更新（2027-01-01）
+
+- 修复 v1.4.1 引入的多轮会话 L3 折叠死锁（P0，#272）。与 Penro Loop v1.2.1 对齐，由 `PolicyController.decide()` 统一评估整池收益，避免每批重复计算后缀重写成本。
+- `offer()` 保留逐段收益检查（#286），按从旧到新的顺序选择最多四段，检查 `minEconomicRelief` 和 800 token 公告预算。最早一批节省不足时，窗口向后滑动。
+
+![DSH Live Compact v1.4.0 原生 1M 论文 §4.2 基准全量实测](docs/benchmark-dsh-v140-ds41flash-1m.png)
+
 ## v1.4.2 更新（2026-12-31）
 
 - DSH 0.4 使用 `defaultMaxTokens` 时，回合结束仍会检查小切收益，避免为少量节省重写大量缓存。请求阶段继续严格核对 `maxTokens`（#290）。
 - DeepSeek V4 的 Flash 和 Pro 别名按对应费率计价。付费代理只提供部分价格时，未收录的模型按未知云端费率估算（#292）。
 - 官方压缩备份超出回读上限时，先拒绝写入，保留已有备份（#295）。修复并行测试中偶发的归档恢复失败（#291）。
-
-![DSH Live Compact v1.4.0 原生 1M 论文 §4.2 基准全量实测](docs/benchmark-dsh-v140-ds41flash-1m.png)
 
 ## v1.4.1 更新（2026-12-30）
 
@@ -300,7 +309,7 @@ dsh-live-compact --version
 
 [小切开关建议](#localcut) · [修复 #104 旧会话](#修复-104-旧会话) · [恢复旧卡](#恢复旧卡) · [版本变更](CHANGELOG.md)
 
-> [Live Compact 家族](#姐妹项目) · DSH v1.4.2 · Pi v0.4.1 · Codex v0.3.2 · AGY v0.3.2
+> [Live Compact 家族](#姐妹项目) · DSH v1.4.3 · Pi v0.4.2 · Codex v0.3.2 · AGY v0.3.2
 
 ## Penro 预设与会话控制
 
@@ -651,8 +660,8 @@ dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 各自宿主实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **DSH Live Compact**（上游原版） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| 0.2.2-rc.1 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <0.5.0-0 \|\| >=0.4.1-alpha.1 <0.5.0-0`，headless / 网页端 / 桌面端) | `v1.4.2` | L3 优先语义折叠，L2 高压无损托底，本地与包月模式保留 KV 缓存 | `dsh plugin --profile web add dsh-live-compact` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
-| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.4.1` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 0.1.8 历史实测，整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
+| **DSH Live Compact**（上游原版） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| 0.2.2-rc.1 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <0.5.0-0 \|\| >=0.4.1-alpha.1 <0.5.0-0`，headless / 网页端 / 桌面端) | `v1.4.3` | L3 优先语义折叠，L2 高压无损托底，本地与包月模式保留 KV 缓存 | `dsh plugin --profile web add dsh-live-compact` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
+| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.4.2` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 0.1.8 历史实测，整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
 | **[Codex Live Compact](https://github.com/MerkyorLynn/codex-live-compact)** | **Codex** | `v0.3.2` | 支持 Codex CLI 和 Desktop | [安装说明](https://github.com/MerkyorLynn/codex-live-compact#readme) | — |
 | **[AGY Live Compact](https://github.com/MerkyorLynn/agy-live-compact)** | **Antigravity** | `v0.3.2` | 适配 Antigravity（`agy`） | [安装说明](https://github.com/MerkyorLynn/agy-live-compact#readme) | — |
 

@@ -107,7 +107,8 @@ def check(root, version):
         print("Verify SQLite archive takeover on the packaged plugin", flush=True)
         subprocess.run(["node", "--test", "test/penro-hybrid.mjs", "test/fork-host04.test.mjs",
                         "test/precise-preview.test.mjs", "test/precise-query.test.mjs",
-                        "test/issue-162.test.mjs", "test/issue-141-dsh04.test.mjs"],
+                        "test/issue-162.test.mjs", "test/issue-141-dsh04.test.mjs",
+                        "test/economics-regimes-and-246.test.mjs"],
                        cwd=package, check=True, env={**os.environ, "SPINE_TEST_SQLITE_ACTIVE": "1", "SPINE_SQLITE": "1"})
     run(package, NPM, "run", "test:release124")
     run(package, NPM, "run", "test:release131")

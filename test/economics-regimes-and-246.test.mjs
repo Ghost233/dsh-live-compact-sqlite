@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { LlmAdapter, LlmRuntime, createSystemMessage, markAgentLoopRequest } from "@deepseek-ai/dsh-llm";
+import { LlmAdapter, LlmRuntime, markAgentLoopRequest } from "@deepseek-ai/dsh-llm";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -913,11 +913,11 @@ async function batchFixture(t, urgent = false) {
 
 // Keep the host's actual pairing, table classifier and notice generation.
 // Pin the meter prices so the boundaries do not depend on tokenizer versions.
-function priceRounds(t, x, prices, totalTokens = 48000) {
+function priceRounds(t, x, prices, totalTokens = 48000, floor = 12000) {
   const measured = x.meter.measure(x.session);
   const nodes = measured.nodes.map(n => ({ ...n, tokens: prices.has(n.seq) ? prices.get(n.seq) - 10 : 10 }));
   t.mock.method(x.controller(), "measure", () => ({ ...measured, nodes, totalTokens }));
-  assert.equal(minEconomicRelief(x.controller().policy.cfg.usableWindow), 12000);
+  assert.equal(minEconomicRelief(x.controller().policy.cfg.usableWindow), floor);
 }
 
 for (const penroPreset of ["latest", "experimental"]) {
@@ -945,29 +945,23 @@ for (const penroPreset of ["latest", "experimental"]) {
     assert.ok(!d.authorizedIds.includes(protectedGroup.id));
   });
 
-  for (const [prices, start, tail = 0, fit = MAX_ECON_FOLD_CHANGES, cacheWriteMultiplier = 1] of [
+  for (const [prices, start, fit = MAX_ECON_FOLD_CHANGES] of [
     // Four small blocks cannot borrow the fifth one's relief. It must be
     // explicitly listed instead, displacing the first one from the grant.
     [[2170, 2170, 2170, 2170, 21000], 1],
     [Array(7).fill(2170), null],
-    // The first four clear 12K, but rewriting a hidden 80K alone takes
-    // more than 30 cached reads to pay back. An earlier 80K is not a suffix.
-    [[4000, 4000, 4000, 4000, 80000], 1],
     [[80000, 4000, 4000, 4000, 4000], 0],
-    [Array(8).fill(4000), null, 50000],
     [[4000, 4000, 4000, 4000, 20000], 0],
-    [[4000, 4000, 4000, 4000, 20000], 1, 0, 4, 2],
-    // Trimming a long notice puts 80K back in the suffix. Recheck the
-    // visible three, and never grant even a single over-budget notice.
-    [[5000, 5000, 5000, 80000], 1, 0, 3],
-    [[17000], null, 0, 0],
+    // Trimming to fit must still clear the floor. A single oversized notice cannot be sent.
+    [[5000, 5000, 5000, 5000], 0, 3],
+    [[17000], null, 0],
     // Both four-range totals give 12K net when priced as one checkpoint.
     // Separate rounding leaves 11,999 in the first case and 12,000 in the second.
     [[3258, 3258, 3258, 3270], null],
     [[3261, 3261, 3261, 3261], 0],
-  ]) test(penroPreset + " prices the final routine ranges individually " + prices.join("/") + " write x" + cacheWriteMultiplier, async t => {
+  ]) test(penroPreset + " prices the final routine ranges individually " + prices.join("/"), async t => {
     const x = await setup(t, { penroPreset });
-    const opts = { priceRates: [1, 1, 1], contextWindow: 200000, cacheWriteMultiplier };
+    const opts = { priceRates: [1, 1, 1], contextWindow: 200000 };
     const costs = new Map();
     for (const [i, tokens] of prices.entries()) {
       x.begin("phase " + i);
@@ -976,9 +970,8 @@ for (const penroPreset of ["latest", "experimental"]) {
       x.end();
     }
     x.begin("continue");
-    if (tail) costs.set(x.round("latest", "retained").seq, tail);
     const c = x.controller();
-    priceRounds(t, x, costs, Math.max(48000, prices.reduce((n, v) => n + v, tail + 2600)));
+    priceRounds(t, x, costs, Math.max(48000, prices.reduce((n, v) => n + v, 2600)));
     if (fit < MAX_ECON_FOLD_CHANGES)
       t.mock.method(c, "estimate", text => (text.match(/ tokens, work/g) ?? []).length > fit ? 801 : 800);
     c.policy.rentDone = 1e9;
@@ -1004,66 +997,60 @@ for (const penroPreset of ["latest", "experimental"]) {
   });
 }
 
-for (const [position, count, split, shown] of [
-  ["prefix", 4, 0, 4], ["middle", 5, 2, 3], ["tail", 4, 4, 0],
-]) test("routine window prices retained system updates in the " + position, async t => {
-  const x = await setup(t, { localCut: false });
-  const opts = { priceRates: [1, 0.1, 5], contextWindow: 200000 };
-  const work = [], system = [];
-  function sections() {
-    for (let j = 0; j < 2; j++) {
-      const step = x.nextStep();
-      x.append("step/start", step);
-      const message = createSystemMessage("system change\n".repeat(8500));
-      system.push(x.append("system/message", { ...step, message }, { surfaceOp: "append" }).seq);
-      x.append("step/end", step);
-    }
-  }
-  for (let i = 0; i < count; i++) {
+test("DeepSeek-V4.1-Flash offers the oldest four completed ranges after 70 turns", async t => {
+  const x = await setup(t, { penroUsableWindow: 800000 });
+  const priceRates = [0.15, 0.003, 0.6];
+  Object.assign(x.agent.options, { model: "deepseek-v4.1-flash", contextWindow: 1000000, priceRates });
+  const costs = new Map();
+  // Average ~7.5K per turn, with enough relief in the oldest four to clear 32K.
+  for (let i = 0; i < 70; i++) {
     x.begin("phase " + i);
-    if (!i) x.notice(opts);
-    if (i === split) sections();
-    work.push(x.round("work" + i, "INFO healthy response\n".repeat(900)).seq);
+    if (!i) x.notice();
+    costs.set(x.round("work" + i, "result").seq, i < 4 ? 10000 : 7350);
     x.end();
   }
   x.begin("continue");
-  if (split === count) sections();
   const c = x.controller();
-  const prices = c.measure(x.session).nodes.filter(n => system.includes(n.seq));
-  assert.ok(prices.reduce((sum, n) => sum + n.tokens, 0) > 50000);
-  for (let i = 0; i < 20 && !x.notice(opts).messages.length; i++) x.round("carry" + i, "ok");
-  // A prefix is not rewritten. Crossing both updates cannot pay back,
-  // but three full ranges after the updates still clear the relief floor.
-  if (!shown) return assert.equal(c.grant, null);
-  assert.equal(c.grant.decision.mode, "done");
-  assert.equal(c.grant.decision.urgent, false);
-  assert.equal(c.grant.spans.size, shown);
-  const selected = [...c.grant.spans.values()].flatMap(seqs => seqs.split(",").map(Number));
-  assert.deepEqual(work.filter(seq => selected.includes(seq)), work.slice(-shown));
-  assert.ok(!system.some(seq => selected.includes(seq)));
+  priceRounds(t, x, costs, 525810, 32000);
+  assert.equal(c.policy.cfg.usableWindow, 800000);
+  assert.deepEqual(c.policy.cfg.rates, priceRates);
+  assert.equal(c.policy.settings.lambda, 2);
+  const decide = t.mock.method(c.policy, "decide");
+  for (let i = 0; i < 20; i++) {
+    const request = x.notice();
+    const d = decide.mock.calls.at(-1).result;
+    if (d.mode === "done") {
+      assert.equal(d.shouldNotify, true);
+      assert.equal(d.urgent, false);
+      assert.equal(d.inventory.completedNodes.length, 70);
+      assert.equal(request.messages.length, 1);
+      assert.match(c.grant.notice, /^<live_compact_notice>/);
+      assert.ok(c.estimate(c.grant.notice) <= 800);
+      assert.deepEqual([...c.grant.spans.keys()], d.inventory.completedNodes.slice(0, 4).map(g => g.id));
+      return;
+    }
+    x.round("carry" + i, "ok");
+  }
+  assert.fail("expected a routine done decision");
 });
 
-test("a shifted routine window earns its own rent and retries only the listed ranges", async t => {
+test("a shifted routine window skips a tiny prefix and retries only the listed ranges", async t => {
   const x = await setup(t);
   const opts = { priceRates: [1, 0.1, 5], contextWindow: 200000 };
   const costs = new Map();
-  for (let i = 0; i < 5; i++) {
+  for (const [i, tokens] of [2170, 2170, 2170, 2170, 21000].entries()) {
     x.begin("phase " + i);
     if (!i) x.notice(opts);
-    costs.set(x.round("work" + i, "facts\n".repeat(1300)).seq, i === 4 ? 80000 : 4000);
+    costs.set(x.round("work" + i, "facts\n".repeat(1300)).seq, tokens);
     x.end();
   }
   x.begin("continue");
   costs.set(x.round("latest", "retained").seq, 2350);
   const c = x.controller();
-  priceRounds(t, x, costs, 98600);
-  for (let step = 1; step <= 2; step++) {
-    assert.equal(x.notice(opts).messages.length, 0);
-    assert.equal(c.policy.rentDone, step * 91500);
-    x.round("extra" + step, "ok");
-  }
-  assert.equal(x.notice(opts).messages.length, 1);
+  priceRounds(t, x, costs);
+  for (let i = 0; i < 20 && !x.notice(opts).messages.length; i++) x.round("extra" + i, "ok");
   const original = c.grant;
+  assert.ok(original);
   const [hidden, ...listed] = original.decision.inventory.completedNodes.map(g => g.id);
   assert.deepEqual([...original.allowed], listed);
   const outer = outerCall(x);

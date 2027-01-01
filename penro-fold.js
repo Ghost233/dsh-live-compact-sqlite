@@ -146,10 +146,6 @@ function groupsOf(controller, session, measurement = controller.measure(session)
     const start = nodes[i];
     const e = session.eventAt(start);
     if (!["assistant/message", "tool/result", "user/message"].includes(e.type)) {
-      // A system section is retained, never removable. Charge it to the
-      // suffix exactly while the preceding group is still in that suffix.
-      const prior = result.at(-1);
-      if (prior) prior.trailingTokens = (prior.trailingTokens ?? 0) + (prices.get(start) ?? 0);
       barrierBefore = true;
       i++;
       continue;
@@ -1113,8 +1109,7 @@ export class PenroSessionController {
       return "<live_compact_notice>Completed ranges: " + entries.join(", ") + ".\n" + guidance + "</live_compact_notice>";
     };
     const routine = maxChanges === MAX_ECON_FOLD_CHANGES && this.policy.settings.preset !== "paper-v1";
-    const checkWindow = routine && !retry && this.policy.getNoticeWindowCheck(decision);
-    const qualifies = (shown, suffix) => {
+    const qualifies = (shown) => {
       if (!bypass && !routine) return true;
       // Each final block pays for its own checkpoint, even when all
       // eligible ranges fit in the notice. Retries inherit the original cap.
@@ -1126,24 +1121,13 @@ export class PenroSessionController {
       const summaryCount = decision.foldOnlyAuthorized ? shown.reduce((n, r) => n + r.groups.length, 0) : 0;
       const required = bypass ? minimumRelief : Math.min(minEconomicRelief(this.policy.cfg.usableWindow),
         summaryCount >= 4 ? 4000 : Infinity);
-      if (relief < required) return false;
-      if (!checkWindow) return true;
-      const removed = shown.reduce((sum, range) => sum + range.tokens, 0);
-      return checkWindow(relief, removed, suffix - removed);
+      return relief >= required;
     };
-    // Try the oldest eligible block first. Only a fresh economic proposal
-    // may slide. Count the retained suffix once from the first change,
-    // including protected groups and any ranges dropped to fit the notice.
-    const surfaceTokens = group => group.tokens + (group.trailingTokens ?? 0);
-    let suffix = checkWindow ? groups.reduce((sum, group) => sum + surfaceTokens(group), 0) : 0;
-    let cursor = 0, shown, notice;
-    const starts = checkWindow ? foldable.length : 1;
+    let shown, notice;
+    const starts = routine && !retry ? foldable.length : 1;
     for (let i = 0; i < starts; i++) {
-      if (checkWindow) {
-        while (groups[cursor] !== foldable[i].first) suffix -= surfaceTokens(groups[cursor++]);
-      }
       shown = foldable.slice(i, i + maxChanges);
-      while (shown.length && qualifies(shown, suffix)) {
+      while (shown.length && qualifies(shown)) {
         const text = render(shown);
         if ((!routine && shown.length === 1) || this.estimate(text) <= 800) {
           notice = text;
