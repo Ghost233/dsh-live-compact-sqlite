@@ -232,6 +232,8 @@ export function configSchema(z, stockSchema) {
     headroomTokens: count(0),
     retainTokens: count(0),
     compactionRetries: count(0),
+    summarizationProvider: z.string(),
+    summarizationModel: z.string(),
   };
   return z.object({
     ...Object.fromEntries(Object.entries(stockFields).map(([key, field]) => {
