@@ -93,7 +93,7 @@ export function localTransport(route) {
   const local = route.engine === "local";
   if (route.transport === "local" || (local && route.source !== "address" && route.source !== "unknown"))
     return "local";
-  let address = local || route.transport === "address";
+  let address = (local && route.source === "address") || route.transport === "address";
   for (const url of [route.baseUrl, route.baseURL, route.endpoint, route.url]) {
     if (!url) continue;
     const kind = endpointTransport(url);
