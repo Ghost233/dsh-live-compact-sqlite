@@ -43,6 +43,7 @@ function snapshotArray(input, max, count) {
 const URGENT_GAP = 4;
 const POST_FOLD_GAP = 8;
 const MIN_URGENT_RELIEF = 256;
+const MAX_TURN_FOLD_REJECTIONS = 2;
 const FOLD_REJECTION_COOLDOWN_STRIKES = 3;
 
 function foldRetryTrailer(willRetry) {
@@ -716,7 +717,7 @@ export class PenroSessionController {
       if (/shadow backup is full|unavailable session archive/i.test(reason)) {
         this.foldPausedForTurn = true;
         this.foldCooldownUntilStep = this.deadlineStep + 12;
-      } else if (this.turnFoldRejections >= 2 || this.consecutiveFoldRejections >= FOLD_REJECTION_COOLDOWN_STRIKES) {
+      } else if (this.turnFoldRejections >= MAX_TURN_FOLD_REJECTIONS || this.consecutiveFoldRejections >= FOLD_REJECTION_COOLDOWN_STRIKES) {
         this.foldPausedForTurn = true;
         if (this.consecutiveFoldRejections >= FOLD_REJECTION_COOLDOWN_STRIKES)
           this.foldCooldownUntilStep = this.deadlineStep + Math.min(32, 8 * (this.consecutiveFoldRejections - 1));
@@ -1302,13 +1303,15 @@ export class PenroSessionController {
       if (this.busy || this.pendingCorrection || this.state.opPin || this.state.maintenanceJob || this.engine.disposed)
         throw Error("Session busy");
       const outer = soloCall(this, groups, exec);
-      if (hasQueries) {
+      const willRetry = this.turnFoldRejections + 1 < MAX_TURN_FOLD_REJECTIONS &&
+        this.consecutiveFoldRejections + 1 < FOLD_REJECTION_COOLDOWN_STRIKES;
+      if (hasQueries || readFields.some(key => ownsField(args, key))) {
         if (this.grant) this.grant.retryStep = outer.seq;
-        throw Error("For fold or replace, send changes only. Remove queries and retry with the same changes. Use find separately to search.");
-      }
-      if (readFields.some(key => ownsField(args, key))) {
-        if (this.grant) this.grant.retryStep = outer.seq;
-        throw Error("For fold or replace, send changes only. Remove read arguments and retry.");
+        const remove = hasQueries ? "Remove queries" : "Remove read arguments";
+        const hint = willRetry && this.grant ? " and retry." : ".";
+        const search = hasQueries ? " Use find separately to search." : "";
+        const retries = this.grant || !willRetry ? foldRetryTrailer(willRetry) : "";
+        throw Error(`For fold or replace, send changes only. ${remove}${hint}${search}${retries}`);
       }
       // Validation, correction dispatch and commit all see the same own fields.
       const raw = hasChanges ? args.changes : undefined;
@@ -1334,8 +1337,6 @@ export class PenroSessionController {
       }
       this.busy = true;
       try {
-        const willRetry = this.turnFoldRejections < 1 &&
-          this.consecutiveFoldRejections + 1 < FOLD_REJECTION_COOLDOWN_STRIKES;
         return await commit(this, groups, changes, exec, outer, rawCount, foldRetryTrailer(willRetry));
       } finally {
         if (this.session === attachment) this.busy = false;
@@ -1640,16 +1641,17 @@ async function commit(controller, groups, changes, exec, outer, rawCount, retryT
   }
   const transferred = controller.policy.settings.preset !== "paper-v1" && primary?.onlySummaries &&
     deleted.length && deleted.every((plan) => plan.onlySummaries) ? [primary, ...deleted] : [];
-  const checkSaving = (selected, invalidPrice = false) => {
+  const checkSaving = (selected) => {
     const removedTokens = selected.reduce((sum, plan) => sum + plan.observation.removedTokens, 0);
     const summaryTokens = selected.reduce((sum, plan) => sum + plan.observation.summaryTokens, 0);
     const saving = removedTokens - summaryTokens;
     const required = minimumSaving(removedTokens);
-    if (!invalidPrice && saving >= required) return;
+    if (saving >= required) return;
     grant.retryStep = outer.seq;
     const overheadTokens = selected.reduce((sum, plan) => sum + (plan.text === null
       ? plan.observation.summaryTokens
       : engine.ctx.tokenMeter.estimateMessage(foldCheckpoint(pairing, plan.compactionId, "", plan.dir.text))), 0);
+    if (!Number.isSafeInteger(overheadTokens) || overheadTokens < 0) throw Error(`Invalid fold overhead${retryTrailer}`);
     const maxTextTokens = Math.max(0, removedTokens - required - overheadTokens);
     const rangeLabel = selected.map(plan => plan.rangeLabel).join(", ");
     throw Error(`Insufficient net saving for ${rangeLabel}: removed ${removedTokens} tok - summary ${summaryTokens} tok (overhead ${overheadTokens} tok) = ${saving} tok < required ${required} tok; keep summary text <= ${maxTextTokens} tok or pass text:null to delete${retryTrailer}`);
@@ -1660,7 +1662,11 @@ async function commit(controller, groups, changes, exec, outer, rawCount, retryT
     plan.saving = removedTokens - summaryTokens;
     const invalidPrice = [plan.price.shadowedTokenCount, removedTokens, summaryTokens]
       .some(tokens => !Number.isSafeInteger(tokens) || tokens <= 0);
-    if (invalidPrice || (!plan.override && !transferred.includes(plan))) checkSaving([plan], invalidPrice);
+    if (invalidPrice) {
+      grant.retryStep = outer.seq;
+      throw Error(`Invalid fold token counts for ${plan.rangeLabel}${retryTrailer}`);
+    }
+    if (!plan.override && !transferred.includes(plan)) checkSaving([plan]);
   }
   if (transferred.length && !primary.override) checkSaving(transferred);
   const boundaryError = deletionBoundaryError(grant.decision, [...used]);

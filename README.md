@@ -141,7 +141,7 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 
 > **个人分支 · dsh-live-compact-sqlite**
 >
-> 本仓库 Fork 自 [Tranquillitatis-Lab / dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)，初始基线为上游 1.2.0（提交 `95caa83`），当前同步上游 **1.4.3**（提交 `a8653d4`）。感谢 **MerkyorLynn** 与所有上游贡献者——Live Compact“边做边压、保留前缀、原文可回读”的设计非常契合我的使用习惯，本分支无意替代上游，只为解决我个人项目中的特定卡顿。
+> 本仓库 Fork 自 [Tranquillitatis-Lab / dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)，初始基线为上游 1.2.0（提交 `95caa83`），当前同步上游 **1.4.4**（提交 `d746c78`）。感谢 **MerkyorLynn** 与所有上游贡献者——Live Compact“边做边压、保留前缀、原文可回读”的设计非常契合我的使用习惯，本分支无意替代上游，只为解决我个人项目中的特定卡顿。
 >
 > **为什么做这个分支（个人项目个案，非上游普遍缺陷）**
 >
@@ -156,15 +156,15 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 > - **首次升级自动迁移**：检测到旧版原文文件时，通过上游统一的停机机制（`standDown`）自动暂停压缩（不影响 Host 其他功能），打包备份到 `<归档根>/backups/pre-sqlite-*/` 并校验可恢复后分批导入 SQLite；核验通过才清理已迁移的旧文件（备份始终保留），随后恢复压缩并由上游补录机制补齐暂停期间的记录。中断后下次启动自动续传；失败保留原数据并提示一次，绝不降级混写两套格式。
 > - **可离线退回官方版**：提供独立导出脚本，停写后可把 SQLite 中的全部记录（含最新数据）导出为上游兼容的文件格式，随时切回上游原版。
 > - **列表显示名区分**：在「插件」列表中的主标题显示为 **`dsh-live-compact-sqlite`**（通过官方 `locale` 元数据指定显示标题；内部包名 `name` 仍为上游 `dsh-live-compact`，`gate.js` 与上游测试零改动，方便跟随上游合并）。
-> - **方便跟随上游**：SQLite 实现集中在独立的 `sqlite-store.js`、`sqlite-migrate.js`、`sqlite-export.js` 三个模块，上游源码只保留极少量调用入口；CI 与发版只针对当前 Station 使用的 DSH `0.3.0-rc.4` 做定点兼容检查并运行 SQLite 专项测试（`npm run test:sqlite`），不再维护旧版本宿主兼容性测试矩阵。
+> - **方便跟随上游**：SQLite 实现集中在独立的 `sqlite-store.js`、`sqlite-migrate.js`、`sqlite-export.js` 三个模块，上游源码只保留极少量调用入口；CI 覆盖 DSH 0.3 和 0.4，发版前验证 SQLite 归档、预设接管与回读。
 >
 > **个人版安装与版本**
 >
-> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.5.0`** 基于上游 `1.4.3`，支持离线接管归档与决策日志，使用事务计量容量，保留原有压缩策略），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
+> 个人版从 `10.0.0` 起采用纯数字版本号（当前 **`10.5.1`** 基于上游 `1.4.4`，支持离线接管归档与决策日志，使用事务计量容量，保留原有压缩策略），兼容 Station 内置 GitHub Release 检查与更新。推送 `v<版本号>` 标签会由 GitHub Actions（`.github/workflows/release.yml`）自动测试并发布 `.tgz` 到 [GitHub Releases](https://github.com/Ghost233/dsh-live-compact-sqlite/releases)。
 >
-> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.5.0/dsh-live-compact-10.5.0.tgz
-> - **Station 桌面端**：下载 `.tgz` 在插件设置中离线安装，或在插件管理中将 `dsh-live-compact` 依赖指定为上述 URL。
-> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.5.0/dsh-live-compact-10.5.0.tgz`
+> - **下载直链**：https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.5.1/dsh-live-compact-10.5.1.tgz
+> - **Station 桌面端**：在 Station 插件管理中绑定 GitHub 仓库 `Ghost233/dsh-live-compact-sqlite`，检查更新并选择正式版。
+> - **CLI（非 desktop profile）**：`dsh plugin --profile <profile> add https://github.com/Ghost233/dsh-live-compact-sqlite/releases/download/v10.5.1/dsh-live-compact-10.5.1.tgz`
 >
 > 安装后无需任何配置，默认使用 SQLite。
 >

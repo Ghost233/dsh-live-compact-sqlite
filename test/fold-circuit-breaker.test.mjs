@@ -28,6 +28,31 @@ function prompt(x) {
   return text;
 }
 
+test("mixed fold arguments stop suggesting retries when paused", async t => {
+  const x = await fixture(t);
+  for (const extra of [{ queries: ["record"] }, { offset: 0 }]) {
+    prompt(x);
+    const call = outerCall(x);
+    const changes = [change([...x.controller().grant.allowed][0])];
+    await assert.rejects(x.context({ action: "fold", changes, ...extra }, call.exec),
+      extra.queries ? /Remove queries and retry/ : /Remove read arguments\. .*0 retries left/);
+    call.finish();
+  }
+  assert.equal(x.controller().foldPausedForTurn, true);
+});
+
+test("invalid fold token counts do not suggest a summary budget", async t => {
+  const x = await fixture(t);
+  prompt(x);
+  const call = outerCall(x);
+  const changes = [change([...x.controller().grant.allowed][0])];
+  const estimate = x.meter.estimateMessage.bind(x.meter);
+  t.mock.method(x.meter, "estimateMessage", m => m.source?.kind === "spine-fold" ? NaN : estimate(m));
+  await assert.rejects(x.context({ action: "fold", changes }, call.exec), /Invalid fold token counts for \w+ \(1 retry left/);
+  call.finish();
+  assert.ok(!x.session.snapshotEvents().some(event => event.type === "compaction/prune"));
+});
+
 test("#300 count errors preserve the uncapped count and remaining retries", async t => {
   const x = await fixture(t);
   for (const count of [12, 0]) {
