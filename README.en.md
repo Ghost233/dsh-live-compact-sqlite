@@ -1,4 +1,4 @@
-# DSH Live Compact v1.4.3
+# DSH Live Compact v1.4.4
 
 <p align="center">
   <img src="docs/penro-v121-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.1 4-Repo Capability Alignment Matrix" width="100%">
@@ -6,12 +6,19 @@
 
 [中文说明](README.md) · [Installation](#installation) · [Benchmarks](#benchmarks) · [Changelog and contributor credits](CHANGELOG.md)
 
+## Changes in v1.4.4 (2027-01-02)
+
+- Preset takeover no longer causes `unmanaged-plugin` or `restart-required` during updates or removal. Uninstalling restores the original preset engine (#297).
+- Hosted providers without a `baseURL` use cloud billing. Token meter failures identify the provider and appear once when the turn ends without new content (#298).
+- Set `summarizationProvider` and `summarizationModel` together in compaction settings, or clear both to use the current session model by default. Configure per-model `modelPolicies` in `cordis.patch.yml` (#299).
+- Fold rejections report valid ranges, change counts, token budgets and retries left. Two rejections still pause folding for the turn (#300).
+
+![DSH Live Compact v1.4.3 Native 1M Paper §4.2 Benchmark](docs/benchmark-dsh-v143-ds41flash-1m.png)
+
 ## Changes in v1.4.3 (2027-01-01)
 
 - Fixed a P0 multi-turn L3 folding deadlock introduced in v1.4.1 (#272). As in Penro Loop v1.2.1, only `PolicyController.decide()` evaluates whole-pool economics. Small batches no longer pay for rewriting the entire remaining suffix.
 - `offer()` retains per-range profitability checks (#286) and checks up to four displayed ranges against `minEconomicRelief` and the 800-token notice budget. It starts with the oldest ranges and slides past a prefix that saves too little.
-
-![DSH Live Compact v1.4.0 Native 1M Paper §4.2 Benchmark](docs/benchmark-dsh-v140-ds41flash-1m.png)
 
 ## Changes in v1.4.2 (2026-12-31)
 
@@ -34,12 +41,12 @@
 
 ## Benchmarks
 
-### v1.4.0 Native 1M Paper §4.2 Benchmark (`DeepSeek-V4.1-Flash` · K3.2 Flash Judge)
+### v1.4.3 Native 1M Paper §4.2 Benchmark (`DeepSeek-V4.1-Flash` · K3.2 Flash Judge)
 
-Aligned with **`arXiv:2612.27532` §4.2 Table 3** (`1,000K` context window, `maxTokens=16,384`; all three arms on LongDS-145 judged uniformly by **Kimi Code `K3.2 Flash` (`temp=1`)**; full structured JSON in [`docs/benchmark-dsh-v140-1m.json`](docs/benchmark-dsh-v140-1m.json)):
+Aligned with **`arXiv:2612.27532` §4.2 Table 3** (`1,000K` context window, `maxTokens=16,384`; paired Stock vs `v1.4.3` on LongDS-145 judged uniformly by **Kimi Code `K3.2 Flash` (`temp=1`)**; full structured JSON in [`docs/benchmark-dsh-v143-1m.json`](docs/benchmark-dsh-v143-1m.json)):
 
-- **React-8 SWE**: strict binary solves jumped from **`0/8` (Stock & v1.3.5) to `4/8`** (`S3–S6` consecutive `100.00%`, `S1 99.05%`, `S2 99.52%`, mean **`88.28%`** vs Stock `26.76%` **`+61.52 pp`**), peak context **`793.2K → 633.1K (−20.2%)`**, KV hit **`98.58% (+0.64 pp)`**, **`2,017s` (`−22.4%`) faster than `v1.3.5`**, **`0`** native compactions.
-- **LongDS-145**: **`55/145 (37.93%)`** beating Stock `54/145` with **`0` native compactions (`1 → 0`)** under active L3-primary folding (`L1=36 / L2=49 / L3=136`, peak `794.5K < 838.9K`, KV `98.28%`).
+- **React-8 SWE**: strict binary solves jumped from **`0/8` (Stock) to `6/8`** (`S1–S6` six consecutive `100.00%`, `S7 98.57%`, S1–S7 mean **`99.80%`**, 8-stage mean **`89.14%`** vs Stock `26.76%` **`+62.38 pp`**), peak context **`793.2K → 591.9K (−25.4%)`**, uncached input **`2,203.0K` below Stock (`2,219.2K`)**, KV hit **`98.96% (+1.02 pp)`**, **`0`** native compactions.
+- **LongDS-145**: **`62/145 (42.76%)`** beating Stock `54/145` by **`+8` tasks (`+5.52 pp`, `football 20→29`)** with **`−8.8%` total input (`−26.35M` tokens)**, **`−18.1%` wall clock (`17.6 min` faster)**, peak **`757.7K < 800.0K`**, **`0` native compactions (`1 → 0`)**, and combined KV **`98.92%` > Stock `98.83%`**.
 
 ## Installation
 
@@ -61,8 +68,8 @@ dsh plugin --profile headless add dsh-live-compact
 
 | Project | Version | Installation |
 | --- | --- | --- |
-| **DSH Live Compact** | `v1.4.3` | `dsh plugin --profile web add dsh-live-compact` |
-| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | `v0.4.2` | `pi install npm:pi-live-compact` |
+| **DSH Live Compact** | `v1.4.4` | `dsh plugin --profile web add dsh-live-compact` |
+| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | `v0.4.3` | `pi install npm:pi-live-compact` |
 | **[Codex Live Compact](https://github.com/MerkyorLynn/codex-live-compact)** | `v0.3.2` | [Codex guide](https://github.com/MerkyorLynn/codex-live-compact#readme) |
 | **[AGY Live Compact](https://github.com/MerkyorLynn/agy-live-compact)** | `v0.3.2` | [Antigravity guide](https://github.com/MerkyorLynn/agy-live-compact#readme) |
 

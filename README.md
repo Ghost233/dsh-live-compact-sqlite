@@ -1,3 +1,7 @@
+## 10.5.1 · 上游 v1.4.4
+
+同步 DSH 0.4 预设热重载与卸载修复、托管路由计费识别、摘要服务商与模型配对设置，以及 L3 折叠失败提示和重试限制。保留 SQLite 归档与精准预览。
+
 ## 10.5.0 · 上游 v1.4.3
 
 修复长对话中 L3 折叠通知重复计算缓存重写成本的问题。保留策略层的收益判断、通知门槛和 SQLite 归档保护。
@@ -178,7 +182,7 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 > ---
 >
 > 以下为**上游文档原文**，其中的安装命令、npm 包名和下载链接均指向上游官方发行版。
-# 边做边压 Live Compact v1.4.3
+# 边做边压 Live Compact v1.4.4
 
 <p align="center">
   <img src="docs/penro-v121-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.1 跨四仓能力对齐矩阵" width="100%">
@@ -186,12 +190,19 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 
 [English guide](README.en.md) · [安装](#安装) · [窗口与计费](#window-billing) · [版本变更](CHANGELOG.md)
 
+## v1.4.4 更新（2027-01-02）
+
+- 接管预设后，更新或卸载插件不再因预设实例触发 `unmanaged-plugin` 和 `restart-required`。卸载时恢复原压缩引擎（#297，感谢 @QiNuoTu）。
+- 未提供 `baseURL` 的托管服务按云端计费处理。计量失败会标明服务商，同一轮末内容未变时只记录一次（#298，感谢 @Scarle7）。
+- 「大压缩」可成对设置摘要服务商 ID 和摘要模型 ID，同时留空即可清除覆盖（#299，感谢 @fromzero1501）。
+- 阶段折叠被拒时提示可用区间、提交数量、节省预算和剩余重试次数。单轮两次拒绝后仍暂停折叠（#300，感谢 @TholeRab）。
+
+![DSH Live Compact v1.4.3 原生 1M 论文 §4.2 基准全量实测](docs/benchmark-dsh-v143-ds41flash-1m.png)
+
 ## v1.4.3 更新（2027-01-01）
 
 - 修复 v1.4.1 引入的多轮会话 L3 折叠死锁（P0，#272）。与 Penro Loop v1.2.1 对齐，由 `PolicyController.decide()` 统一评估整池收益，避免每批重复计算后缀重写成本。
 - `offer()` 保留逐段收益检查（#286），按从旧到新的顺序选择最多四段，检查 `minEconomicRelief` 和 800 token 公告预算。最早一批节省不足时，窗口向后滑动。
-
-![DSH Live Compact v1.4.0 原生 1M 论文 §4.2 基准全量实测](docs/benchmark-dsh-v140-ds41flash-1m.png)
 
 ## v1.4.2 更新（2026-12-31）
 
@@ -212,15 +223,22 @@ node bin/export-sqlite-to-files.mjs "$SHADOW_ROOT" "$NEW_EMPTY_DIR"
 - **修复 #246，首轮即对齐宿主。** 128K 窗口下，DSH 0.2/0.3 与 0.4 的 `usableWindow` 分别为 49,152 和 65,536，1M 下均为 838,860。可用 `penroUsableWindow` 收紧预算。`latest` 恢复累计 `archiveMisses`，回读越多，后续折叠越谨慎。常规 L3 新增次线性增长的最低占用门槛，自动估价时缓存读取费率最多按输入费率的 10% 计算。每批最多 4 段，折叠后 8 步暂停累积租金。
 - **保留全部 6 个社区 PR 和安全修复。** 感谢 @Carvyo（#241、#242、#243）和 @ggfgfgf-on（#238、#244、#245），以及 @a135309、@IThinkItsaName、@xlinshan 的反馈。保留会话交接、归档写入与回读校验、Windows 文件保护及 #236 线性回收修复。详见[变更记录](CHANGELOG.md)。
 
-## v1.4.0 · Penro Loop v1.2.1 新架构原生 1M 全量实测（arXiv:2612.27532 · DeepSeek-V4.1-Flash · K3.2 Flash 终判）
+## v1.4.3 · Penro Loop v1.2.1 新架构原生 1M 全量实测（arXiv:2612.27532 · DeepSeek-V4.1-Flash · K3.2 Flash 终判）
 
-对齐 **`arXiv:2612.27532` §4.2 Table 3**，DeepSeek Harness + **DeepSeek-V4.1-Flash**（原生 `1,000K` 上下文窗口、`maxTokens=16,384`）完成三代版本同窗实测（`React-8` 官方 Playwright + Vitest 核验；`LongDS-145` 全部 3 组统一由 **Kimi Code `K3.2 Flash` (`temp=1`)** 同口径 XML 终判；原始结构化数据见 [`docs/benchmark-dsh-v140-1m.json`](docs/benchmark-dsh-v140-1m.json)）：
+对齐 **`arXiv:2612.27532` §4.2 Table 3**，DeepSeek Harness + **DeepSeek-V4.1-Flash**（原生 `1,000K` 上下文窗口、`maxTokens=16,384`）完成「Stock 原版 vs `v1.4.3`」同窗配对全量实测（`React-8` 官方 Playwright + Vitest 核验；`LongDS-145` 统一由 **Kimi Code `K3.2 Flash` (`temp=1`)** 同口径 XML 终判；原始结构化数据见 [`docs/benchmark-dsh-v143-1m.json`](docs/benchmark-dsh-v143-1m.json)）：
 
-- **React-8 SWE 严格二值满分从 0 破局（`0/8 → 4/8`）**：**`S3–S6` 连续 4 阶段拿下 `100.00%` 满分**、`S1 99.05% / S2 99.52%`，8 阶均分 **`88.28%`**（较原版 `26.76%` **`+61.52 pp`**）；峰值压降 **`793.2K → 633.1K (−20.2%)`**，KV 命中 **`98.58% (+0.64 pp)`**，端到端耗时比 `v1.3.5` 快 **33.6 分钟（`9,018.3s → 7,001.6s, −22.4%`）**，**`0` 次原生大压缩**。
-- **LongDS-145 零原生压缩 + 反超原版**：K3.2 Flash 同口径 **`55/145 (37.93%)`** 反超原版 **`54/145 (37.24%)`**（`fd:13 fb:24 eq:13 mv:5`），L3 升主力真实触发 **`L1=36 / L2=49 / L3=136`**，原生有损大压缩 **`1 → 0 (−100%)`**（峰值 `794.5K` 全程未触 `838.9K` 宿主线，KV `98.28%`；第 80 轮遭遇单轮模型循环消耗 133.8M / 24 次 L3 折叠亦稳守 `0` 原生压缩）。
+- **React-8 SWE 狂揽六连满分（`0/8 → 6/8`）**：**`S1–S6` 连续 6 阶段全斩 `100.00%` 满分**、`S7 98.57%`（前 7 阶均分 **`99.80%`**），8 阶均分 **`89.14%`**（较原版 `26.76%` **`+62.38 pp`**）；峰值压降 **`793.2K → 591.9K (−25.4%)`**，未缓存输入 **`2,203.0K` 低于原版 (`2,219.2K`)**，KV 命中 **`98.96% (+1.02 pp)`**，**`0` 次原生压缩**。
+- **LongDS-145 反超原版 `+8` 题创纪录 + 全程 `0` 原生压缩**：K3.2 Flash 同口径 **`62/145 (42.76%)`** 大幅领先原版 **`54/145 (37.24%)`**（`fd:14 fb:29 eq:16 mv:3`，`football 20→29` 暴涨 `+9`）；总输入直降 **`299.59M → 273.24M (−8.8%，净省 2,635 万 Token)`**，峰值压降 **`800.0K → 757.7K (−5.3%)`**，端到端提速 **17.6 分钟（`5,839.7s → 4,784.6s, −18.1%`）**，原生有损大压缩 **`1 → 0`**；双赛道合并 KV **`98.92%`** 超原版且总耗时低于原版（较 `v1.4.0` 快 **100.5 分钟**）。
 
 <details>
-<summary>历史版本基准归档：v1.3.5 原生 1M 实测（GLM-5.3 判分 62/145 / React-8 98.08%）、v1.3.0 双模型前后端 52 题 &amp; 论文 §4.1 128K 三模型 618 轮</summary>
+<summary>历史版本基准归档：v1.4.0 原生 1M 实测（4/8 满分 / LongDS 55/145）、v1.3.5 原生 1M 实测（GLM-5.3 判分 62/145 / React-8 98.08%）、v1.3.0 双模型前后端 52 题 &amp; 论文 §4.1 128K 三模型 618 轮</summary>
+
+### v1.4.0 · Penro Loop v1.2.1 新架构原生 1M 全量实测（DeepSeek-V4.1-Flash · K3.2 Flash 终判）
+
+原始结构化数据见 [`docs/benchmark-dsh-v140-1m.json`](docs/benchmark-dsh-v140-1m.json)：
+
+- **React-8 SWE**：**`0/8 → 4/8` 满分**（`S3–S6` 连续 `100.00%`，8 阶均分 `88.28%`、`+61.52 pp` vs 原版），峰值 `633.1K (−20.2%)`，KV `98.58%`，`0` 原生压缩。
+- **LongDS-145**：`55/145 (37.93%)` 反超原版 `54/145`（`L1=36 / L2=49 / L3=136`），原生压缩 `1 → 0`，KV `98.28%`。
 
 ### v1.3.5 · 原生 1M 论文 §4.2 基准全量实测（arXiv:2612.27532 · DeepSeek-V4.1-Flash · 306/306 双赛道全胜）
 
@@ -309,7 +327,7 @@ dsh-live-compact --version
 
 [小切开关建议](#localcut) · [修复 #104 旧会话](#修复-104-旧会话) · [恢复旧卡](#恢复旧卡) · [版本变更](CHANGELOG.md)
 
-> [Live Compact 家族](#姐妹项目) · DSH v1.4.3 · Pi v0.4.2 · Codex v0.3.2 · AGY v0.3.2
+> [Live Compact 家族](#姐妹项目) · DSH v1.4.4 · Pi v0.4.3 · Codex v0.3.2 · AGY v0.3.2
 
 ## Penro 预设与会话控制
 
@@ -660,8 +678,8 @@ dsh-live-compact repair-v4 /path/to/session.v4.jsonl.zstd
 
 | 项目 | 面向宿主 | 当前版本 | 核心特点 | 安装方式 | 各自宿主实测 |
 | --- | --- | :---: | --- | --- | --- |
-| **DSH Live Compact**（上游原版） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| 0.2.2-rc.1 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <0.5.0-0 \|\| >=0.4.1-alpha.1 <0.5.0-0`，headless / 网页端 / 桌面端) | `v1.4.3` | L3 优先语义折叠，L2 高压无损托底，本地与包月模式保留 KV 缓存 | `dsh plugin --profile web add dsh-live-compact` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
-| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.4.2` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 0.1.8 历史实测，整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
+| **DSH Live Compact**（上游原版） | **DSH** (`>=0.2.0-rc.2 <0.3.0-0 \|\| 0.2.2-rc.1 \|\| >=0.3.0-rc.2 <=0.3.0 \|\| >=0.4.0-alpha.1 <0.5.0-0 \|\| >=0.4.1-alpha.1 <0.5.0-0`，headless / 网页端 / 桌面端) | `v1.4.4` | L3 优先语义折叠，L2 高压无损托底，本地与包月模式保留 KV 缓存 | `dsh plugin --profile web add dsh-live-compact` | 1.2.0 四模型前后端整题 85/104，检查 2,636/2,668，缓存 94.32%（[实测报告](docs/benchmark-dsh-1.2.0.md)） |
+| **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | **Pi** (`@earendil-works/pi-coding-agent` `^1.5.2`) | `v0.4.3` | 接入 Pi `turn_end` / `context_edit`；自适应任务护栏（`<85%` 保护当前任务、下一题首轮单批清空旧任务）；支持与 Billion Context 共存让权及 `live_compact_recall` | `pi install npm:pi-live-compact` | 0.1.8 历史实测，整题 `40/60`（+2）、Rubric `1,126/1,173`（+21）、总 Prompt `−30.5%`、重读已裁 `79→0`（[报告](https://github.com/MerkyorLynn/pi-live-compact/blob/main/docs/benchmark-pi-0.1.8.md)） |
 | **[Codex Live Compact](https://github.com/MerkyorLynn/codex-live-compact)** | **Codex** | `v0.3.2` | 支持 Codex CLI 和 Desktop | [安装说明](https://github.com/MerkyorLynn/codex-live-compact#readme) | — |
 | **[AGY Live Compact](https://github.com/MerkyorLynn/agy-live-compact)** | **Antigravity** | `v0.3.2` | 适配 Antigravity（`agy`） | [安装说明](https://github.com/MerkyorLynn/agy-live-compact#readme) | — |
 
@@ -927,7 +945,7 @@ Windows 下归档目录较深时，恢复写入标记的完整路径可能达到
 | 声明能完整重放历史的 Responses 路由 | 常用 → 无状态 Responses 路由（高级）。不确定时留空 |
 | 调整入站归档、Penro 预设或阶段折叠 | 归档与折叠 |
 | 改起切阈值、保留轮数、单次上下限或冷却时间 | 小切参数 |
-| 改触发比例、预留空间、重试次数或摘要模型 | 大压缩 |
+| 改触发比例、预留空间、重试次数或专用摘要服务商与模型 | 大压缩 |
 
 ![Live Compact 常用设置与三层策略预览](docs/live-compact-settings.png)
 
@@ -976,6 +994,8 @@ Windows 下归档目录较深时，恢复写入标记的完整路径可能达到
 | `SPINE_STOCK_FAIL` | 无 | **仅供测试**：设为 `1` 时禁止回退原版引擎。 |
 
 **额度耗尽后换模型**　切换到仍有额度的模型后，可在会话空闲时执行 `/compact`，也可以直接继续提问。Live Compact 在 DSH 切换检查或会话中读到新选择时，官方大压缩会跟随新模型。若已配置专用摘要模型，默认仍按目标模型的 `modelPolicies` 和全局摘要配置执行。
+
+在插件设置的「大压缩」中，同时填写「摘要服务商 ID」(`summarizationProvider`) 和「摘要模型 ID」(`summarizationModel`) 即可指定专用摘要模型。两项同时留空可清除覆盖，默认使用当前会话模型。按模型配置的 `modelPolicies` 仍在 `cordis.patch.yml` 中设置。
 
 如需覆盖专用摘要模型，在插件设置的「大压缩」中将「大压缩使用当前模型」选为「开启」并保存，也可在 Live Compact 的配置中设置 `forceCurrentModel: true`。默认值为 `false`。开启后，后续官方大压缩始终使用当前会话的模型。换供应商时，待摘要的历史会发送给新供应商。已有预设使用加载时的配置，修改根设置后需重新加载相应预设。
 

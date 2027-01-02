@@ -28,6 +28,44 @@ function prompt(x) {
   return text;
 }
 
+test("#300 count errors preserve the uncapped count and remaining retries", async t => {
+  const x = await fixture(t);
+  for (const count of [12, 0]) {
+    prompt(x);
+    const call = outerCall(x);
+    await assert.rejects(x.context({ action: "fold", changes: Array(count).fill(change("r000001")) }, call.exec),
+      count ? /Expected 1–8 changes \(got 12; submit at most 8 listed entries.*1 retry left on next step/
+        : /Expected 1–8 changes \(got 0; pass 1–8 non-overlapping listed entries.*0 retries left; stage fold is now paused/);
+    call.finish();
+  }
+  assert.equal(x.controller().foldPausedForTurn, true);
+});
+
+test("#300 crossing a user boundary lists legal splits and overlap identifies the reused group", async t => {
+  const x = await fixture(t, 3);
+  prompt(x);
+  const [a, b, c] = [...x.controller().grant.allowed];
+  const call = outerCall(x);
+  await assert.rejects(x.context({ action: "fold", changes: [change(a), { ...change(b), end_id: c }] }, call.exec),
+    new RegExp(`crosses unlisted user group .*; submit separate changes: ${b}, ${c} .*1 retry left`));
+  call.finish();
+  prompt(x);
+  const retry = outerCall(x);
+  await assert.rejects(x.context({ action: "fold", changes: [change(b), change(b)] }, retry.exec),
+    new RegExp(`Protected or stale range: ${b} overlaps another change at ${b}; submit non-overlapping listed ranges .*0 retries left`));
+  retry.finish();
+});
+
+test("#300 expired grant points to a new notice without advertising a retry", async t => {
+  const x = await fixture(t);
+  prompt(x);
+  x.controller().invalidateGrant();
+  const call = outerCall(x);
+  await assert.rejects(x.context({ action: "fold", changes: [] }, call.exec),
+    /No current fold notice \(grant expired, already used, or paused for this turn; wait for a new <live_compact_notice> and continue the task normally\)$/);
+  call.finish();
+});
+
 function nextTurn(x) {
   x.end();
   x.begin("continue");
@@ -222,7 +260,7 @@ for (const limit of [8, 4]) test(`only the ${limit} displayed ranges are authori
   assert.equal(matches.length, 11);
   const outer = outerCall(x);
   await assert.rejects(x.context({ action: "fold", changes: [change(matches[limit].id)] }, outer.exec),
-    /Protected or stale range/);
+    new RegExp("Protected or stale range: .*use listed entries: " + shown.join(", ") + " .*1 retry left"));
   outer.finish();
 });
 
@@ -1092,7 +1130,14 @@ for (const oversized of [false, true]) test(`direct retry at expiry prices the f
   x.append("tool/call", { ...pair, callId: call.id, name: call.name, arguments: call.arguments });
   const submit = x.context(args, { callId: call.id });
   if (oversized) {
-    await assert.rejects(submit, /Insufficient net saving after fold exchange/);
+    await assert.rejects(submit, error => {
+      const match = /Insufficient net saving after fold exchange: gross saving (\d+) tok - call\+receipt (\d+) tok = (-?\d+) tok < required 256 tok; shorten summary text by >= (\d+) tok .*0 retries left/.exec(error.message);
+      assert.ok(match, error.message);
+      const [, gross, exchange, net, deficit] = match.map(Number);
+      assert.equal(net, gross - exchange);
+      assert.equal(deficit, 256 - net);
+      return true;
+    });
     assert.equal(x.session.snapshotEvents().some(e => e.type === "compaction/prune"), false);
     assert.equal(c.exchangeTokens, 150);
   } else {
@@ -1372,7 +1417,14 @@ test("a profitable urgent batch cannot subsidize a growing image range", async t
   const submit = x.context({ action: "fold", changes }, call.exec);
   const cards = prices.mock.calls.filter(call => call.arguments[0].source?.kind === "spine-fold").map(call => call.result);
   assert.deepEqual([removed[0] - cards[0], removed[1], cards[1]], [7113, 2115, 2246]);
-  await assert.rejects(submit, /Insufficient net saving/);
+  await assert.rejects(submit, error => {
+    const match = /Insufficient net saving for (\w+): removed 2115 tok - summary 2246 tok \(overhead (\d+) tok\) = -131 tok < required 256 tok; keep summary text <= (\d+) tok or pass text:null to delete .*1 retry left/.exec(error.message);
+    assert.ok(match, error.message);
+    assert.equal(match[1], ids[1]);
+    assert.equal(Number(match[2]), cards[2]);
+    assert.equal(Number(match[3]), 2115 - 256 - cards[2]);
+    return true;
+  });
   assert.equal(x.session.snapshotEvents().some(e => e.type === "compaction/prune"), false);
   assert.ok(before.every(seq => x.session.surface.nodes.includes(seq)));
 });

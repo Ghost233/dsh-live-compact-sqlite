@@ -3724,7 +3724,12 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       state.lastStoppingTurnStartSeq = -1;
       state.lastStoppingTurnEndSeq = -1;
     }
-    if (sameStoppingTurn) {
+    const tail = events.at(-1);
+    const duplicateMeterFailure = Number.isInteger(activeStartSeq) &&
+      state.stoppingMeterFailedStartSeq === activeStartSeq &&
+      (tail?.seq === boundary?.seq ? events.at(-2) : tail)?.seq === state.stoppingMeterFailedTailSeq;
+    state.stoppingMeterFailedStartSeq = state.stoppingMeterFailedTailSeq = undefined;
+    if (sameStoppingTurn || duplicateMeterFailure) {
       state.lastMaintenanceTurnEndSeq = state.turnEndSeq;
       state.lastStoppingTurnStartSeq = -1;
       state.lastStoppingTurnEndSeq = -1;
@@ -3757,6 +3762,19 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     this.pendingCuts.add(job);
   }
 
+  measureSession(agent, { provider = "", baseURL = "" } = {}) {
+    try {
+      return this.ctx.tokenMeter.measure(agent.session);
+    } catch (error) {
+      if (!provider && !baseURL) {
+        try { ({ provider, baseURL } = this.providerRoute(agent)); } catch {}
+      }
+      const wrapped = new Error(`token-meter (${provider || "unknown"}${baseURL ? "" : ", no baseURL"}): ${error?.message || error}`, { cause: error });
+      wrapped.spineMeterError = true;
+      throw wrapped;
+    }
+  }
+
   async tryMidTurnCut({ agent, signal, turn, step, messages }, revision) {
     if (!currentAgent(this, agent, lifecyclePairing) || !hybridSettings(this.liveConfig).localCut) return false;
     const { session } = agent;
@@ -3784,7 +3802,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     if (charges.length >= MID_TURN_MAX_CUTS || spent >= MID_TURN_REWRITE_LIMIT) return;
     const settings = localCutPolicy(agent, this, state);
     if (settings.preserve) return false;
-    const { totalTokens } = this.ctx.tokenMeter.measure(session);
+    const { totalTokens } = this.measureSession(agent);
     if (totalTokens < settings.pressureStart && state.penro?.defersLocalCut) return false;
     if (budget.after !== null && totalTokens < budget.after + MID_TURN_MIN_GAIN) return;
     if (!(totalTokens >= URGENT_TOKENS && totalTokens >= settings.minTokens &&
@@ -3905,6 +3923,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           maintenanceRetry: true,
           skipCapture: true,
           stoppingTurn,
+          turnStopping: !midTurn,
           observation,
         });
         if (midTurn) {
@@ -4561,7 +4580,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           if (guarded && !guardedPressureFallback(agent, this, state, midTurn)) return;
           const resolved = this.engineFor(agent, ev, undefined, { billing: true });
           const settings = localCutPolicy(agent, this, state, resolved, guarded);
-          let measurement = this.ctx.tokenMeter.measure(agent.session);
+          let measurement = this.measureSession(agent);
           const settleTurnBaseline = () => {
             if (midTurn) return;
             state.turnBase = measurement.totalTokens;
@@ -4616,7 +4635,9 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           // Cache billing and the local emergency boundary are independent.
           // Reuse the captured log so resumed sessions keep observed cache evidence.
           const local = resolved.engine === "local";
-          const proxy = local && resolved.source === "address" &&
+          // Interrupted responses alone cannot establish cache economics for an unknown route (#162).
+          const hosted = resolved.source === "unknown" && !ev.findLast(e => e?.type === "assistant/message")?.data?.interrupted;
+          const proxy = local && (resolved.source === "address" || hosted) &&
             (!settings.preserve || observedCache(agent.session, ev, this.providerRoute(agent)));
           const cacheEconomicsActive = !local || proxy;
           const urgentLocal = local && last >= URGENT_TOKENS && last > settings.keepRoundTokens;
@@ -4794,7 +4815,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
                 }
                 break;
               }
-              measurement = this.ctx.tokenMeter.measure(agent.session);
+              measurement = this.measureSession(agent);
               const after = measurement.totalTokens;
               if (budget) {
                 // Retain the reservation if metering comes in lower.
@@ -4883,6 +4904,10 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
           cancelled = true;
           markObservationCancelled(observation, signal.aborted ? abortReason() : "agent-aborted");
         } else {
+          if (error?.spineMeterError === true && options.turnStopping) {
+            state.stoppingMeterFailedStartSeq = latestTurnStart(ev)?.seq;
+            state.stoppingMeterFailedTailSeq = (ev.at(-1)?.type === "turn/end" ? ev.at(-2) : ev.at(-1))?.seq;
+          }
           setObservationReason(observation, message || "maintenance-error");
         }
         this.ctx.logger?.warn?.(`spine ${midTurn ? "mid-turn" : "after-turn"} skipped: ${message}`);

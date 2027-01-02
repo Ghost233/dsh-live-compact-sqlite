@@ -293,7 +293,7 @@ test("shared capacity is optional, editable, and resettable in either settings s
 test("native slot exposes takeover, common and advanced fields", () => {
   const ui = harness();
   assert.equal(ui.entry.key, "dsh-live-compact#compaction-spine");
-  assert.equal(ui.fields().length, 40);
+  assert.equal(ui.fields().length, 42);
   const floor = ui.fields().find(field => field.id === "live-compact-turnEndMinGain");
   assert.equal(floor.numeric, true);
   assert.equal(floor.text, "");
@@ -422,6 +422,48 @@ test("read-only host disables fields and disposing releases its subscription", (
   assert.equal(ui.fields().every((field) => field.disabled), true);
   ui.dispose();
   assert.equal(ui.listeners.size, 0);
+});
+
+for (const first of ["summarizationProvider", "summarizationModel"]) {
+  test(`#299 summary IDs validate together and reset from ${first}`, async () => {
+    const ui = harness();
+    const values = { summarizationProvider: "hosted", summarizationModel: "summary" };
+    const second = Object.keys(values).find(name => name !== first);
+    const field = (name, locale) => ui.fields(locale).find(f => f.id === "live-compact-" + name);
+    assert.equal(ui.fields().filter(f => !f.id.startsWith("live-compact-summarization")).length, 40);
+    assert.equal(field(first).numeric, false);
+    assert.equal(field(first).text, "");
+    field(first).onEdit(" " + values[first] + " ");
+    field(second).onEdit("   ");
+    assert.equal(field(first).invalid, true);
+    assert.equal(field(second).invalid, true);
+    assert.equal(field(first).invalidLabel, "请同时填写摘要服务商 ID 和摘要模型 ID，或同时留空。");
+    assert.equal(field(second, "en").invalidLabel, "Enter both summary provider and model IDs, or leave both blank.");
+    await ui.save();
+    assert.deepEqual(ui.writes, []);
+    field(second).onEdit(" " + values[second] + " ");
+    assert.equal(field(first).invalid, false);
+    assert.equal(field(second).invalid, false);
+    await ui.save();
+    assert.deepEqual(ui.snapshot().user, values);
+    field(first).onReset();
+    assert.equal(field(second).text, "");
+    await ui.save();
+    assert.deepEqual(ui.snapshot().user, {});
+    assert.deepEqual(ui.writes[1].ops, Object.keys(values).map(name => ({ op: "unset", path: [name] })));
+    ui.dispose();
+  });
+}
+
+test("#299 blank summary IDs remove saved overrides", async () => {
+  const ui = harness({ user: { summarizationProvider: "hosted", summarizationModel: "summary" } });
+  ui.face.edit("summarizationProvider", " ");
+  assert.ok(ui.render().props.state.invalid);
+  ui.face.edit("summarizationModel", "");
+  assert.equal(ui.render().props.state.invalid, false);
+  await ui.save();
+  assert.deepEqual(ui.snapshot().user, {});
+  ui.dispose();
 });
 
 test("forceCurrentModel is a boolean opt-in with validation and reset", async () => {
@@ -911,8 +953,8 @@ test("bundle and component pages have one edit session and display the saved pre
   assert.equal(row.options.key, "dsh-live-compact#compaction-spine");
   assert.equal(row.component, ui.entries.get(ui.entry.name).component);
   assert.equal(row.options.inject().hooks.liveCompact, ui.face.hooks.liveCompact);
-  assert.equal(ui.fields().length, 40);
-  assert.equal(new Set(ui.fields().map(f => f.id)).size, 40);
+  assert.equal(ui.fields().length, 42);
+  assert.equal(new Set(ui.fields().map(f => f.id)).size, 42);
   assert.deepEqual(ui.writes, []);
   assert.equal(changeText(ui), "");
   const select = () => ui.nodes("select").find(n => n.props.id === "live-compact-firstStepPrefix");
@@ -939,7 +981,7 @@ test("bundle and component pages have one edit session and display the saved pre
 test("a legacy component entry survives a missing bundle slot, and both depend on the form", () => {
   const old = harness({ bundleSlot: false });
   assert.deepEqual([...old.entries.keys()], ["plugins.row.config"]);
-  assert.equal(old.fields().length, 40);
+  assert.equal(old.fields().length, 42);
   old.dispose();
   const absent = harness({ served: false });
   assert.equal(absent.entries.size, 0);

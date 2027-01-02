@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { MAINTENANCE_NAME } from "../shadow.js";
 import { LlmAdapter, LlmRuntime, markAgentLoopRequest } from "@deepseek-ai/dsh-llm";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
@@ -1189,3 +1190,54 @@ test("source, tests and documentation contain no private model identifiers", () 
   }
   scan(root);
 });
+
+test("#298 an endpoint-free hosted route keeps cloud economics before cache evidence", async t => {
+  const route = { engine: "local", source: "unknown", provider: "hosted", model: "unlisted", baseURL: "" };
+  assert.equal(resolveBillingRegime(route), "unlisted_cloud");
+  for (const source of ["address", "provider", "config", "env"])
+    assert.equal(resolveBillingRegime({ ...route, source }), "local");
+  const x = await setup(t, { ...defaults, engineMode: "auto", billingMode: "auto", minTokens: 20000 });
+  delete x.engine.engineFor;
+  Object.assign(x.agent.options, { ...cloud, baseURL: "", contextWindow: 200000 });
+  x.begin();
+  x.round("hosted");
+  x.end();
+  const measure = x.meter.measure.bind(x.meter);
+  t.mock.method(x.meter, "measure", (...args) => ({ ...measure(...args), totalTokens: 48000 }));
+  const decisions = t.mock.method(x.engine, "recordDecision");
+  await x.engine.finishTurn(x.agent, x.session.snapshotEvents(), { skipCapture: true });
+  const row = decisions.mock.calls.map(call => call.arguments[1]).find(r => r.phase === "engine");
+  assert.equal(row.source, "unknown");
+  assert.equal(row.billingRegime, "unlisted_cloud");
+  assert.equal(row.cacheEconomicsActive, true);
+});
+
+for (const changed of [false, true]) {
+  test(`#298 stopping meter error ${changed ? "retries after new content" : "is logged once for the same tail"}`, async t => {
+    const x = await setup(t, { localCut: true, billingMode: "auto" });
+    const { engine, agent, session } = x;
+    delete engine.engineFor;
+    Object.assign(agent.options, cloud);
+    x.begin();
+    agent.status = "running";
+    engine.scheduleCaptureCatchup = () => ({ finished: true, progressed: false, retryRequested: false });
+    const failure = new TypeError("Invalid URL");
+    const meter = t.mock.method(x.meter, "measure", () => { throw failure; });
+    await engine.runTurnStoppingMaintenance(agent, x.signal, 1);
+    agent.status = "idle";
+    if (changed) x.round("additional", "new content");
+    x.end();
+    const end = session.seq - 1;
+    engine.scheduleTurnEndMaintenance(agent, end, session.eventAt(end));
+    await new Promise(resolve => setImmediate(resolve));
+    await engine.stateFor(agent).maintenanceJob;
+    assert.equal(engine.stateFor(agent).lastMaintenanceTurnEndSeq, end);
+    const rows = readFileSync(join(x.root, "shadow", MAINTENANCE_NAME), "utf8").trim().split("\n").map(JSON.parse);
+    const failures = rows.filter(row => row.result === "failed");
+    assert.equal(failures.length, changed ? 2 : 1, JSON.stringify(rows));
+    assert.equal(meter.mock.callCount(), failures.length);
+    for (const row of failures) assert.equal(row.reason, "token-meter (hosted, no baseURL): Invalid URL");
+    assert.throws(() => engine.measureSession(agent, { provider: "hosted", baseURL: "https://example.org" }),
+      error => error.spineMeterError && error.cause === failure && error.message === "token-meter (hosted): Invalid URL");
+  });
+}

@@ -34,15 +34,24 @@ const zeroRent = () => 0;
 const ownsField = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
 const readFields = ["target", "query", "offset", "limit", "column", "ignoreCase"];
 
-function snapshotArray(input, max) {
+function snapshotArray(input, max, count) {
   if (!Array.isArray(input)) return;
-  const length = input.length;
+  const length = count ?? input.length;
   if (!Number.isSafeInteger(length) || length < 0 || length > max) return;
   return Array.from({ length }, (_, i) => ownsField(input, i) ? input[i] : undefined);
 }
 const URGENT_GAP = 4;
 const POST_FOLD_GAP = 8;
 const MIN_URGENT_RELIEF = 256;
+const FOLD_REJECTION_COOLDOWN_STRIKES = 3;
+
+function foldRetryTrailer(willRetry) {
+  return willRetry
+    ? " (1 retry left on next step; a second rejection pauses stage fold for this turn.)"
+    : " (0 retries left; stage fold is now paused for this turn—continue the task normally.)";
+}
+
+const rangeName = (start, end) => start === end ? start : start + ".." + end;
 
 const minimumSaving = (tokens) => Math.max(256, Math.ceil(tokens * 0.01));
 const routeKeyOf = (provider, model) => JSON.stringify([provider, model]);
@@ -707,9 +716,9 @@ export class PenroSessionController {
       if (/shadow backup is full|unavailable session archive/i.test(reason)) {
         this.foldPausedForTurn = true;
         this.foldCooldownUntilStep = this.deadlineStep + 12;
-      } else if (this.turnFoldRejections >= 2 || this.consecutiveFoldRejections >= 3) {
+      } else if (this.turnFoldRejections >= 2 || this.consecutiveFoldRejections >= FOLD_REJECTION_COOLDOWN_STRIKES) {
         this.foldPausedForTurn = true;
-        if (this.consecutiveFoldRejections >= 3)
+        if (this.consecutiveFoldRejections >= FOLD_REJECTION_COOLDOWN_STRIKES)
           this.foldCooldownUntilStep = this.deadlineStep + Math.min(32, 8 * (this.consecutiveFoldRejections - 1));
       }
       if (this.foldPausedForTurn) this.revokeGrant();
@@ -1102,7 +1111,7 @@ export class PenroSessionController {
         this.tier.fidelityContract ? fidelityContract : "Preserve constraints, verbatim task codebooks/schemas/mappings, decisions, evidence, failures and next actions; never fabricate missing definitions.",
       ].filter(Boolean).join("\n");
       const entries = shown.map(({ first, last, tokens }) => {
-        const ids = first === last ? first.id : first.id + ".." + last.id;
+        const ids = rangeName(first.id, last.id);
         const title = rangeTitle(first);
         return ids + " (" + tokens + " tokens, " + first.kind + (title ? ": " + title : "") + ")";
       });
@@ -1164,6 +1173,9 @@ export class PenroSessionController {
       window: this.contextWindow,
       user: this.requestUser,
       notice: silent ? undefined : notice,
+      entries: shown.map(({ first, last, groups }) => ({
+        label: rangeName(first.id, last.id), ids: groups.map(g => g.id),
+      })),
       allowed: new Set(spans.keys()),
       session: new WeakRef(session),
       spans,
@@ -1299,7 +1311,9 @@ export class PenroSessionController {
         throw Error("For fold or replace, send changes only. Remove read arguments and retry.");
       }
       // Validation, correction dispatch and commit all see the same own fields.
-      const input = hasChanges ? snapshotArray(args.changes, MAX_FOLD_CHANGES) : undefined;
+      const raw = hasChanges ? args.changes : undefined;
+      const rawCount = Array.isArray(raw) ? raw.length : 0;
+      const input = snapshotArray(raw, MAX_FOLD_CHANGES, rawCount);
       const changes = input?.map(change => {
         if (!change || typeof change !== "object" || Array.isArray(change)) return null;
         return Object.fromEntries(Object.getOwnPropertyNames(change).map(key => [key, change[key]]));
@@ -1307,7 +1321,9 @@ export class PenroSessionController {
       if (changes?.some(change => change?.correction === true)) {
         return stageCorrection(this, groups, changes, exec, outer);
       }
-      if (!this.grant || this.grant.session.deref() !== session || this.grant.user !== activeUserSeq(groups) ||
+      if (!this.grant)
+        throw Error("No current fold notice (grant expired, already used, or paused for this turn; wait for a new <live_compact_notice> and continue the task normally)");
+      if (this.grant.session.deref() !== session || this.grant.user !== activeUserSeq(groups) ||
           groups.some(g => g.kind === "work" && g.start >= this.grant.end && g.start < outer.seq))
         throw Error("No current fold notice");
       // The program can append arbitrary logs/return values after this
@@ -1318,7 +1334,9 @@ export class PenroSessionController {
       }
       this.busy = true;
       try {
-        return await commit(this, groups, changes, exec, outer);
+        const willRetry = this.turnFoldRejections < 1 &&
+          this.consecutiveFoldRejections + 1 < FOLD_REJECTION_COOLDOWN_STRIKES;
+        return await commit(this, groups, changes, exec, outer, rawCount, foldRetryTrailer(willRetry));
       } finally {
         if (this.session === attachment) this.busy = false;
       }
@@ -1481,13 +1499,17 @@ function revivesTodo(updates, nodes, used) {
   return updates[0].open || updates.find((update) => !removed(update))?.open === true;
 }
 
-async function commit(controller, groups, changes, exec, outer) {
+async function commit(controller, groups, changes, exec, outer, rawCount, retryTrailer) {
   const { engine, pairing, grant, estimate, session: attachment } = controller;
   const { agent } = exec,
     { session } = agent;
   if (!Array.isArray(changes) || !changes.length || changes.length > grant.maxChanges) {
     grant.retryStep = outer.seq;
-    throw Error(`Expected 1–${grant.maxChanges} changes`);
+    const { maxChanges } = grant;
+    const hint = rawCount > maxChanges
+      ? `submit at most ${maxChanges} listed entries in this call and leave remaining entries for a later notice`
+      : `pass 1–${maxChanges} non-overlapping listed entries`;
+    throw Error(`Expected 1–${maxChanges} changes (got ${rawCount}; ${hint})${retryTrailer}`);
   }
   const used = new Set();
   const experimental = controller.policy.settings.preset === "experimental";
@@ -1527,15 +1549,21 @@ async function commit(controller, groups, changes, exec, outer) {
     const span = groups.slice(i, j + 1);
     if ((correction || override) && (span.length !== 1 || span[0].kind !== "summary" || text === null || correction))
       throw Error("Choose one correction mode for a single summary");
+    const rangeLabel = rangeName(start_id, targetEndId);
     for (const g of span) {
-      if (used.has(g.id) || !g.complete || g.end >= outer.seq || grant.spans.get(g.id) !== g.seqs.join(",")) {
-        grant.retryStep = outer.seq;
-        if (grant.spans.has(start_id) && grant.spans.has(targetEndId) && !grant.spans.has(g.id))
-          throw Error(`Protected or stale range: ${start_id}..${targetEndId} crosses unlisted ${g.kind} group ${g.id}; submit separate changes for separate listed entries`);
-        throw Error("Protected or stale range");
+      if (used.has(g.id))
+        invalid(`Protected or stale range: ${rangeLabel} overlaps another change at ${g.id}; submit non-overlapping listed ranges${retryTrailer}`);
+      if (!g.complete || g.end >= outer.seq || grant.spans.get(g.id) !== g.seqs.join(",")) {
+        if (grant.spans.has(start_id) && grant.spans.has(targetEndId) && !grant.spans.has(g.id)) {
+          const inside = new Set(span.map(group => group.id));
+          const splits = grant.entries.filter(entry => entry.ids.every(id => inside.has(id) && !used.has(id)))
+            .map(entry => entry.label).join(", ");
+          invalid(`Protected or stale range: ${rangeLabel} crosses unlisted ${g.kind} group ${g.id}; submit separate changes${splits ? ": " + splits : " for separate listed entries"}${retryTrailer}`);
+        }
+        invalid(`Protected or stale range: ${rangeLabel}; use listed entries: ${grant.entries.map(entry => entry.label).join(", ")}${retryTrailer}`);
       }
-      used.add(g.id);
     }
+    for (const g of span) used.add(g.id);
     const seqs = span.flatMap((g) => g.seqs);
     const start = seqs[0],
       end = seqs.at(-1);
@@ -1586,7 +1614,7 @@ async function commit(controller, groups, changes, exec, outer) {
             ? "active"
             : "done",
     };
-    return { target, compactionId, dir, message, price, observation, verify, text, override,
+    return { target, compactionId, dir, message, price, observation, verify, text, override, rangeLabel,
       onlySummaries: span.every((g) => g.kind === "summary"),
       summaryTextTokens: text === null ? 1 : estimate(text.trim()) };
   });
@@ -1612,26 +1640,29 @@ async function commit(controller, groups, changes, exec, outer) {
   }
   const transferred = controller.policy.settings.preset !== "paper-v1" && primary?.onlySummaries &&
     deleted.length && deleted.every((plan) => plan.onlySummaries) ? [primary, ...deleted] : [];
-  const rejectsSaving = (selected) => {
-    const removed = selected.reduce((sum, plan) => sum + plan.observation.removedTokens, 0);
-    return selected.reduce((sum, plan) => sum + plan.saving, 0) < minimumSaving(removed);
+  const checkSaving = (selected, invalidPrice = false) => {
+    const removedTokens = selected.reduce((sum, plan) => sum + plan.observation.removedTokens, 0);
+    const summaryTokens = selected.reduce((sum, plan) => sum + plan.observation.summaryTokens, 0);
+    const saving = removedTokens - summaryTokens;
+    const required = minimumSaving(removedTokens);
+    if (!invalidPrice && saving >= required) return;
+    grant.retryStep = outer.seq;
+    const overheadTokens = selected.reduce((sum, plan) => sum + (plan.text === null
+      ? plan.observation.summaryTokens
+      : engine.ctx.tokenMeter.estimateMessage(foldCheckpoint(pairing, plan.compactionId, "", plan.dir.text))), 0);
+    const maxTextTokens = Math.max(0, removedTokens - required - overheadTokens);
+    const rangeLabel = selected.map(plan => plan.rangeLabel).join(", ");
+    throw Error(`Insufficient net saving for ${rangeLabel}: removed ${removedTokens} tok - summary ${summaryTokens} tok (overhead ${overheadTokens} tok) = ${saving} tok < required ${required} tok; keep summary text <= ${maxTextTokens} tok or pass text:null to delete${retryTrailer}`);
   };
   for (const plan of plans) {
     const { removedTokens, summaryTokens } = plan.observation;
-    // Checkpoints are text-only on every host. Price the final directory,
-    // including any links added when reconciling non-adjacent summaries.
+    // Price the final directory, including links between reconciled summaries.
     plan.saving = removedTokens - summaryTokens;
-    if (!Number.isSafeInteger(plan.price.shadowedTokenCount) || plan.price.shadowedTokenCount <= 0 ||
-        !Number.isSafeInteger(removedTokens) || removedTokens <= 0 || !Number.isSafeInteger(summaryTokens) || summaryTokens <= 0 ||
-        (!plan.override && !transferred.includes(plan) && rejectsSaving([plan]))) {
-      grant.retryStep = outer.seq;
-      throw Error("Insufficient net saving");
-    }
+    const invalidPrice = [plan.price.shadowedTokenCount, removedTokens, summaryTokens]
+      .some(tokens => !Number.isSafeInteger(tokens) || tokens <= 0);
+    if (invalidPrice || (!plan.override && !transferred.includes(plan))) checkSaving([plan], invalidPrice);
   }
-  if (transferred.length && !primary.override && rejectsSaving(transferred)) {
-    grant.retryStep = outer.seq;
-    throw Error("Insufficient net saving");
-  }
+  if (transferred.length && !primary.override) checkSaving(transferred);
   const boundaryError = deletionBoundaryError(grant.decision, [...used]);
   if (boundaryError) {
     grant.retryStep = outer.seq;
@@ -1648,9 +1679,11 @@ async function commit(controller, groups, changes, exec, outer) {
   });
   if (!Number.isSafeInteger(receiptTokens) || receiptTokens < 1) throw Error("Invalid fold receipt price");
   const exchangeTokens = callTokens + receiptTokens;
-  if (grant.bypass && (!Number.isSafeInteger(saved - exchangeTokens) || saved - exchangeTokens < MIN_URGENT_RELIEF)) {
+  const netAfterExchange = saved - exchangeTokens;
+  if (grant.bypass && (!Number.isSafeInteger(netAfterExchange) || netAfterExchange < MIN_URGENT_RELIEF)) {
     grant.retryStep = outer.seq;
-    throw Error("Insufficient net saving after fold exchange");
+    const deficit = MIN_URGENT_RELIEF - netAfterExchange;
+    throw Error(`Insufficient net saving after fold exchange: gross saving ${saved} tok - call+receipt ${exchangeTokens} tok = ${netAfterExchange} tok < required ${MIN_URGENT_RELIEF} tok; shorten summary text by >= ${deficit} tok (or fold a larger listed entry)${retryTrailer}`);
   }
   delete grant.retryStep;
   let beforeMeasured;

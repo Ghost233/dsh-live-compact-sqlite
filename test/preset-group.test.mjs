@@ -12,7 +12,31 @@ import Agents from "@deepseek-ai/dsh-agent";
 import AgentPresets from "@deepseek-ai/dsh-agent-preset-registry";
 import SessionProjections from "@deepseek-ai/dsh-session-projection";
 import { STOCK_ENGINE } from "../adapter.js";
-import { installPresetGate } from "../gate.js";
+import { installPresetGate, isCurrentEngine } from "../gate.js";
+import LiveCompactEntry from "../shell.js";
+
+async function installPresets(ctx, id) {
+  if (SessionProjections.inject?.includes("sessionData")) {
+    const { SessionDataService } = await import("@deepseek-ai/dsh-session-data");
+    new SessionDataService(ctx);
+  }
+  await ctx.plugin(SessionProjections).await();
+  await ctx.plugin(Agents).await();
+  await ctx.plugin(AgentPresets, { default: id }).await();
+}
+
+async function settle() {
+  for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve));
+}
+
+function checkPresetCallback(entry) {
+  const callback = entry.fiber.runtime.callback;
+  assert.notEqual(callback, LiveCompactEntry);
+  assert.equal(Object.getPrototypeOf(callback), LiveCompactEntry);
+  assert.ok(isCurrentEngine(callback));
+  assert.equal(callback.Config, LiveCompactEntry.Config);
+  assert.equal(callback.inject, LiveCompactEntry.inject);
+}
 
 // Run through test:compat41. This mirrors dsh-deep-ptc-mode v1.8.2's
 // `deep-ptc` compaction group: the pruner is isolated alongside compaction.
@@ -28,9 +52,7 @@ for (const include of [false, true]) {
     ctx.logger = { info() {}, debug() {}, warn: (line) => warnings.push(line), error: (error) => warnings.push(String(error)) };
     await ctx.plugin(Loader).await();
     ctx.loader.builtins.group = { apply: Group, inject: ["loader"] };
-    await ctx.plugin(SessionProjections).await();
-    await ctx.plugin(Agents).await();
-    await ctx.plugin(AgentPresets, { default: "deep-ptc" }).await();
+    await installPresets(ctx, "deep-ptc");
     const mounted = [];
     ctx.loader.internal = {
       async import(name) {
@@ -101,9 +123,7 @@ for (const include of [false, true]) {
     ctx.logger = { info: line => info.push(line), debug() {}, warn: line => warnings.push(line), error: e => warnings.push(String(e)) };
     await ctx.plugin(Loader).await();
     ctx.loader.builtins.group = { apply: Group, inject: ["loader"] };
-    await ctx.plugin(SessionProjections).await();
-    await ctx.plugin(Agents).await();
-    await ctx.plugin(AgentPresets, { default: "fish" }).await();
+    await installPresets(ctx, "fish");
     await ctx.plugin(Commands).await();
     ctx.provide("tokenMeter", {});
     ctx.provide("sessions", {});
@@ -139,11 +159,12 @@ for (const include of [false, true]) {
     }
     const gate = ctx.plugin(owner => { installPresetGate(owner, { takeoverPresets: ["fish"], retainTokens: 8192 }); });
     await gate.await();
-    for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve));
+    await settle();
     const [standard, fish] = registered;
     assert.equal(standard.basic.fiber, standard.previous);
     assert.equal(standard.group.data, standard.data);
     assert.equal(fish.basic.options.name, "dsh-live-compact", warnings.join("\n"));
+    checkPresetCallback(fish.basic);
     assert.equal(fish.previous.uid, null);
     assert.equal(fish.basic.fiber.state, 2);
     assert.equal(fish.cmd.fiber.committed.compaction.ctx.fiber, fish.basic.fiber.ctx.fiber);
@@ -154,6 +175,53 @@ for (const include of [false, true]) {
     assert.equal(ctx.get("compaction"), undefined);
     assert.deepEqual(writes, []);
     assert.equal(info.filter(line => line.includes("fish")).length, 1);
+    const takenOver = fish.basic.fiber;
+    await gate.dispose();
+    assert.equal(fish.basic.fiber, takenOver);
+    assert.equal(takenOver.state, 2);
+
+    const takeoverPresets = ["fish", "new"];
+    await ctx.loader.create({ id: "compaction-spine", name: "dsh-live-compact", isolate: { compaction: true },
+      config: { takeoverPresets, retainTokens: 8192 } });
+    await ctx.agentPresets.register({ id: "new", plugins });
+    const mount = ctx.agentPresets.definitions.get("new").generation.mount;
+    const fresh = [...mount.tree.entries()].find(e => e.options.group).subgroup.tree.store.basic;
+    fresh.parent.tree.commit = () => writes.push("new");
+    checkPresetCallback(fresh);
+    const rootFibers = () => Array.from(ctx.registry.get(LiveCompactEntry)?.fibers ?? []);
+    function checkRootFiber() {
+      const fibers = rootFibers();
+      assert.equal(fibers.length, 1);
+      assert.equal(fibers[0], ctx.loader.resolve("compaction-spine").fiber.ctx.fiber);
+    }
+    checkRootFiber();
+    const firstMount = fresh.fiber;
+    await ctx.loader.update("compaction-spine", { config: { takeoverPresets, minTokens: 12000 } });
+    await settle();
+    assert.equal(fresh.fiber, firstMount);
+    assert.equal(fish.basic.fiber, takenOver);
+    assert.equal(ctx.get("compaction"), undefined);
+
+    function checkRestored() {
+      for (const entry of [fish.basic, fresh]) {
+        assert.equal(entry.options.name, STOCK_ENGINE);
+        assert.deepEqual(entry.options.config, { retainRatio: 0.05 });
+        assert.equal(entry.fiber.state, 2);
+        assert.equal(entry.parent.data[0], entry.options);
+      }
+      assert.equal(rootFibers().length, 0);
+    }
+    await ctx.loader.update("compaction-spine", { disabled: true });
+    checkRestored();
+    await ctx.loader.update("compaction-spine", { disabled: false });
+    await settle();
+    checkPresetCallback(fish.basic);
+    checkPresetCallback(fresh);
+    checkRootFiber();
+    ctx.loader.remove("compaction-spine");
+    await settle();
+    checkRestored();
+    assert.deepEqual(writes, []);
     assert.deepEqual(warnings, []);
   });
 }
