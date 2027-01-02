@@ -5,6 +5,22 @@ import { isDeepStrictEqual } from "node:util";
 const filled = value => typeof value === "string" && value.length > 0;
 const textOnly = message => Array.isArray(message.content) && message.content.length === 1 &&
   message.content[0]?.type === "text" && filled(message.content[0].text);
+const MAX_PTC_MODE_INJECTIONS = 4;
+
+function systemReminder(text) {
+  const open = "<system-reminder>", close = "</system-reminder>";
+  if (typeof text !== "string" || !text.startsWith(open) || !text.endsWith(close)) return false;
+  const body = text.slice(open.length, -close.length);
+  return body.trim().length > 0 && !body.includes(open) && !body.includes(close);
+}
+
+function ptcMode(message, source) {
+  if (!textOnly(message)) return false;
+  const block = message.content[0];
+  return Object.keys(source).length === 1 && Object.hasOwn(source, "kind") &&
+    Object.keys(block).length === 2 && Object.hasOwn(block, "type") && Object.hasOwn(block, "text") &&
+    systemReminder(block.text);
+}
 
 function baseline(source) {
   return source.form === "instructions" && source.baseline === true && filled(source.baselineIdentity) &&
@@ -242,6 +258,7 @@ function project(session, input, allowOrder) {
   let rules, skills;
   const seen = new Set();
   const ids = new Set([head.id, checkpoint.id]);
+  let ptcModes = 0;
   let end = start;
   for (; end < messages.length && messages[end].role === "user"; end++) {
     const message = messages[end];
@@ -259,6 +276,11 @@ function project(session, input, allowOrder) {
     if (end > start && seq !== nodes[end - 1] + 1) {
       if (resumedAfterAttempt(session, nodes[end - 1], seq, message)) break;
       return input;
+    }
+    if (kind === "ptc-mode") {
+      if (!ptcMode(message, source) || ++ptcModes > MAX_PTC_MODE_INJECTIONS) return input;
+      ids.add(message.id);
+      continue;
     }
     if (seen.has(kind) || seen.size >= 5) return input;
     seen.add(kind);

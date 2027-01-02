@@ -1157,7 +1157,7 @@ window.__ModuleLoader__.load({
         [`${name}Label`, values[index][0]], [`${name}Hint`, values[index][1]],
       ])));
     }
-    const packageVersion = "10.5.1", upstreamVersion = "1.4.4";
+    const packageVersion = "10.5.2", upstreamVersion = "1.4.5";
     const zh = dictionary("zh", {
       capTitle: "共享归档容量", capCurrent: "当前生效", capDefault: "内置默认", capEnv: "环境变量", capOverride: "已保存设置", notSet: "未设置", capRefresh: "刷新", capLoading: "正在读取…", capFailed: "无法读取生效值，请刷新重试。",
       upstreamSectionTag: `原版 Live Compact 设置（上游 v${upstreamVersion}）`,

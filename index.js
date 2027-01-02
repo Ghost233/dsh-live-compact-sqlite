@@ -250,6 +250,14 @@ function isReprojectedHostContext(source) {
 // Only move complete first-step injections. The looser cut-boundary classifier
 // also accepts notices and deltas, which must never be moved across a task.
 const nonempty = (s) => typeof s === "string" && s.length > 0;
+const MAX_PTC_MODE_INJECTIONS = 4;
+function isSystemReminderText(text) {
+  const open = "<system-reminder>", close = "</system-reminder>";
+  if (typeof text !== "string" || !text.startsWith(open) || !text.endsWith(close)) return false;
+  const body = text.slice(open.length, -close.length);
+  return body.trim().length > 0 && !body.includes(open) && !body.includes(close);
+}
+
 function initialContextKind(message) {
   if (message.role !== "user" || !Array.isArray(message.content) || !message.content.length ||
       !message.content.every((part) => part?.type === "text" && nonempty(part.text))) return;
@@ -262,6 +270,11 @@ function initialContextKind(message) {
       break;
     case "skill-catalog":
       if (!source.update && !source.incomplete && isReprojectedHostContext(source) && source.entries.length) return source.kind;
+      break;
+    case "ptc-mode":
+      if (source && typeof source === "object" && exactKeys(source, ["kind"]) &&
+          message.content.length === 1 && exactKeys(message.content[0], ["type", "text"]) &&
+          isSystemReminderText(message.content[0].text)) return source.kind;
       break;
     case "runtime-context":
     case "time-context":
@@ -295,14 +308,20 @@ function orderFirstStep(engine, event, decision, agent, session) {
     const task = event.messages?.[0];
     const source = task?.source;
     if (!Array.isArray(event.messages) || event.messages.length !== 1 || task?.role !== "user" || !nonempty(task.id) ||
-        !Array.isArray(input) || input[0] !== task || input.length < 2 || input.length > 5) return decision;
+        !Array.isArray(input) || input[0] !== task || input.length < 2 || input.length > 5 + MAX_PTC_MODE_INJECTIONS) return decision;
     if (!initialTask(source)) return decision;
     const blocks = new Map();
     const ids = new Set([task.id]);
+    let ptcModes = 0;
     for (const message of input.slice(1)) {
       const kind = initialContextKind(message);
-      if (!kind || blocks.has(kind) || !nonempty(message.id) || ids.has(message.id)) return decision;
-      blocks.set(kind, message);
+      if (!kind || !nonempty(message.id) || ids.has(message.id)) return decision;
+      if (kind === "ptc-mode") {
+        if (++ptcModes > MAX_PTC_MODE_INJECTIONS) return decision;
+      } else {
+        if (blocks.has(kind)) return decision;
+        blocks.set(kind, message);
+      }
       ids.add(message.id);
     }
     const prefix = [blocks.get("agent-instructions"), blocks.get("skill-catalog")].filter(Boolean);
@@ -928,6 +947,8 @@ const CAPTURE_EVENT_BATCH = 128;
 const CAPTURE_RESULT_BATCH = 1;
 const RECOVER_RAW_BATCH = 1;
 const CAPTURE_RETRY_LIMIT = 8;
+const RAW_BACKUP_RETRY_DELAYS_MS = [50, 100, 200, 400];
+const MAX_RAW_BACKUP_RETRY_ENTRIES = 2048;
 const RECOVERY_ACL_REAUTH_LIMIT = 32;
 const SHADOW_WORKER_TIMEOUT_MS = 30000;
 const SHADOW_WORKER_RECOVERY_MS = 60000;
@@ -3007,6 +3028,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   pendingCaptures = new Set();
   pendingCaptureJobs = new Map();
   pendingCaptureKeys = new Set();
+  rawBackupRetries = new Map();
   pendingCatchups = new Map();
   pendingCatchupJobs = new Set();
   pendingCuts = new Set();
@@ -3097,6 +3119,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   dropSessionState(key) {
+    this.clearRawBackupRetries(key);
     this.sessionState.delete(key);
     this.sessionTables.delete(key);
   }
@@ -3211,6 +3234,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       this.archiveUpgrade = startArchiveUpgrade(shadowDirectory(), ctx.logger);
       ctx.effect(() => bindCompactStorage(() => this.hostService("ghostPerformanceFix")));
       ctx.effect(() => async () => {
+        this.clearRawBackupRetries();
         await this.archiveUpgrade?.done;
         await Promise.allSettled([...this.pendingCuts, ...this.pendingCaptures, ...this.pendingCatchupJobs]);
         this.restorePruneGuard();
@@ -3654,6 +3678,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     let state = this.sessionState.get(key);
     if (state) {
       const changed = state.statsPrefix?.session.deref() !== agent.session;
+      if (changed) this.clearRawBackupRetries(key);
       if (changed || (created && !sameAgent(liveAgentOf(state), agent))) {
         // The state object is the maintenance generation. Every job keeps its
         // original state through finally, including its own pins and barriers.
@@ -6496,10 +6521,12 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     this.sessionBucket(session).retiredRawIds.delete(id);
     const permanent = this.permanentRawRefusalFor(session, id);
     if (permanent) {
+      this.cancelRawBackupRetry(mapKey);
       this.rawSeen.set(mapKey, permanent);
       return permanent;
     }
     if (this.trustedIdentityMismatch(session, id, text)) {
+      this.cancelRawBackupRetry(mapKey);
       const refused = { ok: false, reason: "duplicate-tool-call-id", toolCallId: id, retryable: false };
       this.notePermanentRawRefusal(session, id, refused);
       this.rawSeen.set(mapKey, refused);
@@ -6507,6 +6534,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
     const existingPermanent = this.rawSeen.get(mapKey);
     if (existingPermanent && !existingPermanent.ok && !existingPermanent.retryable) {
+      this.cancelRawBackupRetry(mapKey);
       this.notePermanentRawRefusal(session, id, existingPermanent);
       return existingPermanent;
     }
@@ -6518,10 +6546,12 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
     }
     const cached = this.cachedCaptureFor(session, event);
     if (cached && !cached.retryable) {
+      this.cancelRawBackupRetry(mapKey);
       return this.pinCachedRaw(session, cached);
     }
     const platform = access.platform ?? process.platform;
     if (!access.runner && platform === "win32" && shadowAccessFused()) {
+      this.cancelRawBackupRetry(mapKey);
       const skipped = { ok: false, reason: "unwritable", toolCallId: id };
       this.rawSeen.set(mapKey, skipped);
       return skipped;
@@ -6558,12 +6588,16 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
         if (!this.matchesTrustedRawIdentity(session, id, record)) {
           const pathOnly = this.isPathOnlyTrustedMismatch(session, id, record);
           const refused = { ok: false, reason: "hash-mismatch", toolCallId: id, retryable: pathOnly };
-          if (!pathOnly) this.notePermanentRawRefusal(session, id, refused);
+          if (!pathOnly) {
+            this.cancelRawBackupRetry(mapKey);
+            this.notePermanentRawRefusal(session, id, refused);
+          }
           this.rawSeen.set(mapKey, refused);
           return refused;
         }
       }
       const cached = record?.ok ? { ...record, aclVerified: true } : record;
+      if (!cached?.retryable) this.cancelRawBackupRetry(mapKey);
       if (cached && !cached.ok && !cached.retryable) this.notePermanentRawRefusal(session, id, cached);
       this.rawSeen.set(mapKey, cached);
       return cached;
@@ -6574,6 +6608,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       ) {
         noteShadowWarning(this.ctx?.logger, error);
         const retryable = error?.code === "ESHADOWACCESS" && captureErrorRetryable(error);
+        if (!retryable) this.cancelRawBackupRetry(mapKey);
         const refused = { ok: false, reason: "unwritable", toolCallId: id, ...(retryable ? { retryable: true } : {}) };
         this.rawSeen.set(mapKey, refused);
         return refused;
@@ -6582,8 +6617,60 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
       this.ctx?.logger?.warn?.(`spine: raw backup failed: ${message}`);
       const record = { ok: false, reason: "unwritable", toolCallId: id, retryable: captureErrorRetryable(error) };
       this.rawSeen.set(mapKey, record);
+      if (error?.code === "ESHADOWBUSY") this.scheduleRawBackupRetry(session, event, mapKey, access, configuredShadow);
+      else if (!record.retryable) this.cancelRawBackupRetry(mapKey);
       return record;
     }
+  }
+
+  cancelRawBackupRetry(mapKey) {
+    const entry = this.rawBackupRetries?.get(mapKey);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.rawBackupRetries.delete(mapKey);
+  }
+
+  clearRawBackupRetries(sessionKey = null) {
+    for (const [mapKey, entry] of this.rawBackupRetries) {
+      if (sessionKey === null || entry.key === sessionKey) this.cancelRawBackupRetry(mapKey);
+    }
+  }
+
+  scheduleRawBackupRetry(session, event, mapKey, access = {}, expectedRoot = shadowDirectory()) {
+    if (!this.rawBackupRetries) return;
+    const key = session?.id || DEFAULT_KEY;
+    let entry = this.rawBackupRetries.get(mapKey);
+    if (entry?.timer) return;
+    if (!entry) {
+      if (this.rawBackupRetries.size >= MAX_RAW_BACKUP_RETRY_ENTRIES) {
+        this.cancelRawBackupRetry(this.rawBackupRetries.keys().next().value);
+      }
+      entry = { key, root: expectedRoot, attempts: 0 };
+      this.rawBackupRetries.set(mapKey, entry);
+    }
+    if (entry.attempts >= RAW_BACKUP_RETRY_DELAYS_MS.length) return;
+    entry.timer = setTimeout(() => {
+      entry.timer = null;
+      try {
+        const state = this.sessionState.get(key);
+        if (this.disposed || this.standDown?.() || !state || paused(state) || !attachedTo(state, session) ||
+            !hybridSettings(this.liveConfig).localCut || shadowDirectory() !== entry.root) return;
+        const cached = this.rawSeen.get(mapKey);
+        if (cached?.ok !== false || cached.retryable !== true) return;
+        const record = this.captureOne(session, event, access);
+        if (record) this.noteCaptureResult(session, event, record);
+        if (record?.ok && this.config?.auto === true && state.rawCutRetryAttempts > 0 &&
+            !this.retryableCaptureSeqs?.get(key)?.size && attachedTo(state, session)) {
+          const liveAgent = liveAgentOf(state);
+          if (liveAgent?.session === session) this.scheduleMaintenanceRetry(liveAgent);
+        }
+      } catch (error) {
+        this.ctx?.logger?.warn?.(`spine: raw backup retry failed: ${error.message}`);
+      } finally {
+        if (!entry.timer) this.cancelRawBackupRetry(mapKey);
+      }
+    }, RAW_BACKUP_RETRY_DELAYS_MS[entry.attempts++]);
+    entry.timer.unref?.();
   }
 
   noteEvent(session, event) {
@@ -7478,6 +7565,7 @@ export default class SpineCompactionEngine extends BasicCompactionEngine {
   }
 
   clearSessionTables() {
+    this.clearRawBackupRetries();
     this.disposed = true;
     this.removeHybrid?.();
     this.removeControls?.();
