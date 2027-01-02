@@ -1,10 +1,15 @@
-# DSH Live Compact v1.4.4
+# DSH Live Compact v1.4.5
 
 <p align="center">
   <img src="docs/penro-v121-parity-matrix.png" alt="Live Compact × Penro Loop v1.2.1 4-Repo Capability Alignment Matrix" width="100%">
 </p>
 
 [中文说明](README.md) · [Installation](#installation) · [Benchmarks](#benchmarks) · [Changelog and contributor credits](CHANGELOG.md)
+
+## Changes in v1.4.5 (2027-01-02)
+
+- With `firstStepPrefix` enabled, the first step and the first batch after a native checkpoint can include up to four valid `ptc-mode` reminders. Only eligible instructions and skill catalogs move forward. Reminders and the task keep their relative order (#301, thanks @TholeRab).
+- Raw tool-result backups retry asynchronously on `ESHADOWBUSY` after successive delays of 50, 100, 200 and 400 ms. Successful backups and session teardown cancel pending retries (#302, thanks @ldhhp).
 
 ## Changes in v1.4.4 (2027-01-02)
 
@@ -68,7 +73,7 @@ dsh plugin --profile headless add dsh-live-compact
 
 | Project | Version | Installation |
 | --- | --- | --- |
-| **DSH Live Compact** | `v1.4.4` | `dsh plugin --profile web add dsh-live-compact` |
+| **DSH Live Compact** | `v1.4.5` | `dsh plugin --profile web add dsh-live-compact` |
 | **[Pi Live Compact](https://github.com/MerkyorLynn/pi-live-compact)** | `v0.4.3` | `pi install npm:pi-live-compact` |
 | **[Codex Live Compact](https://github.com/MerkyorLynn/codex-live-compact)** | `v0.3.2` | [Codex guide](https://github.com/MerkyorLynn/codex-live-compact#readme) |
 | **[AGY Live Compact](https://github.com/MerkyorLynn/agy-live-compact)** | `v0.3.2` | [Antigravity guide](https://github.com/MerkyorLynn/agy-live-compact#readme) |

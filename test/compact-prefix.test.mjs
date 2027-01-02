@@ -72,6 +72,61 @@ test("project only fresh, complete blocks and keep the exact checkpoint, tools, 
   assert.deepEqual(compactPrefixMessages(x.session, structuredClone(x.messages)), out);
 });
 
+const ptc = id => ({ ...message("ptc-mode"), id, content: text("<system-reminder>Use PTC tools.</system-reminder>") });
+
+function withPtc(...reminders) {
+  const x = fixture();
+  x.messages.splice(6, 0, ...reminders);
+  x.session.surface.nodes.length = 4;
+  x.messages.slice(4).forEach((data, i) => {
+    const seq = 27 + i;
+    x.events[seq] = { seq, type: "user/message", surfaceOp: "append", data };
+    x.session.surface.nodes.push(seq);
+    x.session.seq = seq;
+  });
+  return x;
+}
+
+test("#301 post-checkpoint projection preserves ptc reminders and respects the selected slice", () => {
+  for (const count of [1, 2, 4]) {
+    const reminders = Array.from({ length: count }, (_, i) => ptc("ptc-" + i));
+    const x = withPtc(...reminders);
+    const rest = [x.checkpoint, x.call, x.result, x.task, ...reminders, x.runtime];
+    assert.deepEqual(compactPrefixMessages(x.session, x.messages), [x.head, x.rules, x.catalog, ...rest, x.time]);
+    const selected = x.messages.slice(0, -2);
+    assert.deepEqual(compactPrefixMessages(x.session, selected), [x.head, x.rules, ...rest]);
+  }
+});
+
+test("#301 a shadowed ptc reminder does not invalidate the prior rules and catalog", () => {
+  const x = withPtc(ptc("new"));
+  x.events[4] = { type: "user/message", data: ptc("old") };
+  x.events[19].data.shadowedSeqs.push(4);
+  x.events[20].sourceEventSeqs.push(4);
+  x.events[20].surfaceOp.endSeq = 4;
+  assert.deepEqual(compactPrefixMessages(x.session, x.messages),
+    [x.head, x.rules, x.catalog, x.checkpoint, x.call, x.result, x.task, x.messages[6], x.runtime, x.time]);
+});
+
+test("#301 invalid ptc reminders reject the whole admission even outside the selected slice", () => {
+  const a = ptc("a");
+  for (const reminders of [
+    [{ ...a, content: text("plain text") }],
+    [{ ...a, content: text("<system-reminder> </system-reminder>") }],
+    [{ ...a, content: text(a.content[0].text.repeat(2)) }],
+    [{ ...a, source: { ...a.source, extra: true } }],
+    [{ ...a, content: [{ ...a.content[0], extra: true }] }],
+    [{ ...a, content: [...a.content, ...a.content] }],
+    [a, ptc("a")], [ptc("user")], [ptc("skill-catalog")],
+    [a, ptc("b"), ptc("c"), ptc("d"), ptc("e")],
+  ]) {
+    const x = withPtc(...reminders);
+    for (const input of [x.messages, x.messages.slice(0, 6)]) {
+      assert.equal(compactPrefixMessages(x.session, input), input);
+    }
+  }
+});
+
 test("a shorter summary window can only use messages actually selected by DSH", () => {
   const x = fixture();
   const beforeRules = x.messages.slice(0, 5);

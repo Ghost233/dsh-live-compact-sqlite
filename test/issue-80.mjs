@@ -1460,6 +1460,8 @@ for (const alreadyRetired of [false, true]) {
         assert.equal(engine.rawSeen.get(key)?.retryable, true);
         await engine.flushPendingCaptures(f.session, ["worker-marker-reuse"]);
         assert.equal(engine.rawSeen.get(key)?.retryable, true);
+        // Keep the delayed #302 retry from racing the worker or masking the ring pin.
+        engine.cancelRawBackupRetry(key);
         assert.equal(readSessionRawPinSeq(dir), rotationIO.protectCurrentRawAfterSeq);
         if (alreadyRetired) assert.ok(!protectPaths.includes(preexisting.path));
       } finally {

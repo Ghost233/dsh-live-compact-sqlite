@@ -46,6 +46,45 @@ function preStep(x, decision, patch = {}) {
   });
 }
 
+const ptc = () => message("ptc-mode", {}, "<system-reminder>Use PTC tools.</system-reminder>");
+
+test("#301 first step preserves ptc and hybrid reminders in host order, including relay tasks", async t => {
+  const x = await setup(t, { firstStepPrefix: true });
+  const a = ptc(), b = ptc();
+  for (const input of [
+    enter(task, rules, runtime, skills, a, time),
+    enter(task, a, rules, runtime, skills, b),
+    enter(task, a, rules, runtime, skills, b, time),
+    enter(task, rules, skills, a),
+    enter(relay, a, skills, rules),
+    enter(task, rules, a, runtime, b, skills, ptc(), time, ptc()),
+  ]) {
+    const result = await preStep(x, input, { messages: [input.messages[0]] });
+    const expected = [rules, skills, ...input.messages.filter(m => m !== rules && m !== skills)];
+    assert.equal(result.messages.length, expected.length);
+    expected.forEach((m, i) => assert.equal(result.messages[i], m));
+  }
+});
+
+test("#301 first step rejects malformed, duplicate, excessive or unknown injections", async t => {
+  const x = await setup(t, { firstStepPrefix: true });
+  const a = ptc();
+  for (const extra of [
+    [message("ptc-mode")],
+    [message("ptc-mode", {}, "<system-reminder>  </system-reminder>")],
+    [message("ptc-mode", {}, a.content[0].text.repeat(2))],
+    [{ ...a, source: { kind: "ptc-mode", extra: true } }],
+    [{ ...a, content: [...a.content, ...a.content] }],
+    [{ ...a, content: [{ ...a.content[0], extra: true }] }],
+    [a, { ...ptc(), id: a.id }],
+    [a, ptc(), ptc(), ptc(), ptc()],
+    [a, message("unknown")],
+  ]) {
+    const input = enter(task, rules, skills, ...extra);
+    assert.equal(await preStep(x, input), input);
+  }
+});
+
 for (const early of [true, false])
 test("#252 firstStepPrefix reaches the next isolated session with " + (early ? "early" : "late") + " takeover", async t => {
   const { ctx, agent, signal } = await setup(t);
